@@ -19,18 +19,27 @@ specs/
 
 ## Process
 
-1. **Write a spec first** (or alongside the work): create `specs/NNN-slug/spec.md` from
-   `TEMPLATE.md`, where `NNN` is the next zero-padded number and `slug` is a short kebab-case name.
-   Fill in the problem, the design, and how it will be tested.
-2. **Implement with tests.** Prefer sqllogictest (`test/sql/`); add C++ tests only where SQL cannot
-   express it.
-3. **Keep the spec current.** When the design shifts during implementation, update the spec. Set
-   `Status: implemented` when it lands; reference the spec in the commit/PR.
-4. **Supersede, don't rewrite history.** If a later feature reverses a decision, add a new spec and
-   mark the old one `Status: superseded by NNN`.
+1. **Design first.** Research lives in a local, un-committed `design/` folder, in Russian. What reaches this folder is the
+   decision, not the search for it.
+2. **Write the spec** in English: create `specs/NNN-slug/spec.md` from `TEMPLATE.md`, where `NNN` is the next zero-padded
+   number and `slug` is a short kebab-case name, and add its row to the index. Fill in the problem, the design, and how it will
+   be tested. The status is `draft`.
+3. **The owner accepts it** - `accepted` - before any code of the feature is written.
+4. **Implement with tests.** Prefer sqllogictest (`test/sql/`); add C++ tests only where SQL cannot express it. A large
+   feature is split into steps, one pull request each, listed in the spec and marked **done** as they land.
+5. **Keep the spec current.** When the design shifts during implementation, update the spec in the same pull request. Set
+   `implemented` when the last step lands.
+6. **Supersede, don't rewrite history.** If a later feature reverses a decision, add a new spec and mark the old one
+   `superseded by NNN`.
 
-Deeper research and thinking-out-loud lives in a local, un-committed `design/` folder (gitignored) —
-specs are the shareable distillation of that work.
+A fix or a small change needs no spec of its own: it updates the spec whose behaviour it changes.
+
+## What a spec is
+
+- **Is**: the problem, the chosen design and why, what is deliberately left out, the security implications, the tests that
+  prove it, the alternatives considered. Known differences and limits are stated, not implied.
+- **Isn't**: a diary, a list of tasks, or a reference manual.
+- It stands on its own: a reader without `design/` misses nothing. Measured facts say how they were measured.
 
 ## Index
 
