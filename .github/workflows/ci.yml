@@ -13,7 +13,8 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # a cancelled run on main would leave no cache for the pull requests
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -59,18 +60,30 @@ jobs:
         run: diff <(tail -n +2 .clang-format) duckdb/.clang-format
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .ccache
-          key: ccache-linux_amd64-${{ hashFiles('.gitmodules') }}-${{ github.sha }}
+          key: ccache-linux_amd64-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
-            ccache-linux_amd64-${{ hashFiles('.gitmodules') }}-
             ccache-linux_amd64-
 
       - name: Build
         run: |
+          ccache -z
           EXT_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache" make
           ccache -s
+
+      # saved before the tests: a failed test must not cost the next run its cache
+      - name: Prune ccache
+        if: always()
+        run: ccache --evict-older-than 14d
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ccache-linux_amd64-${{ github.sha }}-${{ github.run_attempt }}
 
       # the artifact must LOAD, not only compile: copied out of the tree and loaded by the CLI
       - name: The artifact loads
@@ -105,18 +118,30 @@ jobs:
         run: brew install ninja ccache
 
       - name: Restore ccache
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .ccache
-          key: ccache-osx_arm64-${{ hashFiles('.gitmodules') }}-${{ github.sha }}
+          key: ccache-osx_arm64-${{ github.sha }}-${{ github.run_attempt }}
           restore-keys: |
-            ccache-osx_arm64-${{ hashFiles('.gitmodules') }}-
             ccache-osx_arm64-
 
       - name: Build
         run: |
+          ccache -z
           EXT_FLAGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache" make
           ccache -s
+
+      # saved before the tests: a failed test must not cost the next run its cache
+      - name: Prune ccache
+        if: always()
+        run: ccache --evict-older-than 14d
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ccache-osx_arm64-${{ github.sha }}-${{ github.run_attempt }}
 
       - name: The artifact loads
         run: scripts/ci/smoke_load.sh
