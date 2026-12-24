@@ -1,0 +1,38 @@
+# The build community-extensions would run, run here first: the very workflow they call, with the same
+# inputs. Full platform coverage (Windows MSVC/MinGW, musl, linux_arm64, ...) lives here; the PR loop stays
+# on ci.yml's Linux job.
+#
+# The DuckDB 2.0 line: v2.0.1 with extension-ci-tools' v2.0-cyanoptera, as community-extensions builds it.
+name: Distribution build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    # tags are release.yml's: the same build, followed by the GitHub release
+
+concurrency:
+  group: distribution-${{ github.ref }}
+  # runs fill the caches; a cancelled one leaves nothing behind for the next
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build extension binaries
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      extension_name: plducksql
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
+      # the platforms of mssql-extension, as duckdb-tsql
+      exclude_archs: 'osx_amd64;windows_arm64;wasm_mvp;wasm_eh;wasm_threads'
+
+  code-quality-check:
+    name: Code Quality Check
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@v2.0-cyanoptera
+    with:
+      extension_name: plducksql
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
+      format_checks: 'format;tidy'

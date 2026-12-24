@@ -1,0 +1,29 @@
+# The community-extensions descriptor. release.yml checks that `version` and `ref` match the tag before it builds
+# anything; the copy in duckdb/community-extensions names the tag's commit SHA instead of the tag.
+extension:
+  name: plducksql
+  description: "A procedural language for DuckDB: procedures, functions and blocks. In progress."
+  version: "0.1.0"
+  language: "C++"
+  build: "cmake"
+  licence: "BUSL-1.1"
+  maintainers:
+    - "VGSML"
+  # the same set as mssql's and tsql's
+  excluded_platforms:
+    - "osx_amd64"
+    - "windows_arm64"
+    - "wasm_mvp"
+    - "wasm_eh"
+    - "wasm_threads"
+
+repo:
+  github: "hugr-lab/plducksql"
+  ref: "v0.1.0"
+
+docs:
+  hello_world: |
+    LOAD plducksql;
+    SELECT plducksql_version();
+  extended_description: |
+    A procedural language for DuckDB, modelled on PL/pgSQL: procedures, functions and anonymous blocks whose steps are DuckDB's own plans. In progress.

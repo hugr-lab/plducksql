@@ -1,0 +1,15 @@
+# name: test/sql/plducksql.test
+# description: The extension loads and names its version
+# group: [sql]
+
+require plducksql
+
+query I
+SELECT plducksql_version() <> ''
+----
+true
+
+query I
+SELECT count(*) FROM duckdb_extensions() WHERE extension_name = 'plducksql' AND loaded
+----
+1

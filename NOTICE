@@ -1,0 +1,21 @@
+plducksql (the plducksql extension)
+Copyright (c) 2026 Vladimir Gribanov, trading as hugr lab - Business Source License 1.1, see LICENSE.
+
+Parts of this repository come from others under the MIT license and keep it:
+
+- The build plumbing from duckdb/extension-template: the skeletons of Makefile, CMakeLists.txt, vcpkg.json and
+  extension_config.cmake, scripts/extension-upload.sh, docs/UPDATING.md.
+- .clang-format, .clang-tidy and .editorconfig, copied from DuckDB.
+
+The submodules keep their own terms: duckdb (MIT, Stichting DuckDB Foundation) and extension-ci-tools (DuckDB's build
+tooling, which carries no license file; it only builds, nothing of it is in the extension). The built extension contains
+code compiled from DuckDB's headers under DuckDB's license.
+
+-------------------------------------------------------------------------------------------------------------
+Copyright 2018-2026 Stichting DuckDB Foundation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

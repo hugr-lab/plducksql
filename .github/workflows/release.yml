@@ -1,0 +1,108 @@
+name: Release
+
+# A tag v<X.Y.Z> is the release. This workflow checks that description.yml names it, builds the extension for every
+# platform through the reusable workflow community-extensions runs (distribution.yml does it on main), and publishes
+# the GitHub release with the binaries and their checksums.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: The tag matches the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          VERSION="${TAG#v}"
+          DESC_VERSION=$(sed -n 's/^  version: "\(.*\)"$/\1/p' description.yml)
+          DESC_REF=$(sed -n 's/^  ref: "\(.*\)"$/\1/p' description.yml)
+          echo "tag $TAG; description.yml version $DESC_VERSION ref $DESC_REF"
+          if [ "$DESC_VERSION" != "$VERSION" ] || [ "$DESC_REF" != "$TAG" ]; then
+            echo "::error::description.yml says version '$DESC_VERSION' ref '$DESC_REF', the tag is '$TAG'"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build extension binaries
+    needs: guard
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    with:
+      extension_name: plducksql
+      duckdb_version: v2.0.1
+      ci_tools_version: v2.0-cyanoptera
+      exclude_archs: 'osx_amd64;windows_arm64;wasm_mvp;wasm_eh;wasm_threads'
+
+  release:
+    name: Publish the release
+    needs: [guard, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download the binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Name them by version and platform, and checksum them
+        shell: bash
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          mkdir -p release
+          # one artifact per platform: plducksql-<duckdb version>-extension-<platform>/plducksql.duckdb_extension
+          for dir in artifacts/plducksql-*-extension-*; do
+            platform="${dir##*-extension-}"
+            file=$(find "$dir" -name 'plducksql.duckdb_extension' | head -1)
+            [ -n "$file" ] || { echo "no binary in $dir"; continue; }
+            cp "$file" "release/plducksql-${VERSION}-${platform}.duckdb_extension"
+          done
+          cd release
+          ls -l
+          sha256sum *.duckdb_extension > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            release/*.duckdb_extension
+            release/SHA256SUMS.txt
+          body: |
+            ## plducksql ${{ github.ref_name }} - a procedural language for DuckDB
+
+            Built for DuckDB **2.0.1**. The binaries are not signed, so DuckDB loads them with `-unsigned` only:
+
+            ```sql
+            INSTALL 'plducksql-${{ needs.guard.outputs.version }}-<platform>.duckdb_extension';
+            LOAD plducksql;
+            ```
+
+            Business Source License 1.1: free in production, a commercial licence only to offer it to others as a
+            hosted or managed service.
+
+            ### Verify
+
+            ```bash
+            sha256sum -c SHA256SUMS.txt
+            ```
