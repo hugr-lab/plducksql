@@ -91,7 +91,7 @@ jobs:
 
   build-test-osx:
     name: Build + test (osx_arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     if: ${{ github.event_name != 'pull_request' }}
     env:
       GEN: ninja
