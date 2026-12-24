@@ -55,7 +55,52 @@ from passing: raise it as the suite grows.
 Business Source License 1.1, as duckdb-tsql and hugr-node (`LICENSE`). Code from others keeps its license and is listed
 in `NOTICE`: keep it current.
 
-## Process
+## Languages
 
-One spec per feature in `specs/` (`specs/README.md`): write it first, implement with tests, keep it current, set its
-status when it lands, supersede rather than rewrite.
+- **Everything that is committed is in English**: code, comments, identifiers, error messages, specs, docs, tests, commit
+  messages, branch names, pull requests. Text in another language appears only as test data.
+- **`design/` is in Russian** and never committed (`.gitignore`). A committed file makes sense without it: a spec repeats
+  the reasons it needs and does not rest on a local note.
+- Talk to the owner in Russian.
+
+## Working process
+
+A feature goes through three stages, each with its own place:
+
+| Stage | Where | Language | Done when |
+| --- | --- | --- | --- |
+| research and design | `design/NNN-topic/`, local | Russian | the owner has decided the open questions |
+| the spec | `specs/NNN-slug/spec.md` | English | the owner has accepted it |
+| code and tests | a branch `NNN-slug`, a pull request per step | English | merged, the spec says `implemented` |
+
+1. **Design.** Explore, probe and measure in `design/NNN-topic/` (`design/README.md` has the rules). Mark what is checked,
+   what is a proposal and what the owner decided, with the date. A decision changes only by the owner's word.
+2. **Spec.** Distil the design into a spec (`specs/README.md`), status `draft`. **No code of the feature before the owner
+   accepts it.** A fix or a small change needs no spec of its own: it updates the spec whose behaviour it changes.
+3. **Branch.** `main` is protected: every change is a pull request that leaves the tree working. Split a large feature into
+   steps and list them in the spec.
+4. **Tests** land with the code. A claim about speed, a client or another database is measured before it is written down.
+5. **Review before every commit**: read the whole staged diff as a reviewer would - bugs, edge cases, leftovers, secrets,
+   missing tests - and fix what you find. **Review the whole branch once more before opening a pull request** and after later
+   pushes to it. Say in the report what the review found.
+6. **Pull request.** The required checks build Linux only. For the other platforms run
+   `gh workflow run distribution.yml --ref <branch>` and wait for it. **Merge only when the owner said so**, at the commit that
+   was tested (`gh pr merge --merge --match-head-commit <sha>`).
+7. **Afterwards** set the spec's status, its row in the index and this file, and bring `design/SESSION-KICKOFF.md` up to
+   date: it is what the next session starts from.
+
+A failed check is explained before it is run again. Report what was not checked as plainly as what was.
+
+### Starting a session
+
+Open it in this clone. Read this file, `specs/README.md`, then `design/SESSION-KICKOFF.md` (local): the state, the next step,
+the owner's decisions that are still open. Then name the next step to the owner and wait for the word.
+
+### Limits
+
+- DuckDB is never forked or patched, and a submodule's files are never edited here: a change goes to that repository.
+- Work in this repository only. Another one is read, and changed only when the owner says so.
+- Docker containers get names beginning with `plducksql-`; those of other projects are not touched.
+- Cap DuckDB's memory in every run that may grow: `SET memory_limit = '16GB'` or less.
+- Paid or shared resources (Azure, Entra) only with the owner's go-ahead, and removed afterwards.
+- An open hole in another project never goes into a public file, commit or pull request.
