@@ -11,6 +11,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
@@ -185,21 +186,22 @@ void PlExecutor::Advance() {
 	}
 }
 
+//! SELECT <expression>, made by the compiler
+static bool IsExpression(const PlStep &step) {
+	return step.type == PlStepType::RUN && !step.sets_state;
+}
+
 PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 	auto &state = states[current];
 	if (!state) {
 		state = make_uniq<StepState>();
-		vector<PlQueryVariable> variables;
 		for (auto &variable : step.visible) {
-			variables.push_back({variable.name, types[variable.slot], variable.in_query, variable.label});
+			state->variables.push_back({variable.name, types[variable.slot], variable.in_query, variable.label});
 		}
 		state->statement = step.statement->Copy();
-		auto is_expression = step.type == PlStepType::RUN && !step.sets_state;
-		auto marked = MarkVariables(*state->statement, variables, is_expression);
+		auto marked = MarkVariables(*state->statement, state->variables, IsExpression(step));
 		state->writes = marked.writes;
-		for (auto &used : marked.used) {
-			state->parameters.emplace_back(used.parameter, step.visible[used.index].slot);
-		}
+		state->used = std::move(marked.used);
 		if (step.type == PlStepType::RUN) {
 			// the values of the targets, then FOUND and ROW_COUNT
 			vector<LogicalType> result_types;
@@ -217,9 +219,9 @@ PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
 	auto &state = GetQueryState(step);
 	identifier_map_t<BoundParameterData> parameters;
-	for (auto &parameter : state.parameters) {
-		parameters.emplace(parameter.first,
-		                   BoundParameterData(frame.data[parameter.second].GetValue(row), types[parameter.second]));
+	for (auto &used : state.used) {
+		auto slot = step.visible[used.index].slot;
+		parameters.emplace(used.parameter, BoundParameterData(frame.data[slot].GetValue(row), types[slot]));
 	}
 	if (state.writes) {
 		FinishStreams();
@@ -227,7 +229,62 @@ unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t
 	if (connections.empty()) {
 		connections.push_back(make_uniq<PlConnection>(context));
 	}
-	return connections.back()->Start(state.statement->Copy(), parameters);
+	auto statement = InsertValues(step, row, parameters);
+	if (statement) {
+		parameters.clear();
+	} else {
+		statement = state.statement->Copy();
+	}
+	return connections.back()->Start(std::move(statement), parameters);
+}
+
+unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
+                                                  identifier_map_t<BoundParameterData> &parameters) {
+	auto &state = *states[current];
+	switch (state.statement->type) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+		break;
+	case StatementType::CREATE_STATEMENT:
+	case StatementType::ALTER_STATEMENT:
+	case StatementType::DROP_STATEMENT:
+	case StatementType::MULTI_STATEMENT:
+		// a table may get a column with the name of a variable
+		for (auto &other : states) {
+			if (other) {
+				other->is_checked = false;
+			}
+		}
+		return nullptr;
+	default:
+		return nullptr;
+	}
+	if (state.used.empty() || DatabaseManager::Get(context).GetRemoteCatalogCount() == 0) {
+		return nullptr;
+	}
+	vector<Value> values(step.visible.size());
+	for (auto &used : state.used) {
+		values[used.index] = frame.data[step.visible[used.index].slot].GetValue(row);
+	}
+	auto result = step.statement->Copy();
+	try {
+		MarkVariables(*result, state.variables, IsExpression(step), values);
+	} catch (const NotImplementedException &) {
+		return nullptr;
+	}
+	if (!state.is_checked) {
+		// a value has no name that could be a column too: DuckDB binds the variables once, without running anything
+		auto explain = make_uniq<ExplainStatement>(state.statement->Copy());
+		explain->named_param_map = state.statement->named_param_map;
+		auto stream = connections.back()->Start(std::move(explain), parameters);
+		while (PlConnection::Fetch(*stream)) {
+		}
+		state.is_checked = true;
+	}
+	return result;
 }
 
 void PlExecutor::FinishStreams() {

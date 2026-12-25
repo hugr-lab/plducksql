@@ -2,6 +2,7 @@
 
 #include "pl_connection.hpp"
 #include "pl_program.hpp"
+#include "pl_variables.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -49,8 +50,11 @@ private:
 		unique_ptr<ExpressionExecutor> executor;
 		//! RUN, OPEN: the statement with its variables marked
 		unique_ptr<SQLStatement> statement;
-		vector<pair<Identifier, idx_t>> parameters;
+		vector<PlQueryVariable> variables;
+		vector<PlUsedVariable> used;
 		bool writes = false;
+		//! Whether DuckDB has found no conflict of names, for a statement that gets values in place of variables
+		bool is_checked = false;
 		DataChunk result;
 	};
 
@@ -75,6 +79,10 @@ private:
 	void RunQueryForRecord(const PlStep &step);
 	//! Starts it on the first of the idle connections
 	unique_ptr<QueryResultStream<>> StartQuery(const PlStep &step, idx_t row);
+	//! The statement with the values in place of the variables, so that a rewriter can send all of it to an attached
+	//! database. Empty when no such database is there or a value has no SQL text
+	unique_ptr<SQLStatement> InsertValues(const PlStep &step, idx_t row,
+	                                      identifier_map_t<BoundParameterData> &parameters);
 	//! Reads the rest of the queries that run along with a loop: a write must not change what they still have to give
 	void FinishStreams();
 	//! Whether the transaction reaches a database that is not DuckDB's. It may allow one query at a time, as Postgres

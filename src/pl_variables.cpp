@@ -51,7 +51,7 @@ constexpr const char *PREFIX = "0_plducksql:";
 //! .. or this, the length of the label, a colon, the label and the name
 constexpr const char *LABEL_PREFIX = "0_plducksql_label:";
 //! Around each variable in a query. DuckDB sends a whole query to an attached database as text before the names in it
-//! are bound, but not one with a function of a local database. Once bound the call is gone
+//! are bound, but not one with a function of a local database. Once bound the call is gone. See also InsertValues
 constexpr const char *LOCAL_FUNCTION = "plducksql_variable";
 
 using expression_set_t = reference_set_t<const ParsedExpression>;
@@ -59,8 +59,9 @@ using expression_set_t = reference_set_t<const ParsedExpression>;
 //! Finds the names of variables where DuckDB's own iterator finds expressions
 class VariableMarker {
 public:
-	VariableMarker(SQLStatement &statement, const vector<PlQueryVariable> &variables)
-	    : statement(statement), variables(variables) {
+	VariableMarker(SQLStatement &statement, const vector<PlQueryVariable> &variables,
+	               optional_ptr<const vector<Value>> values)
+	    : statement(statement), variables(variables), values(values) {
 	}
 
 	PlMarkedStatement result;
@@ -326,11 +327,15 @@ private:
 		expression = in_do_update ? make_uniq<ColumnRefExpression>(parameter, Identifier("alias"))
 		                          : make_uniq<ColumnRefExpression>(parameter);
 		expression->SetQueryLocation(location);
-		vector<unique_ptr<ParsedExpression>> variable_argument;
-		variable_argument.push_back(std::move(expression));
-		expression = make_uniq<FunctionExpression>(
-		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(LOCAL_FUNCTION)),
-		    std::move(variable_argument));
+		if (values) {
+			expression = ConstantExpression::FromValue((*values)[index]);
+		} else {
+			vector<unique_ptr<ParsedExpression>> variable_argument;
+			variable_argument.push_back(std::move(expression));
+			expression = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(LOCAL_FUNCTION)),
+			    std::move(variable_argument));
+		}
 		expression->SetQueryLocation(location);
 		for (idx_t i = matched; i < names.size(); i++) {
 			vector<unique_ptr<ParsedExpression>> arguments;
@@ -341,6 +346,9 @@ private:
 		}
 		expression->SetAlias(alias);
 		marked++;
+		if (values) {
+			return;
+		}
 		if (statement.named_param_map.emplace(parameter, statement.named_param_map.size() + 1).second) {
 			result.used.push_back({parameter, index});
 		}
@@ -348,6 +356,7 @@ private:
 
 	SQLStatement &statement;
 	const vector<PlQueryVariable> &variables;
+	optional_ptr<const vector<Value>> values;
 	idx_t marked = 0;
 	//! Expressions with rules of their own, see Collect
 	expression_set_t columns;
@@ -448,8 +457,9 @@ idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable
 	return matched;
 }
 
-PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression) {
-	VariableMarker marker(statement, variables);
+PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression,
+                                optional_ptr<const vector<Value>> values) {
+	VariableMarker marker(statement, variables, values);
 	if (is_expression) {
 		auto &node = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
 		marker.Expression(node.select_list[0], false);

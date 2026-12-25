@@ -124,9 +124,13 @@ ended the prototype's process in 1 run of 15, and in none of 15 outside a block.
 - Names become parameters when the plan is compiled, after a walk: `x` in a query is marked, and DuckDB's binder asks
   the extension for the marked names as it does for `current_date`. All names in scope are known there, so the
   conflict is found by DuckDB's own rules.
-- In the query a variable is a node of its own, a call of `plducksql_variable`. DuckDB can send a whole query to an
-  attached database as text before its names are bound; a function of the local database keeps such a query here.
-  Binding replaces the node by the parameter, so a filter with the value can still go to that database.
+- In the query a variable is a node of its own, a call of `plducksql_variable`, that binding replaces by the parameter.
+  DuckDB sends a whole query to an attached database as text before its names are bound; the node keeps it from doing so
+  with a name that means nothing there.
+- When a database that takes whole queries is attached, a query gets the values of the variables in place of the nodes
+  each time it runs, and so all of it can go to that database. Before the first time, and again after DDL in the block,
+  DuckDB binds the query with the nodes and does not run it: a value alone would hide a conflict of names. A value
+  without an SQL text stays a node.
 - The walk is C++ inside this extension. The contract with other extensions is a spec of its own.
 
 ### The plan and the executor
@@ -180,7 +184,8 @@ Step 4 measured on the same machine: a turn of a `FOR` over `range` costs 0.18 Â
 Step 5, on the same machine: a loop over 20,000,000 rows that leaves at the first one takes 7 ms, 47 ms with
 `MATERIALIZE`; a turn over the rows of a table as records 0.5 Âµs. Without reading the rest before a write an `UPDATE`
 of the table showed up in later turns, a `DELETE` cut the loop short and an `ALTER TABLE` in the same transaction
-crashed the process. Postgres 17 was tried by hand: reading and writing it in and beside a loop. CI has no Postgres.
+crashed the process. Postgres 17 was tried by hand: reading and writing it in and beside a loop, and that queries reach
+it whole, with the values. CI has no Postgres.
 
 ## Enforcement & security
 
