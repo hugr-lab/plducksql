@@ -350,16 +350,15 @@ Identifier VariableParameter(const Identifier &name) {
 	return Identifier(PREFIX + name.GetIdentifierName());
 }
 
-vector<Identifier> MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables) {
+vector<Identifier> MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables,
+                                 bool is_expression) {
 	VariableMarker marker(statement, variables);
-	marker.Statement(statement);
-	return std::move(marker.used);
-}
-
-vector<Identifier> MarkVariables(SQLStatement &statement, unique_ptr<ParsedExpression> &expression,
-                                 const vector<PlQueryVariable> &variables) {
-	VariableMarker marker(statement, variables);
-	marker.Expression(expression, false);
+	if (is_expression) {
+		auto &node = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
+		marker.Expression(node.select_list[0], false);
+	} else {
+		marker.Statement(statement);
+	}
 	return std::move(marker.used);
 }
 

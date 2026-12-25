@@ -1,6 +1,6 @@
 # Spec 002: the anonymous block
 
-- **Status**: accepted
+- **Status**: implemented
 - **Date**: 2026-12-25
 - **Author**: Vladimir Gribanov
 
@@ -55,13 +55,15 @@ END $$;
   query has one column, `x` is its value; when it has several, `x` is a record and `x.column` a field. `FOR (a, b)`
   names the columns instead. `range` leaves its end out, `generate_series` includes it.
 - **The variables of a `FOR`** belong to the loop, with the types of the query. A name that is already visible is an
-  error, as in a nested `DECLARE`.
+  error, as in a nested `DECLARE`. The types are known when the query has run, so an expression that uses such a
+  variable is checked when control first reaches it, not before the block starts.
 - **The query of a `FOR`** is finished before the body starts, so the body may write to the table it reads. The rows are
-  held within `memory_limit` and spill to disk. A query that reads no table, such as `range`, is read as it goes.
+  held within `memory_limit` and spill to disk. Only a `SELECT` from `range` or `generate_series` alone is read as it
+  goes: a list of tables from `duckdb_tables()` must not change under a body that drops them.
 - **Assignment from a query**: one column per variable; the brackets around the query may be left out. No
   row gives `NULL` to all of them, more than one row is an error; who wants the first writes `ORDER BY` and `LIMIT 1`.
   There is no `SELECT INTO`.
-- **`FOUND` and `ROW_COUNT`** are set by a query, by DML and by the end of a `FOR` over a query: the number of rows, and
+- **`FOUND` and `ROW_COUNT`** are set by a query, by DML and by the end of a `FOR`, `EXIT` from it included: the number of rows (of turns for a `FOR`), and
   whether there was one. For DML that is the number of changed rows, or of returned ones with `RETURNING`; `COPY` and
   `CREATE TABLE .. AS` count too. Other statements and a query inside an expression leave them alone. A block starts
   with false and 0. They are read in assignments, conditions and `RAISE`, not
@@ -76,7 +78,7 @@ END $$;
 - **A query inside an expression**, as in `(SELECT ..) + 1` or `IF EXISTS (..)`, is allowed wherever an expression is.
   The whole expression then runs as a query.
 - **Before anything runs**: syntax, unknown and repeated variables, labels, `EXIT` outside a loop, the types of
-  variables, expressions without a query. **When control reaches the statement**: the tables, columns and types of a
+  variables, expressions without a query or a variable of a `FOR`. **When control reaches the statement**: the tables, columns and types of a
   query, as an earlier statement may have created them.
 - **`RAISE`**: `%` stands for the next value, `%%` for a percent sign, `NULL` is shown as `<NULL>`. The number of values
   is checked before anything runs. The error is an `Invalid Input Error`.
@@ -143,7 +145,7 @@ One pull request each:
 2. Variables, `ASSIGN`, `IF`, `LOOP` and `WHILE`, `RAISE`. **done**
 3. `RUN` in the caller's transaction, assignment from a query, `FOUND` and `ROW_COUNT`, the conflict of names,
    cancellation. **done**
-4. `FOR` over a query.
+4. `FOR` over a query. **done**
 
 Step 1 settled what was not proven, on v2.0.1:
 
@@ -158,7 +160,8 @@ Step 1 settled what was not proven, on v2.0.1:
 Step 3 measured, on an Apple M4 Max: a `RUN` costs what the statement costs alone. `SELECT 1` 54 µs and 54
 in a block, an `INSERT` of a row 92 and 85, a count over 100,000 rows 118 and 107.
 
-Until step 4 a block with `FOR` is refused with a "not implemented" error before anything of it runs.
+Step 4 measured on the same machine: a turn of a `FOR` over `range` costs 0.18 µs, over the rows of a table as records
+1.2 µs. 5,000,000 rows of a table went through a loop under a `memory_limit` of 150 MB.
 
 ## Enforcement & security
 

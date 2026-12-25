@@ -10,11 +10,25 @@ class ClientContext;
 
 namespace plducksql {
 
-enum class PlStepType : uint8_t { ASSIGN, RUN, JUMP, JUMP_WHEN, JUMP_UNLESS, RAISE };
+enum class PlStepType : uint8_t {
+	ASSIGN,
+	RUN,
+	JUMP,
+	JUMP_WHEN,
+	JUMP_UNLESS,
+	RAISE,
+	//! FOR: run the query, take a row or jump to the end, end the loop
+	OPEN,
+	FETCH,
+	CLOSE
+};
 
-struct PlQueryParameter {
+//! A variable at some place of a block
+struct PlVisibleVariable {
 	Identifier name;
 	idx_t slot;
+	//! FOUND and ROW_COUNT are not visible inside a query
+	bool in_query;
 };
 
 //! What the executor does at one place of a block
@@ -27,17 +41,26 @@ struct PlStep {
 	QueryLocation location;
 	//! ASSIGN: the value, of the type of the variable; JUMP_*: the condition; RAISE: the values, as text
 	vector<unique_ptr<Expression>> expressions;
+	//! The same before binding, when it reads or sets a variable of a FOR: its type is known when the query has run
+	vector<unique_ptr<ParsedExpression>> unbound;
+	//! What unbound and the statement can see
+	vector<PlVisibleVariable> visible;
 	//! ASSIGN: the variable
 	idx_t slot = 0;
-	//! JUMP*: the next step
+	//! JUMP*: the next step; FETCH: that after the last row
 	idx_t target = 0;
 	//! RAISE: the text around the values
 	vector<string> format;
-	//! RUN: the statement and the variables it reads
+	//! RUN, OPEN
 	unique_ptr<SQLStatement> statement;
-	vector<PlQueryParameter> parameters;
-	//! RUN: the variables that take the only row. Without them the rows are dropped
+	//! RUN: the variables that take the only row. Without them the rows are dropped. OPEN, FETCH: those of the loop
 	vector<idx_t> targets;
+	//! OPEN: a variable for each column, or one for the whole row
+	bool by_column = false;
+	//! OPEN: whether the rows can be read as the loop goes
+	bool is_counter = false;
+	//! FETCH, CLOSE: the place of the OPEN
+	idx_t open = 0;
 	//! RUN: whether it sets FOUND and ROW_COUNT, as a statement does and a query inside an expression does not
 	bool sets_state = false;
 };
@@ -47,6 +70,7 @@ struct PlStep {
 struct PlProgram {
 	//! To show the line of an error
 	string body;
+	//! UNKNOWN for a variable of a FOR
 	vector<LogicalType> slots;
 	vector<PlStep> steps;
 	idx_t found_slot = 0;
@@ -63,6 +87,11 @@ struct PlParameter {
 //! Binds the names and the types of a plan. The parameters take the first slots of the frame
 unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
                                     const vector<PlParameter> &parameters = {});
+
+//! Binds an expression over the variables. The types are those of the slots, the properties say what it writes to
+unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<ParsedExpression> expression,
+                                        const LogicalType &type, const vector<PlVisibleVariable> &visible,
+                                        const vector<LogicalType> &slots, StatementProperties &properties);
 
 //! Throws the exception being handled, with the line of the body. To be called in a catch
 [[noreturn]] void ThrowAtPlace(std::exception &ex, QueryLocation location, const string &body);
