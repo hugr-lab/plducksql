@@ -1,6 +1,6 @@
 # Spec 001: the procedural language
 
-- **Status**: draft
+- **Status**: accepted
 - **Date**: 2026-12-25
 - **Author**: Vladimir Gribanov
 
