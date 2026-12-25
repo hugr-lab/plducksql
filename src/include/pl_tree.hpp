@@ -69,6 +69,10 @@ struct PlVariable {
 	bool IsRecord() const {
 		return type.id() == RECORD;
 	}
+	//! t TABLE (..): the type is a STRUCT of the columns, there is no value
+	bool is_table = false;
+	//! SHARED: one table for the outermost call of a procedure and all its own calls below
+	bool is_shared = false;
 
 	Identifier name;
 	QueryLocation location;
@@ -96,7 +100,7 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! x := expression, x := query, (a, b) := query
+//! x := expression, x := query, (a, b) := query. A table variable takes all rows of a query
 class PlAssign : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::ASSIGN;
@@ -114,7 +118,7 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! A query, DML or DDL
+//! A query, DML or DDL. INSERT INTO a table variable is one of them
 class PlSql : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::SQL;

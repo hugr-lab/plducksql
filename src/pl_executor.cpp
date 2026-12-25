@@ -14,9 +14,12 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+
+#include <algorithm>
 
 namespace plducksql {
 
@@ -27,7 +30,8 @@ static vector<LogicalType> WithNumber(const vector<LogicalType> &columns) {
 }
 
 PlRows::PlRows(ClientContext &context, const vector<LogicalType> &columns)
-    : rows(make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), WithNumber(columns))) {
+    : buffer_manager(BufferManager::GetBufferManager(context)),
+      rows(make_shared_ptr<ColumnDataCollection>(buffer_manager, WithNumber(columns))) {
 }
 
 void PlRows::Append(ClientContext &context, Vector &numbers, vector<Vector> &values, idx_t count) {
@@ -49,7 +53,13 @@ void PlRows::Append(ClientContext &context, Vector &numbers, vector<Vector> &val
 }
 
 void PlRows::Append(PlRows &other) {
-	rows->Combine(*other.rows);
+	if (other.Count() > idx_t(10) * STANDARD_VECTOR_SIZE) {
+		return rows->Combine(*other.rows);
+	}
+	// a loop would leave as many small pieces of memory as it has turns
+	for (auto &chunk : other.rows->Chunks()) {
+		rows->Append(chunk);
+	}
 }
 
 void PlRows::Scan(DataChunk &result) {
@@ -67,7 +77,34 @@ void PlRows::Scan(DataChunk &result) {
 void PlRows::Clear() {
 	is_scanning = false;
 	scan = ColumnDataScanState();
-	rows->Reset();
+	// one made from the old rows would share their memory and keep it
+	rows = make_shared_ptr<ColumnDataCollection>(buffer_manager, rows->Types());
+}
+
+void PlRows::Remove(const SelectionVector &calls, idx_t count) {
+	if (rows->Count() == 0) {
+		return;
+	}
+	auto old = rows;
+	Clear();
+	unordered_set<int64_t> removed;
+	for (idx_t i = 0; i < count; i++) {
+		removed.insert(NumericCast<int64_t>(calls.get_index(i)));
+	}
+	SelectionVector kept(STANDARD_VECTOR_SIZE);
+	for (auto &chunk : old->Chunks()) {
+		auto numbers = FlatVector::GetData<int64_t>(chunk.data[0]);
+		idx_t kept_count = 0;
+		for (idx_t i = 0; i < chunk.size(); i++) {
+			if (removed.count(numbers[i]) == 0) {
+				kept.set_index(kept_count++, i);
+			}
+		}
+		if (kept_count > 0) {
+			chunk.Slice(kept, kept_count);
+			rows->Append(chunk);
+		}
+	}
 }
 
 void PlRows::GetLists(Vector &result, idx_t call_count) const {
@@ -149,6 +186,24 @@ PlExecutor::PlExecutor(PlHome &home, const PlProgram &program, idx_t count, opti
 	if (!program.columns.empty()) {
 		returned = make_uniq<PlRows>(context, program.columns);
 	}
+	for (idx_t i = 0; i < program.tables.size(); i++) {
+		auto &table = program.tables[i];
+		tables.push_back(table.is_shared ? GetSharedTable(i) : make_shared_ptr<PlRows>(context, table.types));
+	}
+}
+
+shared_ptr<PlRows> PlExecutor::GetSharedTable(idx_t index) {
+	if (stack) {
+		if (stack->root.program.identity == program.identity) {
+			return stack->root.tables[index];
+		}
+		for (auto &call : stack->calls) {
+			if (call->program.identity == program.identity) {
+				return call->tables[index];
+			}
+		}
+	}
+	return make_shared_ptr<PlRows>(context, program.tables[index].types);
 }
 
 void PlExecutor::Run() {
@@ -249,10 +304,13 @@ void PlExecutor::Execute(const PlStep &step) {
 		return Jump(step);
 	case PlStepType::CALL:
 		return Call(step);
-	case PlStepType::RETURN_ROW:
-		return ReturnRow(step);
-	case PlStepType::RETURN_QUERY:
-		return ReturnQuery(step);
+	case PlStepType::ADD_ROW:
+		return AddRow(step);
+	case PlStepType::ADD_ROWS:
+		return AddQueryRows(step);
+	case PlStepType::CLEAR_TABLE:
+		tables[step.table.GetIndex()]->Remove(rows, row_count);
+		return Advance();
 	case PlStepType::RAISE:
 		Raise(step);
 	}
@@ -264,16 +322,17 @@ PlExecutor::StepState &PlExecutor::GetState(const PlStep &step) {
 	if (!state) {
 		state = make_uniq<StepState>();
 		state->executor = make_uniq<ExpressionExecutor>(context);
+		CheckTableNames(step);
 		vector<LogicalType> result_types;
 		StatementProperties properties;
 		for (idx_t i = 0; i < step.expressions.size(); i++) {
 			reference<const unique_ptr<Expression>> expression = step.expressions[i];
 			if (step.unbound[i]) {
-				auto type = step.is_record                        ? LogicalType(LogicalTypeId::INVALID)
-				            : step.type == PlStepType::ASSIGN     ? types[step.slot]
-				            : step.type == PlStepType::RAISE      ? LogicalType::VARCHAR
-				            : step.type == PlStepType::RETURN_ROW ? program.columns[i]
-				                                                  : LogicalType::BOOLEAN;
+				auto type = step.is_record                     ? LogicalType(LogicalTypeId::INVALID)
+				            : step.type == PlStepType::ASSIGN  ? types[step.slot]
+				            : step.type == PlStepType::RAISE   ? LogicalType::VARCHAR
+				            : step.type == PlStepType::ADD_ROW ? GetRowTypes(step)[i]
+				                                               : LogicalType::BOOLEAN;
 				state->bound.push_back(
 				    BindPlExpression(context, step.unbound[i]->Copy(), type, step.visible, types, properties));
 				expression = state->bound.back();
@@ -421,6 +480,7 @@ unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t
 	} else {
 		statement = state.statement->Copy();
 	}
+	AddTables(step, *statement, row);
 	query_count++;
 	auto stream = connection.Start(std::move(statement), parameters);
 	if (program.is_function && !stream->GetStatementProperties().IsReadOnly()) {
@@ -470,7 +530,9 @@ unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
 	}
 	if (!state.is_checked) {
 		// a value has no name that could be a column too: DuckDB binds the variables once, without running anything
-		auto explain = make_uniq<ExplainStatement>(state.statement->Copy());
+		auto checked = state.statement->Copy();
+		AddTables(step, *checked, row);
+		auto explain = make_uniq<ExplainStatement>(std::move(checked));
 		explain->named_param_map = state.statement->named_param_map;
 		auto stream = home.connections.back()->Start(std::move(explain), parameters);
 		while (PlConnection::Fetch(*stream)) {
@@ -488,20 +550,24 @@ void PlExecutor::ForgetChecks() {
 	}
 }
 
-void PlExecutor::FinishStreams() {
+void PlExecutor::FinishStreams(optional_ptr<PlRows> table) {
 	if (!stack) {
-		return FinishOwnStreams();
+		return FinishOwnStreams(table);
 	}
-	stack->root.FinishOwnStreams();
+	stack->root.FinishOwnStreams(table);
 	for (auto &call : stack->calls) {
-		call->FinishOwnStreams();
+		call->FinishOwnStreams(table);
 	}
 }
 
-void PlExecutor::FinishOwnStreams() {
+void PlExecutor::FinishOwnStreams(optional_ptr<PlRows> table) {
 	for (auto &entry : cursors) {
 		auto open = entry.first;
-		if (program.steps[open].is_counter) {
+		bool is_read = !table;
+		for (auto index : program.steps[open].tables) {
+			is_read = is_read || tables[index].get() == table.get();
+		}
+		if (program.steps[open].is_counter || !is_read) {
 			continue;
 		}
 		auto close = program.steps[open + 1].target;
@@ -547,8 +613,10 @@ bool PlExecutor::CanBatch(const PlStep &step) {
 		state.can_batch = false;
 		ErrorData error;
 		try {
-			state.look = LookAtQuery(GetConnection().GetContext(), state.statement->Copy(),
-			                         GetParameters(step, rows.get_index(0)));
+			auto statement = state.statement->Copy();
+			AddTables(step, *statement, rows.get_index(0));
+			state.look =
+			    LookAtQuery(GetConnection().GetContext(), std::move(statement), GetParameters(step, rows.get_index(0)));
 		} catch (std::exception &ex) {
 			error = ErrorData(ex);
 		}
@@ -561,20 +629,20 @@ bool PlExecutor::CanBatch(const PlStep &step) {
 		}
 		state.can_batch = state.look.can_batch &&
 		                  (step.is_record || step.targets.empty() || state.look.types.size() == step.targets.size()) &&
-		                  (step.type != PlStepType::RETURN_QUERY || state.look.types.size() == program.columns.size());
+		                  (step.type != PlStepType::ADD_ROWS || state.look.types.size() == GetColumnCount(step));
 	}
 	return *state.can_batch;
 }
 
-bool PlExecutor::RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts) {
+bool PlExecutor::RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts, optional_ptr<PlRows> found) {
 	if (!CanBatch(step)) {
 		return false;
 	}
 	auto &state = *states[current];
 	ErrorData error;
 	try {
-		if (step.type == PlStepType::RETURN_QUERY) {
-			ReturnFromBatch(step, counts);
+		if (found) {
+			CollectFromBatch(step, *found, counts);
 		} else {
 			FillFromBatch(step, columns, counts);
 		}
@@ -590,6 +658,9 @@ bool PlExecutor::RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t
 		PlConnection::ForgetError(context);
 		state.can_batch = false;
 		counts.clear();
+		if (found) {
+			found->Clear();
+		}
 		return false;
 	}
 	for (auto seen : counts) {
@@ -600,6 +671,14 @@ bool PlExecutor::RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t
 		}
 	}
 	return true;
+}
+
+static void CallNumbers(const SelectionVector &rows, idx_t row_count, Vector &result) {
+	auto data = FlatVector::GetDataMutable<int64_t>(result);
+	for (idx_t i = 0; i < row_count; i++) {
+		data[i] = NumericCast<int64_t>(rows.get_index(i));
+	}
+	FlatVector::SetSize(result, count_t(row_count));
 }
 
 unique_ptr<QueryResultStream<>> PlExecutor::StartBatch(const PlStep &step) {
@@ -613,6 +692,13 @@ unique_ptr<QueryResultStream<>> PlExecutor::StartBatch(const PlStep &step) {
 		batch_types.push_back(types[step.visible[variable.index].slot]);
 		names.push_back(variable.parameter);
 	}
+	auto call_column = batch_types.size();
+	if (!step.tables.empty()) {
+		const Identifier call("0_call");
+		batch_types.push_back(LogicalType::BIGINT);
+		names.push_back(call);
+		AddTables(step, *query, ColumnRefExpression(call, Identifier(PL_BATCH)));
+	}
 	DataChunk batch;
 	batch.Initialize(context, batch_types, row_count);
 	auto numbers = FlatVector::GetDataMutable<int64_t>(batch.data[0]);
@@ -621,6 +707,9 @@ unique_ptr<QueryResultStream<>> PlExecutor::StartBatch(const PlStep &step) {
 	}
 	for (idx_t i = 0; i < used.size(); i++) {
 		VectorOperations::Copy(frame.data[step.visible[used[i].index].slot], batch.data[i + 1], rows, row_count, 0, 0);
+	}
+	if (!step.tables.empty()) {
+		CallNumbers(rows, row_count, batch.data[call_column]);
 	}
 	batch.SetChildCardinality(row_count);
 	auto collection = make_uniq<ColumnDataCollection>(context, batch_types);
@@ -707,24 +796,25 @@ void PlExecutor::RunQuery(const PlStep &step) {
 	Advance();
 }
 
-void PlExecutor::ReturnRow(const PlStep &step) {
+void PlExecutor::AddRow(const PlStep &step) {
 	auto &state = GetState(step);
 	state.result.Reset();
 	state.executor->Execute(GetInput(), state.result);
 	Vector numbers(LogicalType::BIGINT, row_count);
-	auto data = FlatVector::GetDataMutable<int64_t>(numbers);
-	for (idx_t i = 0; i < row_count; i++) {
-		data[i] = NumericCast<int64_t>(rows.get_index(i));
+	CallNumbers(rows, row_count, numbers);
+	if (step.table.IsValid()) {
+		auto &table = *tables[step.table.GetIndex()];
+		FinishStreams(table);
+		table.Append(context, numbers, state.result.data, row_count);
+		StoreCounts(vector<int64_t>(row_count, 1));
+	} else {
+		returned->Append(context, numbers, state.result.data, row_count);
 	}
-	FlatVector::SetSize(numbers, count_t(row_count));
-	returned->Append(context, numbers, state.result.data, row_count);
 	Advance();
 }
 
-void PlExecutor::ReturnFromBatch(const PlStep &step, vector<int64_t> &counts) {
+void PlExecutor::CollectFromBatch(const PlStep &step, PlRows &found, vector<int64_t> &counts) {
 	counts.assign(row_count, 0);
-	// if the query fails halfway the rows run one by one
-	PlRows found(context, program.columns);
 	auto stream = StartBatch(step);
 	SelectionVector hits(STANDARD_VECTOR_SIZE);
 	while (auto chunk = PlConnection::Fetch(*stream)) {
@@ -748,24 +838,88 @@ void PlExecutor::ReturnFromBatch(const PlStep &step, vector<int64_t> &counts) {
 		}
 		FlatVector::SetSize(numbers, count_t(hit_count));
 		vector<Vector> values;
-		for (idx_t column = 0; column < program.columns.size(); column++) {
-			values.emplace_back(chunk->data[column + 2], hits, hit_count);
+		for (idx_t column = 2; column < chunk->ColumnCount(); column++) {
+			values.emplace_back(chunk->data[column], hits, hit_count);
 		}
-		found.Append(context, numbers, values, hit_count);
+		Collect(step, found, numbers, values, hit_count);
 	}
-	returned->Append(found);
 }
 
-void PlExecutor::AppendRows(DataChunk &chunk, idx_t row) {
+const vector<LogicalType> &PlExecutor::GetRowTypes(const PlStep &step) const {
+	return step.table.IsValid() ? program.tables[step.table.GetIndex()].types : program.columns;
+}
+
+idx_t PlExecutor::GetColumnCount(const PlStep &step) const {
+	if (step.columns.empty()) {
+		return GetRowTypes(step).size();
+	}
+	return NumericCast<idx_t>(std::count_if(step.columns.begin(), step.columns.end(),
+	                                        [](const optional_idx &column) { return column.IsValid(); }));
+}
+
+void PlExecutor::Collect(const PlStep &step, PlRows &found, Vector &numbers, vector<Vector> &values,
+                         idx_t value_count) {
+	if (step.columns.empty()) {
+		return found.Append(context, numbers, values, value_count);
+	}
+	vector<Vector> arranged;
+	auto &row_types = GetRowTypes(step);
+	for (idx_t i = 0; i < row_types.size(); i++) {
+		if (step.columns[i].IsValid()) {
+			arranged.emplace_back(Vector::Ref(values[step.columns[i].GetIndex()]));
+		} else {
+			arranged.emplace_back(Value(row_types[i]), count_t(value_count));
+		}
+	}
+	found.Append(context, numbers, arranged, value_count);
+}
+
+void PlExecutor::CollectRows(const PlStep &step, PlRows &found, DataChunk &chunk, idx_t row) {
 	if (chunk.size() > 0) {
 		Vector number(Value::BIGINT(NumericCast<int64_t>(row)), count_t(chunk.size()));
-		returned->Append(context, number, chunk.data, chunk.size());
+		Collect(step, found, number, chunk.data, chunk.size());
 	}
 }
 
-void PlExecutor::ReturnQuery(const PlStep &step) {
+void PlExecutor::AddFound(const PlStep &step, PlRows &found) {
+	if (!step.table.IsValid()) {
+		return returned->Append(found);
+	}
+	auto &table = *tables[step.table.GetIndex()];
+	FinishStreams(table);
+	if (step.replaces) {
+		table.Remove(rows, row_count);
+	}
+	table.Append(found);
+}
+
+void PlExecutor::CheckTableNames(const PlStep &step) {
+	for (auto index : step.named_tables) {
+		auto &name = program.tables[index].name;
+		if (Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(name)),
+		                      OnEntryNotFound::RETURN_NULL)) {
+			throw BinderException(
+			    "\"%s\" is both a table variable and a table of the database: rename the variable, or "
+			    "write the table with its schema",
+			    name.GetIdentifierName());
+		}
+	}
+}
+
+void PlExecutor::AddTables(const PlStep &step, SQLStatement &statement, const ParsedExpression &call) {
+	CheckTableNames(step);
+	for (auto index : step.tables) {
+		AddPlTable(statement, program.tables[index], tables[index]->GetCollection(), call.Copy());
+	}
+}
+
+void PlExecutor::AddTables(const PlStep &step, SQLStatement &statement, idx_t row) {
+	AddTables(step, statement, *ConstantExpression::FromValue(Value::BIGINT(NumericCast<int64_t>(row))));
+}
+
+void PlExecutor::AddQueryRows(const PlStep &step) {
 	vector<int64_t> counts;
-	if (is_stopping) {
+	if (is_stopping && !step.table.IsValid()) {
 		if (ReturnChunk(step)) {
 			// stays at this step
 			return;
@@ -773,35 +927,44 @@ void PlExecutor::ReturnQuery(const PlStep &step) {
 		counts.push_back(states[current]->rows_given);
 	} else {
 		DataChunk no_columns;
-		if (!RunBatch(step, no_columns, counts)) {
+		// not at once to where they go: the query may read that table variable, and a batch that fails halfway starts
+		// again one by one
+		PlRows found(context, GetRowTypes(step));
+		if (!RunBatch(step, no_columns, counts, found)) {
 			for (idx_t i = 0; i < row_count; i++) {
 				auto row = rows.get_index(i);
 				auto stream = StartQuery(step, row);
-				CheckColumns(stream->ColumnCount(), "the query");
+				CheckColumns(step, stream->ColumnCount(), "the query");
 				counts.push_back(0);
 				while (auto chunk = PlConnection::Fetch(*stream)) {
 					counts.back() += NumericCast<int64_t>(chunk->size());
-					AppendRows(*chunk, row);
+					CollectRows(step, found, *chunk, row);
 				}
 			}
 		}
+		AddFound(step, found);
 	}
 	StoreCounts(counts);
 	Advance();
 }
 
-void PlExecutor::CheckColumns(idx_t column_count, const char *source) const {
-	if (column_count != program.columns.size()) {
-		throw BinderException("%s gives %llu columns, RETURNS TABLE has %llu", source, column_count,
-		                      program.columns.size());
+void PlExecutor::CheckColumns(const PlStep &step, idx_t column_count, const char *source) const {
+	auto expected = GetColumnCount(step);
+	if (column_count == expected) {
+		return;
 	}
+	if (step.table.IsValid()) {
+		throw BinderException("%s gives %llu columns for %llu of the table variable \"%s\"", source, column_count,
+		                      expected, program.tables[step.table.GetIndex()].name.GetIdentifierName());
+	}
+	throw BinderException("%s gives %llu columns, RETURNS TABLE has %llu", source, column_count, expected);
 }
 
 bool PlExecutor::ReturnChunk(const PlStep &step) {
 	auto &state = GetQueryState(step);
 	if (!state.stream) {
 		state.stream = StartQuery(step, 0);
-		CheckColumns(state.stream->ColumnCount(), "the query");
+		CheckColumns(step, state.stream->ColumnCount(), "the query");
 		state.connection = std::move(home.connections.back());
 		home.connections.pop_back();
 		state.rows_given = 0;
@@ -816,7 +979,7 @@ bool PlExecutor::ReturnChunk(const PlStep &step) {
 			return false;
 		}
 		state.rows_given += NumericCast<int64_t>(chunk->size());
-		AppendRows(*chunk, 0);
+		CollectRows(step, *returned, *chunk, 0);
 	} while (to_end);
 	return true;
 }
@@ -1312,7 +1475,7 @@ void PlExecutor::CheckCalledRows(const PlStep &step, const PlProcedure &procedur
 		                      step.procedure.ToString());
 	}
 	if (has_rows) {
-		CheckColumns(procedure.program->columns.size(), "the procedure");
+		CheckColumns(step, procedure.program->columns.size(), "the procedure");
 	}
 }
 
@@ -1343,7 +1506,7 @@ void PlExecutor::EndCall(PlExecutor &callee) {
 			DataChunk chunk;
 			chunk.Initialize(context, callee.program.columns);
 			for (given->Scan(chunk); chunk.size() > 0; given->Scan(chunk)) {
-				AppendRows(chunk, 0);
+				CollectRows(step, *returned, chunk, 0);
 				chunk.Reset();
 			}
 			StoreCounts({NumericCast<int64_t>(given->Count())});

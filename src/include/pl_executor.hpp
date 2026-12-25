@@ -37,7 +37,7 @@ public:
 	bool Next();
 };
 
-//! What RETURN NEXT and RETURN QUERY gave: the number of the call, then the columns
+//! What RETURN NEXT and RETURN QUERY gave, or a table variable: the number of the call, then the columns
 class PlRows {
 public:
 	PlRows(ClientContext &context, const vector<LogicalType> &columns);
@@ -47,8 +47,13 @@ public:
 	void Append(PlRows &other);
 	//! The next rows without the numbers, copied: they do not need this object. No rows at the end
 	void Scan(DataChunk &result);
-	//! Drops the rows
+	//! Drops the rows. Who reads them at this moment keeps them
 	void Clear();
+	//! .. those of some calls
+	void Remove(const SelectionVector &calls, idx_t count);
+	const shared_ptr<ColumnDataCollection> &GetCollection() const {
+		return rows;
+	}
 	idx_t Count() const {
 		return rows->Count();
 	}
@@ -56,7 +61,8 @@ public:
 	void GetLists(Vector &result, idx_t call_count) const;
 
 private:
-	unique_ptr<ColumnDataCollection> rows;
+	BufferManager &buffer_manager;
+	shared_ptr<ColumnDataCollection> rows;
 	ColumnDataScanState scan;
 	bool is_scanning = false;
 };
@@ -104,7 +110,7 @@ private:
 		optional<bool> can_batch;
 		//! .. and what it gives then
 		PlQueryLook look;
-		//! RETURN_QUERY: a query whose rows leave while it runs, and how many have
+		//! ADD_ROWS: a query whose rows leave while it runs, and how many have
 		unique_ptr<PlConnection> connection;
 		unique_ptr<QueryResultStream<>> stream;
 		int64_t rows_given = 0;
@@ -136,17 +142,32 @@ private:
 	void RunQuery(const PlStep &step);
 	//! Runs it once for all of them. The columns get the values of the only row that each has, or NULL. False: it has
 	//! to run row by row, which gives the same answer or the right error
-	bool RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts);
+	bool RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts,
+	              optional_ptr<PlRows> found = nullptr);
 	unique_ptr<QueryResultStream<>> StartBatch(const PlStep &step);
 	void FillFromBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts);
 	//! The same for a query that gives rows of the result
-	void ReturnFromBatch(const PlStep &step, vector<int64_t> &counts);
-	void ReturnRow(const PlStep &step);
-	void ReturnQuery(const PlStep &step);
+	void CollectFromBatch(const PlStep &step, PlRows &found, vector<int64_t> &counts);
+	void AddRow(const PlStep &step);
+	void AddQueryRows(const PlStep &step);
 	//! A chunk of the query. False: that was all
 	bool ReturnChunk(const PlStep &step);
-	void CheckColumns(idx_t column_count, const char *source) const;
-	void AppendRows(DataChunk &chunk, idx_t row);
+	//! The types that the rows of the step get
+	const vector<LogicalType> &GetRowTypes(const PlStep &step) const;
+	//! How many columns its query has to give
+	idx_t GetColumnCount(const PlStep &step) const;
+	void CheckColumns(const PlStep &step, idx_t column_count, const char *source) const;
+	//! Puts the values into the columns of the table variable
+	void Collect(const PlStep &step, PlRows &found, Vector &numbers, vector<Vector> &values, idx_t value_count);
+	void CollectRows(const PlStep &step, PlRows &found, DataChunk &chunk, idx_t row);
+	//! Gives the rows to the result or to the table variable
+	void AddFound(const PlStep &step, PlRows &found);
+	//! Adds the table variables that the statement reads. The call is the number that their rows have
+	void AddTables(const PlStep &step, SQLStatement &statement, const ParsedExpression &call);
+	void AddTables(const PlStep &step, SQLStatement &statement, idx_t row);
+	void CheckTableNames(const PlStep &step);
+	//! That of a call further out of the same procedure, or a new one
+	shared_ptr<PlRows> GetSharedTable(idx_t index);
 	bool CanBatch(const PlStep &step);
 	//! The variables of a row that the query of the step uses
 	identifier_map_t<BoundParameterData> GetParameters(const PlStep &step, idx_t row);
@@ -166,7 +187,7 @@ private:
 	unique_ptr<SQLStatement> InsertValues(const PlStep &step, idx_t row,
 	                                      identifier_map_t<BoundParameterData> &parameters);
 	//! Reads the rest of the queries that run along with a loop: a write must not change what they still have to give
-	void FinishStreams();
+	void FinishStreams(optional_ptr<PlRows> table = nullptr);
 	//! Whether the transaction reaches a database that is not DuckDB's. It may allow one query at a time, as Postgres
 	bool UsesOtherDatabases() const;
 	void ReadAhead(PlCursor &cursor, QueryResultStream<> &stream);
@@ -191,8 +212,8 @@ private:
 	void EndCall(PlExecutor &callee);
 	//! What DuckDB does for a statement before it starts
 	void StartWrites(const StatementProperties &properties);
-	//! Of this body only
-	void FinishOwnStreams();
+	//! Of this body only. With a table variable: those that read it
+	void FinishOwnStreams(optional_ptr<PlRows> table = nullptr);
 	void ForgetChecks();
 
 	unique_ptr<PlHome> own_home;
@@ -213,6 +234,8 @@ private:
 	vector<unique_ptr<StepState>> states;
 	//! For each OPEN those of the rows
 	unordered_map<idx_t, vector<unique_ptr<PlCursor>>> cursors;
+	//! The table variables, each with the rows of all calls
+	vector<shared_ptr<PlRows>> tables;
 	//! Not set without RETURNS TABLE
 	unique_ptr<PlRows> returned;
 	//! Whether to stop when there are rows for a vector

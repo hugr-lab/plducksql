@@ -44,7 +44,9 @@ namespace {
 unique_ptr<PlProgram> CompileProcedure(ClientContext &home, const PlStoredObject &object,
                                        const PlSignature &signature) {
 	auto block = ParsePlFunctionBody(home, object.body, signature);
-	return CompilePlPlan(home, BuildPlPlan(std::move(block)), object.body, signature);
+	auto program = CompilePlPlan(home, BuildPlPlan(std::move(block)), object.body, signature);
+	program->identity = object.header.ToValue().ToString() + object.body;
+	return program;
 }
 
 } // namespace

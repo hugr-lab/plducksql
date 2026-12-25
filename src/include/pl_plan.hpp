@@ -4,7 +4,7 @@
 
 namespace plducksql {
 
-enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE, CALL, ROWS };
+enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE, CALL, ROWS, TABLE };
 
 //! A step of the procedure plan: control flow is ours, a RUN holds a query for DuckDB to plan
 struct PlPlanNode {
@@ -21,7 +21,9 @@ struct PlPlanNode {
 	vector<Identifier> targets;
 	bool by_column = false;
 	bool materialize = false;
-	//! ASSIGN of a declaration: the type of the variable, see PlVariable::RECORD
+	//! TABLE
+	bool is_shared = false;
+	//! ASSIGN of a declaration: the type of the variable, see PlVariable::RECORD. TABLE: a STRUCT of the columns
 	optional<LogicalType> declared_type;
 	//! BLOCK in an IF: the last branch, without a condition
 	bool is_else = false;
@@ -41,6 +43,8 @@ struct PlPlanNode {
 
 public:
 	string TypeName() const;
+	//! TABLE: the names and types
+	const child_list_t<LogicalType> &GetColumns() const;
 	//! What the node does, without its children
 	string ToString() const;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pl_plan.hpp"
+#include "pl_table_variable.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/planner/expression.hpp"
@@ -23,9 +24,11 @@ enum class PlStepType : uint8_t {
 	FETCH,
 	CLOSE,
 	CALL,
-	//! RETURN NEXT and RETURN QUERY
-	RETURN_ROW,
-	RETURN_QUERY
+	//! RETURN NEXT and RETURN QUERY. With a table variable: INSERT INTO t and t := query
+	ADD_ROW,
+	ADD_ROWS,
+	//! The DECLARE of a table variable: no rows
+	CLEAR_TABLE
 };
 
 //! A variable at some place of a block
@@ -48,7 +51,7 @@ struct PlStep {
 	//! The place in the text of the body, for an error
 	QueryLocation location;
 	//! ASSIGN: the value, of the type of the variable; JUMP_*: the condition; RAISE: the values, as text;
-	//! RETURN_ROW: those of the columns
+	//! ADD_ROW: those of the columns
 	vector<unique_ptr<Expression>> expressions;
 	//! The same before binding, when it reads or sets a variable of a FOR or a record: the query gives its type
 	vector<unique_ptr<ParsedExpression>> unbound;
@@ -76,6 +79,16 @@ struct PlStep {
 	idx_t open = 0;
 	//! RUN: whether it sets FOUND and ROW_COUNT, as a statement does and a query inside an expression does not
 	bool sets_state = false;
+	//! ADD_ROW, ADD_ROWS, CLEAR_TABLE: the table variable. Without it the rows are the result
+	optional_idx table;
+	//! ADD_ROWS: in place of the rows that are there
+	bool replaces = false;
+	//! ADD_ROWS: for each column of the table that of the query, or none. Empty: one by one
+	vector<optional_idx> columns;
+	//! The table variables that the statement reads
+	vector<idx_t> tables;
+	//! Table variables that the statement names: a table of the database with the same bare name is an error
+	vector<idx_t> named_tables;
 	//! CALL. What the arguments are is known when the procedure is found
 	QualifiedName procedure;
 	bool takes_code = false;
@@ -88,6 +101,8 @@ struct PlStep {
 struct PlProgram {
 	//! To show the line of an error
 	string body;
+	//! Of a procedure: which one it is, for its SHARED tables
+	string identity;
 	//! UNKNOWN for a variable of a FOR and for a record
 	vector<LogicalType> slots;
 	vector<PlStep> steps;
@@ -99,6 +114,8 @@ struct PlProgram {
 	idx_t result_slot = 0;
 	//! RETURNS TABLE: the types of the columns
 	vector<LogicalType> columns;
+	//! The table variables
+	vector<PlTable> tables;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;
 };

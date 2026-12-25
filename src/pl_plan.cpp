@@ -29,6 +29,14 @@ unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
 	result->label = block.label;
 	// a block in a loop declares its variables anew at every turn, so NULL is assigned too
 	for (auto &variable : block.variables) {
+		if (variable.is_table) {
+			auto table = make_uniq<PlPlanNode>(PlPlanType::TABLE, variable.location);
+			table->targets.push_back(variable.name);
+			table->declared_type = variable.type;
+			table->is_shared = variable.is_shared;
+			result->children.push_back(std::move(table));
+			continue;
+		}
 		auto assign = make_uniq<PlPlanNode>(PlPlanType::ASSIGN, variable.location);
 		assign->targets.push_back(variable.name);
 		assign->declared_type = variable.type;
@@ -177,8 +185,17 @@ string PlPlanNode::TypeName() const {
 		return "CALL";
 	case PlPlanType::ROWS:
 		return "ROWS";
+	case PlPlanType::TABLE:
+		return "TABLE";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
+}
+
+const child_list_t<LogicalType> &PlPlanNode::GetColumns() const {
+	if (!declared_type) {
+		throw InternalException("plducksql: a table variable without columns");
+	}
+	return StructType::GetChildTypes(*declared_type);
 }
 
 string PlPlanNode::ToString() const {
@@ -228,6 +245,15 @@ string PlPlanNode::ToString() const {
 			result += ", " + value->ToString();
 		}
 		return result;
+	}
+	case PlPlanType::TABLE: {
+		auto &columns = GetColumns();
+		return (is_shared ? "SHARED " : "") + Quoted(targets[0]) + " (" +
+		       StringUtil::Join(columns, columns.size(), ", ",
+		                        [](const pair<Identifier, LogicalType> &column) {
+			                        return Quoted(column.first) + " " + column.second.ToString();
+		                        }) +
+		       ")";
 	}
 	case PlPlanType::ROWS:
 		return StringUtil::Join(values, values.size(), ", ",

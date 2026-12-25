@@ -1,0 +1,465 @@
+# name: test/sql/table_variable.test
+# description: spec 003, step 5 - tables that live in a call
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE edges AS SELECT i AS a, i + 1 AS b FROM range(50) r(i) UNION ALL SELECT i, i + 7 FROM range(50) r(i);
+
+# --- the same answers row by row and on a batch --------------------------------------------------------
+
+foreach batch 0 2 8
+
+statement ok
+SET plducksql_batch_rows = {batch};
+
+# a work list: replaced by a query that reads it, calls end at different turns
+statement ok
+CREATE OR REPLACE FUNCTION reach(start BIGINT) RETURNS BIGINT AS $$ DECLARE
+  todo TABLE (n BIGINT); seen TABLE (n BIGINT, depth INT); d INT := 0;
+BEGIN
+  INSERT INTO todo VALUES (start);
+  WHILE EXISTS (FROM todo) LOOP
+    INSERT INTO seen SELECT n, d FROM todo;
+    todo := SELECT DISTINCT b FROM edges JOIN todo ON a = todo.n WHERE b NOT IN (SELECT n FROM seen);
+    d := d + 1;
+  END LOOP;
+  RETURN (SELECT count(*) FROM seen);
+END $$;
+
+query II
+WITH RECURSIVE walk AS (SELECT i AS start, i AS n FROM range(60) t(i)
+  UNION SELECT start, b FROM walk JOIN edges ON a = n)
+SELECT count(*), count(*) FILTER (reach(start) <> c) FROM (SELECT start, count(*) AS c FROM walk GROUP BY start);
+----
+60	0
+
+# each call has its own rows, NULL and text too; a column without a value is NULL; FOUND and ROW_COUNT
+statement ok
+CREATE OR REPLACE FUNCTION own(n BIGINT) RETURNS VARCHAR AS $$ DECLARE t TABLE (i BIGINT, s VARCHAR, l INT[]); c VARCHAR := ''; BEGIN
+  t := SELECT i, 'v' || i, [i, n] FROM range(n % 5) r(i);
+  c := row_count || found;
+  INSERT INTO t (s, i) VALUES (NULL, n);
+  c := c || row_count || found;
+  INSERT INTO t (l) SELECT [i] FROM range(n % 3) r(i);
+  c := c || row_count || found;
+  RETURN c || ' ' || (SELECT concat_ws('|', count(*), count(i), sum(i), string_agg(s, ',' ORDER BY s), sum(len(l))) FROM t);
+END $$;
+
+query II
+SELECT count(*), count(DISTINCT own(i)) FILTER (split_part(own(i), ' ', 2) NOT LIKE (i % 5 + 1 + i % 3) || '|' || (i % 5 + 1) || '|%')
+FROM range(3000) r(i);
+----
+3000	0
+
+query I
+SELECT own(7);
+----
+2true1true1true 4|3|8|v0,v1|5
+
+query I
+SELECT own(5);
+----
+0false1true2true 3|1|5|2
+
+# a function with rows, a block that is entered again starts with an empty table
+statement ok
+CREATE OR REPLACE FUNCTION turns(n INT) RETURNS TABLE (turn BIGINT, c BIGINT, outside BIGINT) AS $$ DECLARE every TABLE (i BIGINT); BEGIN
+  FOR turn_no IN FROM range(n) LOOP
+    DECLARE t TABLE (i BIGINT); BEGIN
+      INSERT INTO t VALUES (1), (2);
+      INSERT INTO t FROM t;
+      INSERT INTO every SELECT i FROM t;
+      RETURN QUERY SELECT turn_no, (SELECT count(*) FROM t), count(*) FROM every;
+    END;
+  END LOOP;
+END $$;
+
+query III
+FROM turns(3);
+----
+0	4	4
+1	4	8
+2	4	12
+
+query IIII rowsort
+SELECT x, count(*), max(q.c), max(outside) FROM (SELECT i % 4 AS x FROM range(40) r(i)) v, turns(v.x::INT) q GROUP BY x;
+----
+1	10	4	4
+2	20	4	8
+3	30	4	12
+
+# a loop reads the rows of its start
+statement ok
+CREATE OR REPLACE FUNCTION grow(n BIGINT) RETURNS BIGINT AS $$ DECLARE t TABLE (i BIGINT); c BIGINT := 0; BEGIN
+  t := FROM range(n);
+  FOR x IN FROM t LOOP
+    INSERT INTO t VALUES (x); INSERT INTO t SELECT x; c := c + 1;
+    IF c = 2 THEN t := SELECT i FROM t; END IF;
+  END LOOP;
+  RETURN c * 100000 + (SELECT count(*) FROM t);
+END $$;
+
+query III
+SELECT grow(0), grow(5), grow(5000);
+----
+0	500015	500015000
+
+query I
+SELECT count(*) FROM range(100) r(i) WHERE grow(i) <> i * 100003;
+----
+0
+
+endloop
+
+# --- names -------------------------------------------------------------------------------------------
+
+# it is an error to have a table of the database with the same name, in a query and as a target
+statement error
+DO $$ DECLARE edges TABLE (a INT); n INT; BEGIN n := SELECT count(*) FROM edges; END $$;
+----
+"edges" is both a table variable and a table of the database
+
+statement error
+DO $$ DECLARE edges TABLE (a INT); BEGIN INSERT INTO edges VALUES (1); END $$;
+----
+"edges" is both a table variable and a table of the database
+
+statement error
+DO $$ DECLARE edges TABLE (a INT); BEGIN INSERT INTO edges SELECT 1; END $$;
+----
+"edges" is both a table variable and a table of the database
+
+statement error
+CREATE OR REPLACE FUNCTION f(n INT) RETURNS INT AS $$ DECLARE edges TABLE (a INT); BEGIN RETURN (SELECT count(*) FROM edges); END $$;
+SELECT count(f(i::INT)) FROM range(100) r(i);
+----
+"edges" is both a table variable and a table of the database
+
+# main.edges is the table, a CTE hides the variable, and so does an inner one
+statement ok
+DO $$ DECLARE edges TABLE (a INT); t TABLE (a INT); n INT; BEGIN
+  edges := SELECT 1;
+  n := SELECT count(*) FROM main.edges;
+  IF n <> 100 THEN RAISE EXCEPTION 'table %', n; END IF;
+  n := WITH edges AS (SELECT 5 AS a) SELECT a FROM edges;
+  IF n <> 5 THEN RAISE EXCEPTION 'CTE %', n; END IF;
+  INSERT INTO t VALUES (3);
+  n := SELECT a + (WITH t AS (SELECT 10 AS a) SELECT a FROM t) + (WITH u AS (FROM t) SELECT a FROM u) FROM t;
+  IF n <> 16 THEN RAISE EXCEPTION 'inner %', n; END IF;
+  WITH u AS (SELECT a + 1 AS a FROM t) INSERT INTO t FROM u;
+  n := SELECT sum(a) FROM t;
+  IF n <> 7 THEN RAISE EXCEPTION 'WITH INSERT %', n; END IF;
+END $$;
+
+statement error
+DO $$ DECLARE t TABLE (a INT); n INT; BEGIN n := WITH t AS (SELECT a + 1 AS a FROM t) SELECT a FROM t; END $$;
+----
+Circular reference to CTE "t"
+
+# a view would outlive it
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN CREATE VIEW v AS FROM t; END $$;
+----
+Table with name t does not exist
+
+# in an expression, an argument and a recursive query
+statement ok
+CREATE PROCEDURE takes(n BIGINT) AS $$ BEGIN IF n <> 2 THEN RAISE EXCEPTION 'got %', n; END IF; END $$;
+
+statement ok
+DO $$ DECLARE t TABLE (a INT); n BIGINT; BEGIN
+  INSERT INTO t VALUES (1);
+  n := (SELECT max(a) FROM t) + (SELECT count(*) FROM t);
+  CALL takes(n);
+  CALL takes((SELECT count(*) + 1 FROM t));
+  n := WITH RECURSIVE r AS (SELECT a FROM t UNION ALL SELECT r.a + 1 FROM r, t WHERE r.a < 5) SELECT sum(a) FROM r;
+  CALL takes(n - 13);
+END $$;
+
+# a batch that fails halfway leaves nothing behind: the rows run again one by one
+statement ok
+CREATE FUNCTION halfway(n BIGINT) RETURNS BIGINT AS $$ DECLARE t TABLE (a BIGINT); BEGIN
+  INSERT INTO t VALUES (n);
+  INSERT INTO t SELECT CASE WHEN a = 2900 THEN ('no' || a)::BIGINT ELSE a END FROM t, range(3);
+  RETURN (SELECT count(*) FROM t);
+END $$;
+
+query III
+SELECT count(*), min(c), max(c) FROM (SELECT TRY(halfway(i)) AS c FROM range(2900) r(i));
+----
+2900	4	4
+
+statement error
+SELECT count(halfway(i)) FROM range(3000) r(i);
+----
+Could not convert string 'no2900' to INT64
+
+statement error
+DO $$ DECLARE t TABLE (a INT); t INT; BEGIN END $$;
+----
+the variable "t" is already declared
+
+statement error
+DO $$ DECLARE t TABLE (a INT, A INT); BEGIN END $$;
+----
+the column "A" is there twice
+
+statement error
+DO $$ BEGIN DECLARE t TABLE (a INT); BEGIN END; INSERT INTO t VALUES (1); END $$;
+----
+Table with name t does not exist
+
+# --- in writing statements ------------------------------------------------------------------------------
+
+statement ok
+DO $$ DECLARE t TABLE (a INT); BEGIN
+  INSERT INTO t VALUES (1), (2);
+  CREATE TABLE made AS SELECT a + 1 AS a FROM t;
+  INSERT INTO made FROM t;
+  UPDATE made SET a = made.a * 10 FROM t WHERE t.a = made.a;
+  DELETE FROM made WHERE a IN (SELECT a + 1 FROM t);
+  MERGE INTO made USING t ON made.a = t.a * 10 WHEN MATCHED THEN UPDATE SET a = t.a + 100;
+  COPY (FROM t) TO '{TEST_DIR}/table_variable.csv';
+END $$;
+
+query I
+FROM made ORDER BY a;
+----
+101
+102
+102
+
+query I
+SELECT sum(a) FROM '{TEST_DIR}/table_variable.csv';
+----
+3
+
+# --- what is not there ----------------------------------------------------------------------------------
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN UPDATE t SET a = 1; END $$;
+----
+the table variable "t" is changed by t := SELECT .. and INSERT INTO t
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN DELETE FROM t; END $$;
+----
+the table variable "t" is changed by
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN MERGE INTO t USING edges ON t.a = edges.a WHEN MATCHED THEN DELETE; END $$;
+----
+the table variable "t" is changed by
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN COPY t FROM 'x.csv'; END $$;
+----
+the table variable "t" is changed by
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN WITH u AS (INSERT INTO t VALUES (1) RETURNING a) SELECT * FROM u; END $$;
+----
+the table variable "t" is changed by
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t VALUES (1) RETURNING a; END $$;
+----
+takes a list of columns and a query or VALUES
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT OR REPLACE INTO t VALUES (1); END $$;
+----
+takes a list of columns and a query or VALUES
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t DEFAULT VALUES; END $$;
+----
+takes a list of columns and a query or VALUES
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t BY NAME SELECT 1 AS a; END $$;
+----
+takes a list of columns and a query or VALUES
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t (b) VALUES (1); END $$;
+----
+the table variable "t" has no column "b"
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t (a, a) VALUES (1, 2); END $$;
+----
+the column "a" is given twice
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t VALUES (1, 2); END $$;
+----
+VALUES has 2 values for 1 columns of the table variable "t"
+
+statement error
+DO $$ DECLARE t TABLE (a INT, b INT); BEGIN INSERT INTO t (b) SELECT 1, 2; END $$;
+----
+the query gives 2 columns for 1 of the table variable "t"
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN t := SELECT 1, 2; END $$;
+----
+the query gives 2 columns for 1 of the table variable "t"
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN t := 1; END $$;
+----
+the table variable "t" takes the rows of a query: t := SELECT ..
+
+statement error
+DO $$ DECLARE t TABLE (a INT); x INT; BEGIN (x, t) := SELECT 1, 2; END $$;
+----
+the table variable "t" takes whole rows
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN t := CALL p(); END $$;
+----
+the table variable "t" cannot take a return code
+
+statement error
+DO $$ DECLARE t TABLE (a INT); x INT; BEGIN x := t; END $$;
+----
+there is no variable "t"
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t VALUES ('one'); END $$;
+----
+Could not convert string 'one' to INT32
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t SELECT 'one'; END $$;
+----
+Could not convert string 'one' to INT32
+
+# a function that writes nothing else may fill one, but not a table
+statement error
+CREATE FUNCTION writes() RETURNS INT AS $$ DECLARE t TABLE (a INT); BEGIN INSERT INTO t VALUES (1); INSERT INTO made FROM t; RETURN 1; END $$;
+----
+a function only reads
+
+# a volatile function in an INSERT makes the function volatile
+statement ok
+CREATE FUNCTION dice() RETURNS DOUBLE AS $$ DECLARE t TABLE (a DOUBLE); BEGIN INSERT INTO t SELECT random(); RETURN (SELECT a FROM t); END $$;
+
+query II
+SELECT volatility, (SELECT count(DISTINCT dice()) FROM range(10)) FROM plducksql_functions() WHERE name = 'dice';
+----
+VOLATILE	10
+
+# --- the plan --------------------------------------------------------------------------------------------
+
+query III
+SELECT * FROM plducksql_plan($$ DECLARE t TABLE (a INT, "b c" VARCHAR); BEGIN t := SELECT 1, 2; INSERT INTO t VALUES (1, 'a'); END $$);
+----
+0	BLOCK	(empty)
+1	TABLE	t (a INTEGER, "b c" VARCHAR)
+1	ASSIGN	t
+2	RUN	SELECT 1, 2
+1	RUN	INSERT INTO t (VALUES (1, 'a'))
+
+# --- SHARED ----------------------------------------------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE fib(n INT, OUT r HUGEINT) AS $$ DECLARE SHARED memo TABLE (k INT, v HUGEINT); a HUGEINT; b HUGEINT; BEGIN
+  r := SELECT v FROM memo WHERE k = n;
+  IF found THEN RETURN; END IF;
+  IF n < 2 THEN r := n; ELSE CALL fib(n - 1, a); CALL fib(n - 2, b); r := a + b; END IF;
+  INSERT INTO memo VALUES (n, r);
+END $$;
+
+query I
+CALL fib(100, NULL);
+----
+354224848179261915075
+
+# through another procedure, which has a table of the same name. The next call starts anew
+statement ok
+CREATE PROCEDURE ping(n INT) RETURNS TABLE (x INT) AS $$ DECLARE SHARED s TABLE (x INT); BEGIN
+  INSERT INTO s VALUES (n);
+  IF n > 0 THEN RETURN QUERY CALL pong(n - 1); END IF;
+  IF n = 6 THEN RETURN QUERY FROM s; END IF;
+END $$;
+
+statement ok
+CREATE PROCEDURE pong(n INT) RETURNS TABLE (x INT) AS $$ DECLARE SHARED s TABLE (x INT); BEGIN
+  INSERT INTO s VALUES (-n);
+  IF n > 0 THEN RETURN QUERY CALL ping(n - 1); END IF;
+  IF n = 5 THEN RETURN QUERY SELECT x - 100 FROM s; END IF;
+END $$;
+
+loop i 0 2
+
+query I
+CALL ping(6);
+----
+-105
+-103
+-101
+6
+4
+2
+0
+
+endloop
+
+# from a block it is one outermost call each time, and an inner call may write what a loop of the outer one reads
+statement ok
+CREATE PROCEDURE below(n INT, INOUT c INT) AS $$ DECLARE SHARED s TABLE (x INT); BEGIN
+  IF n > 0 THEN INSERT INTO s VALUES (n * 1000); INSERT INTO s SELECT 1; RETURN; END IF;
+  INSERT INTO s FROM range(3);
+  FOR r IN FROM s LOOP CALL below(1, c); c := c + 1; END LOOP;
+  c := c * 100 + (SELECT count(*) FROM s);
+END $$;
+
+statement ok
+DO $$ DECLARE c INT := 0; BEGIN
+  CALL below(0, c); IF c <> 309 THEN RAISE EXCEPTION 'first %', c; END IF;
+  c := 0; CALL below(0, c); IF c <> 309 THEN RAISE EXCEPTION 'second %', c; END IF;
+END $$;
+
+statement error
+CREATE FUNCTION no(n INT) RETURNS INT AS $$ DECLARE SHARED s TABLE (x INT); BEGIN RETURN 1; END $$;
+----
+SHARED needs a procedure
+
+statement error
+DO $$ DECLARE SHARED s TABLE (x INT); BEGIN END $$;
+----
+SHARED needs a procedure
+
+statement error
+CREATE PROCEDURE no() AS $$ DECLARE SHARED s INT; BEGIN END $$;
+----
+syntax error
+
+# still a name
+statement ok
+DO $$ DECLARE shared INT := 4; BEGIN IF shared <> 4 THEN RAISE EXCEPTION 'no'; END IF; END $$;
+
+# --- memory: a table that is replaced again and again, and one larger than the limit -------------------------
+
+statement ok
+SET memory_limit = '150MB';
+
+statement ok
+SET temp_directory = '{TEST_DIR}/table_variable_spill';
+
+statement ok
+DO $$ DECLARE t TABLE (i BIGINT, s VARCHAR); n BIGINT; BEGIN
+  FOR k IN FROM range(60) LOOP t := SELECT i, 'some text that is not short ' || i FROM range(200000) r(i); END LOOP;
+  t := SELECT i, 'some text that is not short ' || i FROM range(3000000) r(i);
+  n := SELECT count(DISTINCT i) FROM t;
+  IF n <> 3000000 THEN RAISE EXCEPTION '%', n; END IF;
+END $$;

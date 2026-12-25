@@ -54,6 +54,8 @@ unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 		copy.name = variable.name;
 		copy.location = variable.location;
 		copy.type = variable.type;
+		copy.is_table = variable.is_table;
+		copy.is_shared = variable.is_shared;
 		copy.value = CopyOf(variable.value);
 		result->variables.push_back(std::move(copy));
 	}
@@ -201,7 +203,7 @@ public:
 	explicit TreeCheck(const PlSignature &signature)
 	    : has_value(signature.returns), has_rows(signature.returns_rows), is_procedure(signature.is_procedure) {
 		for (auto &parameter : signature.parameters) {
-			Declare(parameter.name, QueryLocation(), false);
+			Declare(parameter.name, QueryLocation(), VariableKind::VALUE);
 		}
 	}
 
@@ -214,7 +216,14 @@ public:
 			auto &block = node.Cast<PlBlock>();
 			Enter(block.label, false, node.location);
 			for (auto &variable : block.variables) {
-				Declare(variable.name, variable.location, variable.IsRecord());
+				if (variable.is_shared && !is_procedure) {
+					throw BinderException(variable.location,
+					                      "SHARED needs a procedure: its calls of itself share the table");
+				}
+				Declare(variable.name, variable.location,
+				        variable.is_table     ? VariableKind::TABLE
+				        : variable.IsRecord() ? VariableKind::RECORD
+				                              : VariableKind::VALUE);
 			}
 			break;
 		}
@@ -226,13 +235,20 @@ public:
 					// the loop fills the one that is declared
 					continue;
 				}
-				Declare(target, node.location, false);
+				Declare(target, node.location, VariableKind::VALUE);
 			}
 			break;
 		}
-		case PlNodeType::ASSIGN:
-			CheckTargets(node.Cast<PlAssign>().targets, node.location);
+		case PlNodeType::ASSIGN: {
+			auto &assign = node.Cast<PlAssign>();
+			CheckTargets(assign.targets, node.location);
+			if (assign.expression && IsTable(assign.targets[0])) {
+				auto &name = assign.targets[0].GetIdentifierName();
+				throw BinderException(
+				    node.location, "the table variable \"%s\" takes the rows of a query: %s := SELECT ..", name, name);
+			}
 			break;
+		}
 		case PlNodeType::CALL: {
 			auto &call = node.Cast<PlCall>();
 			if (call.returns_rows) {
@@ -242,6 +258,10 @@ public:
 				CheckTargets({call.target}, node.location);
 				if (IsRecord(call.target)) {
 					throw BinderException(node.location, "the record \"%s\" cannot take a return code",
+					                      call.target.GetIdentifierName());
+				}
+				if (IsTable(call.target)) {
+					throw BinderException(node.location, "the table variable \"%s\" cannot take a return code",
 					                      call.target.GetIdentifierName());
 				}
 			}
@@ -282,9 +302,11 @@ private:
 		scopes.push_back({label, is_loop});
 	}
 
+	enum class VariableKind : uint8_t { VALUE, RECORD, TABLE };
+
 	struct Variable {
 		Identifier name;
-		bool is_record;
+		VariableKind kind;
 	};
 
 	vector<Variable>::const_iterator FindVariable(const Identifier &name) const {
@@ -298,10 +320,15 @@ private:
 
 	bool IsRecord(const Identifier &name) const {
 		auto entry = FindVariable(name);
-		return entry != variables.end() && entry->is_record;
+		return entry != variables.end() && entry->kind == VariableKind::RECORD;
 	}
 
-	void Declare(const Identifier &name, QueryLocation location, bool is_record) {
+	bool IsTable(const Identifier &name) const {
+		auto entry = FindVariable(name);
+		return entry != variables.end() && entry->kind == VariableKind::TABLE;
+	}
+
+	void Declare(const Identifier &name, QueryLocation location, VariableKind kind) {
 		if (name == Identifier("found") || name == Identifier("row_count")) {
 			throw BinderException(location, "\"%s\" tells what the last statement did, a variable needs another name",
 			                      name.GetIdentifierName());
@@ -309,7 +336,7 @@ private:
 		if (IsVariable(name)) {
 			throw BinderException(location, "the variable \"%s\" is already declared", name.GetIdentifierName());
 		}
-		variables.push_back({name, is_record});
+		variables.push_back({name, kind});
 	}
 
 	void CheckTargets(const vector<Identifier> &targets, QueryLocation location) const {
@@ -320,6 +347,10 @@ private:
 			}
 			if (targets.size() > 1 && IsRecord(target)) {
 				throw BinderException(location, "the record \"%s\" takes a whole row: %s := (SELECT ..)",
+				                      target.GetIdentifierName(), target.GetIdentifierName());
+			}
+			if (targets.size() > 1 && IsTable(target)) {
+				throw BinderException(location, "the table variable \"%s\" takes whole rows: %s := SELECT ..",
 				                      target.GetIdentifierName(), target.GetIdentifierName());
 			}
 			for (idx_t j = 0; j < i; j++) {
