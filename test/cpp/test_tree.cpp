@@ -143,8 +143,27 @@ static void TestWalk() {
 	con.Rollback();
 }
 
+static void TestRows() {
+	DuckDB db;
+	db.LoadStaticExtension<PlducksqlExtension>();
+	Connection con(db);
+	con.BeginTransaction();
+	PlSignature signature;
+	signature.returns_rows = LogicalType::STRUCT({{Identifier("a"), LogicalType::INTEGER}});
+	auto block = ParsePlFunctionBody(
+	    *con.context, "DECLARE c INT; BEGIN RETURN NEXT 1, 2; RETURN QUERY SELECT 3; c := CALL p(4); END", signature);
+	auto copy = block->CopyBlock();
+	CheckEqual(PlanToString(*BuildPlPlan(std::move(copy))),
+	           "BLOCK[ ASSIGN[c INTEGER := NULL] ROWS[1, 2] ROWS[ RUN[SELECT 3]] CALL[c := p(4)]]", "rows in a plan");
+	Replace replace(*con.context);
+	replace.VisitNode(*block);
+	CheckEqual(StringUtil::Join(replace.seen, " | "), "INTEGER | 1 | 2 | SELECT 3 | 4", "a walk sees returned rows");
+	con.Rollback();
+}
+
 void TestTree() {
 	TestConnections();
 	TestOtherGrammar();
 	TestWalk();
+	TestRows();
 }

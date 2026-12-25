@@ -100,7 +100,19 @@ unique_ptr<PlPlanNode> BuildRaise(PlRaise &raise) {
 unique_ptr<PlPlanNode> BuildCall(PlCall &call) {
 	auto result = make_uniq<PlPlanNode>(PlPlanType::CALL, call.location);
 	result->procedure = call.name;
+	if (!call.target.empty()) {
+		result->targets.push_back(call.target);
+	}
 	result->arguments = std::move(call.arguments);
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildRows(PlReturnRows &rows) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::ROWS, rows.location);
+	result->values = std::move(rows.values);
+	if (rows.query) {
+		result->children.push_back(BuildRun(std::move(rows.query), rows.location));
+	}
 	return result;
 }
 
@@ -122,6 +134,8 @@ unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
 		return BuildRaise(node.Cast<PlRaise>());
 	case PlNodeType::CALL:
 		return BuildCall(node.Cast<PlCall>());
+	case PlNodeType::RETURN_ROWS:
+		return BuildRows(node.Cast<PlReturnRows>());
 	}
 	throw InternalException("plducksql: unknown node of a body");
 }
@@ -160,6 +174,8 @@ string PlPlanNode::TypeName() const {
 		return "RAISE";
 	case PlPlanType::CALL:
 		return "CALL";
+	case PlPlanType::ROWS:
+		return "ROWS";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }
@@ -212,8 +228,11 @@ string PlPlanNode::ToString() const {
 		}
 		return result;
 	}
+	case PlPlanType::ROWS:
+		return StringUtil::Join(values, values.size(), ", ",
+		                        [](const unique_ptr<ParsedExpression> &value) { return value->ToString(); });
 	case PlPlanType::CALL:
-		return procedure.ToString() + "(" +
+		return (targets.empty() ? "" : Quoted(targets[0]) + " := ") + procedure.ToString() + "(" +
 		       StringUtil::Join(arguments, arguments.size(), ", ",
 		                        [](const FunctionArgument &argument) {
 			                        auto name = argument.HasName() ? Quoted(argument.GetName()) + " => " : "";

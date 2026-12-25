@@ -31,7 +31,7 @@ public:
 	}
 };
 
-enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE, CALL };
+enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE, CALL, RETURN_ROWS };
 
 //! A statement of a body. The leaves are DuckDB's own statements, expressions and types
 class PlNode {
@@ -214,7 +214,25 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! CALL p(a, n => x): a procedure of the language, looked up when it is reached
+//! RETURN NEXT a, b and RETURN QUERY query: rows of the result. The body goes on after it
+class PlReturnRows : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::RETURN_ROWS;
+
+	explicit PlReturnRows(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	//! One row, a value for each column
+	vector<unique_ptr<ParsedExpression>> values;
+	//! Or not set
+	unique_ptr<SQLStatement> query;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+//! CALL p(a, n => x), code := CALL p(..): a procedure of the language, looked up when it is reached
 class PlCall : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::CALL;
@@ -223,6 +241,8 @@ public:
 	}
 
 	QualifiedName name;
+	//! The variable that takes the return code, may be empty
+	Identifier target;
 	//! In the place of an OUT or INOUT parameter stands the name of a variable
 	vector<FunctionArgument> arguments;
 
@@ -247,8 +267,10 @@ struct PlSignature {
 	//! A label for the parameters
 	Identifier name;
 	vector<PlParameter> parameters;
-	//! Of a function. Not set: a block or a procedure
+	//! Of a function with one value
 	optional<LogicalType> returns;
+	//! RETURNS TABLE of a function or a procedure: a STRUCT of the columns
+	optional<LogicalType> returns_rows;
 	bool is_procedure = false;
 };
 

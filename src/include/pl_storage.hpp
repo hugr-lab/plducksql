@@ -19,10 +19,15 @@ constexpr const char *PL_CALL_IMMUTABLE = "plducksql_call_immutable";
 constexpr const char *PL_CALL_STABLE = "plducksql_call_stable";
 constexpr const char *PL_CALL_VOLATILE = "plducksql_call_volatile";
 constexpr const char *PL_CALL_PROCEDURE = "plducksql_call_procedure";
+//! The same for a function with rows
+constexpr const char *PL_ROWS_IMMUTABLE = "plducksql_rows_immutable";
+constexpr const char *PL_ROWS_STABLE = "plducksql_rows_stable";
+constexpr const char *PL_ROWS_VOLATILE = "plducksql_rows_volatile";
 
 //! What the macro keeps next to the body. All of it is text, to be read in the catalog and to survive an EXPORT
 struct PlHeader {
 	static constexpr const char *FUNCTION = "function";
+	static constexpr const char *TABLE_FUNCTION = "table function";
 	static constexpr const char *PROCEDURE = "procedure";
 
 	string kind = FUNCTION;
@@ -34,7 +39,7 @@ struct PlHeader {
 	vector<string> types;
 	//! in, out or inout
 	vector<string> modes;
-	//! Empty for a procedure
+	//! RETURNS TABLE is kept as a STRUCT. Empty for a procedure without rows
 	string returns;
 	//! The search path of the author, for the names in the body
 	string path;
@@ -45,6 +50,8 @@ public:
 	static PlHeader FromValue(const Value &value);
 	//! With the types bound. The names in them are those of the context
 	PlSignature GetSignature(ClientContext &context) const;
+	//! What the result was called in CREATE
+	string ReturnsToString() const;
 };
 
 //! An object of ours, as the catalog has it

@@ -354,6 +354,7 @@ static void TestProcedure(DuckDB &db) {
 	    Identifier("p"),
 	    {{Identifier("n"), LogicalType::INTEGER}, {Identifier("d"), LogicalType::INTEGER, PlParameterMode::OUT}},
 	    {},
+	    {},
 	    true};
 	auto program =
 	    CompilePlPlan(*con.context, BuildPlPlan(ParsePlFunctionBody(*con.context, body, signature)), body, signature);
@@ -396,6 +397,31 @@ static void TestProcedure(DuckDB &db) {
 }
 
 //! A block hears the cancellation, in a loop and in a query, and the connection lives on
+//! The rows of a function leave while it runs: what is left of it goes with the query, at any moment
+static void TestAbandonedRows(DuckDB &db) {
+	Connection con(db);
+	for (string give :
+	     {"RETURN NEXT 1;", "RETURN QUERY FROM range(1000000);", "FOR i IN FROM t LOOP RETURN NEXT i; END LOOP;"}) {
+		con.Query("CREATE OR REPLACE TABLE t AS FROM range(100000)");
+		auto created = con.Query("CREATE OR REPLACE FUNCTION endless() RETURNS TABLE (i BIGINT) AS $$ BEGIN LOOP " +
+		                         give + " END LOOP; END $$");
+		Check(!created->HasError(), "endless: " + (created->HasError() ? created->GetError() : give));
+		for (idx_t chunks : {0, 1, 3}) {
+			QueryResultStream<> stream(con.Submit("FROM endless()"));
+			for (idx_t i = 0; i < chunks; i++) {
+				auto chunk = stream.Fetch();
+				Check(chunk && chunk->size() > 0, "a chunk of endless rows");
+			}
+		}
+		// the next statement ends the query before it
+		Check(!con.Query("SELECT 1")->HasError(), "a query after an abandoned one");
+		Connection other(db);
+		QueryResultStream<> stream(other.Submit("FROM endless()"));
+		Check(stream.Fetch() != nullptr, "a chunk on another connection");
+		// here the connection goes with the query
+	}
+}
+
 static void TestCancel(Connection &con, const string &block) {
 	std::atomic<bool> done {false};
 	string error;
@@ -460,8 +486,15 @@ void TestExecutor() {
 	TestFailingFunctions(db);
 	TestProcedure(db);
 	TestBuffers(con);
+	TestAbandonedRows(db);
 	// no loop and not deep, but it would never end
 	con.Query("CREATE PROCEDURE tree(n INT) AS $$ BEGIN IF n > 0 THEN CALL tree(n - 1); CALL tree(n - 1); END IF; "
 	          "END $$");
 	TestCancel(con, "CALL tree(60)");
+	con.Query("CREATE FUNCTION rows_forever() RETURNS TABLE (i INT) AS $$ BEGIN LOOP RETURN NEXT 1; END LOOP; END $$");
+	con.Query(
+	    "CREATE FUNCTION no_rows(n INT) RETURNS TABLE (i INT) AS $$ BEGIN LOOP n := n + 1; n := 0; END LOOP; END $$");
+	TestCancel(con, "SELECT count(*) FROM rows_forever()");
+	TestCancel(con, "FROM no_rows(1)");
+	TestCancel(con, "SELECT count(*) FROM range(100) r(x), no_rows(x::INT)");
 }

@@ -37,6 +37,30 @@ public:
 	bool Next();
 };
 
+//! What RETURN NEXT and RETURN QUERY gave: the number of the call, then the columns
+class PlRows {
+public:
+	PlRows(ClientContext &context, const vector<LogicalType> &columns);
+
+	//! The values are cast to the columns. The numbers are BIGINT, as many as there are rows
+	void Append(ClientContext &context, Vector &numbers, vector<Vector> &values, idx_t count);
+	void Append(PlRows &other);
+	//! The next rows without the numbers, copied: they do not need this object. No rows at the end
+	void Scan(DataChunk &result);
+	//! Drops the rows
+	void Clear();
+	idx_t Count() const {
+		return rows->Count();
+	}
+	//! For each of the calls the list of its rows
+	void GetLists(Vector &result, idx_t call_count) const;
+
+private:
+	unique_ptr<ColumnDataCollection> rows;
+	ColumnDataScanState scan;
+	bool is_scanning = false;
+};
+
 //! Runs a program for up to a vector of rows at once: each row has variables and a place of its own, and the rows that
 //! are at the same step take it together. A block is one row
 //! Lives inside one transaction
@@ -52,8 +76,14 @@ public:
 	idx_t query_count = 0;
 
 public:
-	//! With the procedures that it calls
+	//! With the procedures that it calls. A Fetch after it only reads the rows
 	void Run();
+	//! One call of a function with rows: goes on until it has some for the result. None: it has ended
+	void Fetch(DataChunk &result);
+	//! After the run: the rows of each call
+	void GetLists(Vector &result) const;
+	//! .. and those of a single one
+	unique_ptr<PlRows> TakeRows();
 
 private:
 	PlExecutor(unique_ptr<PlHome> own_home, const PlProgram &program, idx_t count);
@@ -74,6 +104,10 @@ private:
 		optional<bool> can_batch;
 		//! .. and what it gives then
 		PlQueryLook look;
+		//! RETURN_QUERY: a query whose rows leave while it runs, and how many have
+		unique_ptr<PlConnection> connection;
+		unique_ptr<QueryResultStream<>> stream;
+		int64_t rows_given = 0;
 		//! CALL: what bound belongs to
 		shared_ptr<PlProcedure> procedure;
 		//! .. the parameters that get the values of bound
@@ -83,10 +117,10 @@ private:
 		DataChunk result;
 	};
 
-	//! Goes on until the end, or until a procedure is called: true
+	//! Goes on until the end, or until a procedure is called: true. Fetch lets it stop when there are rows
 	bool RunSteps();
 	//! Takes the rows that are furthest behind, so that those that went different ways meet again. False: all are done
-	bool TakeRows();
+	bool TakeStep();
 	void Execute(const PlStep &step);
 	StepState &GetState(const PlStep &step);
 	//! The same for a step with a query
@@ -103,7 +137,16 @@ private:
 	//! Runs it once for all of them. The columns get the values of the only row that each has, or NULL. False: it has
 	//! to run row by row, which gives the same answer or the right error
 	bool RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts);
+	unique_ptr<QueryResultStream<>> StartBatch(const PlStep &step);
 	void FillFromBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts);
+	//! The same for a query that gives rows of the result
+	void ReturnFromBatch(const PlStep &step, vector<int64_t> &counts);
+	void ReturnRow(const PlStep &step);
+	void ReturnQuery(const PlStep &step);
+	//! A chunk of the query. False: that was all
+	bool ReturnChunk(const PlStep &step);
+	void CheckColumns(QueryResultStream<> &stream) const;
+	void AppendRows(DataChunk &chunk, idx_t row);
 	bool CanBatch(const PlStep &step);
 	//! The variables of a row that the query of the step uses
 	identifier_map_t<BoundParameterData> GetParameters(const PlStep &step, idx_t row);
@@ -129,7 +172,7 @@ private:
 	void ReadAhead(PlCursor &cursor, QueryResultStream<> &stream);
 	void CloseCursor(unique_ptr<PlCursor> &cursor);
 	void Open(const PlStep &step);
-	void Fetch(const PlStep &step);
+	void FetchTurn(const PlStep &step);
 	void Close(const PlStep &step);
 	//! Gives a variable of a FOR or a record its type. The value is lost when the type is another one
 	void SetType(idx_t slot, const LogicalType &type);
@@ -168,6 +211,11 @@ private:
 	vector<unique_ptr<StepState>> states;
 	//! For each OPEN those of the rows
 	unordered_map<idx_t, vector<unique_ptr<PlCursor>>> cursors;
+	//! Not set without RETURNS TABLE
+	unique_ptr<PlRows> returned;
+	//! Whether to stop when there are rows for a vector
+	bool is_stopping = false;
+	bool has_ended = false;
 	DataChunk slice;
 	SelectionVector true_rows;
 	//! Made when a procedure is called first

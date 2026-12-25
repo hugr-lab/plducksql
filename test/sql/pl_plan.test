@@ -157,3 +157,14 @@ SELECT * FROM plducksql_plan($$ DECLARE x INT; BEGIN CALL s.p(1 + 1, x, n => (SE
 0	BLOCK	(empty)
 1	ASSIGN	x INTEGER := NULL
 1	CALL	s.p((1 + 1), x, n => (SELECT 1))
+
+# rows need a header with RETURNS TABLE
+statement error
+SELECT * FROM plducksql_plan($$ BEGIN RETURN NEXT 1, 'a'; END $$);
+----
+RETURN NEXT needs RETURNS TABLE
+
+query ITT
+SELECT * FROM plducksql_plan($$ DECLARE x INT; BEGIN x := CALL p(x); END $$) WHERE node = 'CALL';
+----
+1	CALL	x := p(x)

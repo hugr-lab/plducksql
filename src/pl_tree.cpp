@@ -159,9 +159,28 @@ void PlRaise::VisitChildren(PlVisitor &visitor) {
 	}
 }
 
+unique_ptr<PlNode> PlReturnRows::Copy() const {
+	auto result = make_uniq<PlReturnRows>(location);
+	for (auto &value : values) {
+		result->values.push_back(value->Copy());
+	}
+	result->query = CopyOf(query);
+	return std::move(result);
+}
+
+void PlReturnRows::VisitChildren(PlVisitor &visitor) {
+	for (auto &value : values) {
+		visitor.VisitExpression(value);
+	}
+	if (query) {
+		visitor.VisitStatement(query);
+	}
+}
+
 unique_ptr<PlNode> PlCall::Copy() const {
 	auto result = make_uniq<PlCall>(location);
 	result->name = name;
+	result->target = target;
 	for (auto &argument : arguments) {
 		result->arguments.push_back(argument.Copy());
 	}
@@ -179,7 +198,7 @@ namespace {
 class TreeCheck : public PlVisitor {
 public:
 	explicit TreeCheck(const PlSignature &signature)
-	    : is_function(signature.returns), is_procedure(signature.is_procedure) {
+	    : has_value(signature.returns), has_rows(signature.returns_rows), is_procedure(signature.is_procedure) {
 		for (auto &parameter : signature.parameters) {
 			Declare(parameter.name, QueryLocation(), false);
 		}
@@ -211,7 +230,26 @@ public:
 			break;
 		}
 		case PlNodeType::ASSIGN:
-			CheckTargets(node.Cast<PlAssign>());
+			CheckTargets(node.Cast<PlAssign>().targets, node.location);
+			break;
+		case PlNodeType::CALL: {
+			auto &call = node.Cast<PlCall>();
+			if (!call.target.empty()) {
+				CheckTargets({call.target}, node.location);
+				if (IsRecord(call.target)) {
+					throw BinderException(node.location, "the record \"%s\" cannot take a return code",
+					                      call.target.GetIdentifierName());
+				}
+			}
+			break;
+		}
+		case PlNodeType::RETURN_ROWS:
+			if (!has_rows) {
+				throw BinderException(node.location,
+				                      "%s needs RETURNS TABLE (..) in the header of its function or "
+				                      "procedure",
+				                      node.Cast<PlReturnRows>().query ? "RETURN QUERY" : "RETURN NEXT");
+			}
 			break;
 		case PlNodeType::EXIT:
 			CheckExit(node.Cast<PlExit>());
@@ -275,19 +313,19 @@ private:
 		variables.push_back({name, is_record});
 	}
 
-	void CheckTargets(const PlAssign &assign) const {
-		for (idx_t i = 0; i < assign.targets.size(); i++) {
-			auto &target = assign.targets[i];
+	void CheckTargets(const vector<Identifier> &targets, QueryLocation location) const {
+		for (idx_t i = 0; i < targets.size(); i++) {
+			auto &target = targets[i];
 			if (!IsVariable(target)) {
-				throw BinderException(assign.location, "there is no variable \"%s\"", target.GetIdentifierName());
+				throw BinderException(location, "there is no variable \"%s\"", target.GetIdentifierName());
 			}
-			if (assign.targets.size() > 1 && IsRecord(target)) {
-				throw BinderException(assign.location, "the record \"%s\" takes a whole row: %s := (SELECT ..)",
+			if (targets.size() > 1 && IsRecord(target)) {
+				throw BinderException(location, "the record \"%s\" takes a whole row: %s := (SELECT ..)",
 				                      target.GetIdentifierName(), target.GetIdentifierName());
 			}
 			for (idx_t j = 0; j < i; j++) {
-				if (assign.targets[j] == target) {
-					throw BinderException(assign.location, "the variable \"%s\" is assigned twice",
+				if (targets[j] == target) {
+					throw BinderException(location, "the variable \"%s\" is assigned twice",
 					                      target.GetIdentifierName());
 				}
 			}
@@ -296,10 +334,14 @@ private:
 
 	void CheckExit(const PlExit &exit) const {
 		if (exit.kind == PlExitKind::RETURN) {
-			if (is_function && !exit.value) {
+			if (has_value && !exit.value) {
 				throw BinderException(exit.location, "RETURN in a function needs a value");
 			}
-			if (!is_function && !is_procedure && exit.value) {
+			if (has_rows && !is_procedure && exit.value) {
+				throw BinderException(exit.location, "RETURN ends a table function: its rows come from RETURN NEXT and "
+				                                     "RETURN QUERY");
+			}
+			if (!has_value && !is_procedure && exit.value) {
 				throw BinderException(exit.location, "RETURN gives a value only in a function or a procedure");
 			}
 			return;
@@ -333,7 +375,8 @@ private:
 		}
 	}
 
-	const bool is_function;
+	const bool has_value;
+	const bool has_rows;
 	const bool is_procedure;
 	vector<Variable> variables;
 	vector<Scope> scopes;

@@ -96,6 +96,9 @@ unique_ptr<CallData> ReadCall(ClientContext &context, const Value &body, const V
 	auto result = make_uniq<CallData>();
 	result->header = PlHeader::FromValue(header);
 	result->body = StringValue::Get(body);
+	if (result->header.kind == PlHeader::PROCEDURE) {
+		throw BinderException("\"%s\" is a procedure: use CALL %s(..)", result->header.name, result->header.name);
+	}
 	result->path = GetAuthorPath(context, result->header, result->body);
 	PlConnection home(context, result->path);
 	result->signature = result->header.GetSignature(home.GetContext());
@@ -108,7 +111,8 @@ void ResolveCall(ResolveScalarFunctionTypesInput &input) {
 	auto &function = input.GetBoundFunction();
 	auto &arguments = function.GetArguments();
 	auto &parameters = call->signature.parameters;
-	if (input.GetArgumentCount() != parameters.size() + 2 || !call->signature.returns) {
+	auto &signature = call->signature;
+	if (input.GetArgumentCount() != parameters.size() + 2 || (!signature.returns && !signature.returns_rows)) {
 		throw BinderException("the header of the function \"%s\" is damaged, create it again", call->header.name);
 	}
 	arguments.resize(2);
@@ -119,7 +123,7 @@ void ResolveCall(ResolveScalarFunctionTypesInput &input) {
 		}
 		arguments.push_back(parameters[i].type);
 	}
-	function.SetReturnType(*call->signature.returns);
+	function.SetReturnType(signature.returns_rows ? LogicalType::LIST(*signature.returns_rows) : *signature.returns);
 	if (input.GetClientContext().internal_depth > 0) {
 		// DuckDB computes a call with constants while it plans, and once more when that fails: twice at each level of a
 		// function that calls itself. The header still says that one call serves equal arguments
@@ -141,7 +145,11 @@ void RunCall(const CallData &call, ClientContext &context, DataChunk &arguments,
 	}
 	executor.frame.SetChildCardinality(count);
 	executor.Run();
-	auto &value = executor.frame.data[call.program->result_slot];
+	Vector lists(result.GetType(), count);
+	if (call.signature.returns_rows) {
+		executor.GetLists(lists);
+	}
+	auto &value = call.signature.returns_rows ? lists : executor.frame.data[call.program->result_slot];
 	if (is_constant) {
 		result.Reference(value.GetValue(0), count_t(arguments.size()));
 	} else {
@@ -153,33 +161,13 @@ void ExecuteCall(DataChunk &arguments, ExpressionState &state, Vector &result) {
 	auto &call = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<CallData>();
 	auto &function = state.expr.Cast<BoundFunctionExpression>().Function();
 	auto &context = state.GetContext();
-	if (context.internal_depth >= MAX_DEPTH) {
-		throw InvalidInputException("the calls are nested too deep at the function \"%s\"", call.header.name);
-	}
+	CheckPlDepth(context, call.header.name);
 	auto is_constant = function.GetName() != Identifier(PL_CALL_VOLATILE) && arguments.AllConstant();
 	auto count = is_constant ? 1 : arguments.size();
 	if (count == 0) {
 		return;
 	}
-	for (idx_t attempt = 0;; attempt++) {
-		ErrorData error;
-		try {
-			RunCall(call, context, arguments, count, is_constant, result);
-			return;
-		} catch (std::exception &ex) {
-			error = ErrorData(ex);
-		}
-		// thrown here and not in the catch, see ErrorAtPlace
-		if (Exception::InvalidatesDatabase(error.Type())) {
-			error.Throw();
-		}
-		// a function writes nothing. Who caught the error, as TRY or the planner of DuckDB, may go on
-		PlConnection::ForgetError(context);
-		// the error of a call on another thread, which will show it
-		if (!PlConnection::IsAborted(error) || attempt == MAX_ATTEMPTS) {
-			error.Throw();
-		}
-	}
+	RunPlFunction(context, true, [&]() { RunCall(call, context, arguments, count, is_constant, result); });
 }
 
 //===--------------------------------------------------------------------===//
@@ -222,6 +210,13 @@ private:
 	}
 
 	void Function(const QualifiedName &name) {
+		auto in_from = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_MACRO_ENTRY, name),
+		                                 OnEntryNotFound::RETURN_NULL);
+		if (in_from) {
+			auto object = ReadPlObject(*in_from);
+			AtLeast(object && object->volatility == "VOLATILE" ? FunctionStability::VOLATILE
+			                                                   : FunctionStability::CONSISTENT_WITHIN_QUERY);
+		}
 		auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::SCALAR_FUNCTION_ENTRY, name),
 		                               OnEntryNotFound::RETURN_NULL);
 		if (!entry) {
@@ -362,15 +357,21 @@ const char *StabilityName(FunctionStability stability) {
 	                                                  : "STABLE";
 }
 
-const char *CallName(FunctionStability stability) {
+const char *CallName(FunctionStability stability, bool has_rows = false) {
 	switch (stability) {
 	case FunctionStability::CONSISTENT:
-		return PL_CALL_IMMUTABLE;
+		return has_rows ? PL_ROWS_IMMUTABLE : PL_CALL_IMMUTABLE;
 	case FunctionStability::CONSISTENT_WITHIN_QUERY:
-		return PL_CALL_STABLE;
+		return has_rows ? PL_ROWS_STABLE : PL_CALL_STABLE;
 	default:
-		return PL_CALL_VOLATILE;
+		return has_rows ? PL_ROWS_VOLATILE : PL_CALL_VOLATILE;
 	}
+}
+
+string ColumnsToString(const child_list_t<LogicalType> &columns) {
+	return StringUtil::Join(columns, columns.size(), ", ", [](const pair<Identifier, LogicalType> &column) {
+		return SQLIdentifier::ToString(column.first) + " " + column.second.ToString();
+	});
 }
 
 void RegisterCall(ExtensionLoader &loader, FunctionStability stability) {
@@ -394,6 +395,7 @@ unique_ptr<PlFunctionDefinition> PlFunctionDefinition::Copy() const {
 	}
 	result->is_procedure = is_procedure;
 	result->returns = returns;
+	result->columns = columns;
 	result->stability = stability;
 	result->body = body;
 	result->block = block->CopyBlock();
@@ -412,8 +414,13 @@ string PlFunctionDefinition::ToString() const {
 	}
 	auto result = string("CREATE ") + (or_replace ? "OR REPLACE " : "") + (is_procedure ? "PROCEDURE " : "FUNCTION ") +
 	              name.ToString() + "(" + StringUtil::Join(list, ", ") + ")";
-	if (!is_procedure) {
-		result += " RETURNS " + returns.ToString() + (stability ? string(" ") + StabilityName(*stability) : "");
+	if (!columns.empty()) {
+		result += " RETURNS TABLE (" + ColumnsToString(columns) + ")";
+	} else if (!is_procedure) {
+		result += " RETURNS " + returns.ToString();
+	}
+	if (stability) {
+		result += string(" ") + StabilityName(*stability);
 	}
 	return result + " AS " + SQLString::ToString(body);
 }
@@ -446,18 +453,22 @@ void CheckDefault(ClientContext &context, const ParsedExpression &value, const P
 }
 
 //! One name is one object
-void CheckName(ClientContext &context, const QualifiedName &name, bool is_procedure) {
+void CheckName(ClientContext &context, const QualifiedName &name, const string &kind) {
 	auto find = [&](CatalogType type) {
 		return Catalog::GetEntry(context, EntryLookupInfo(type, name), OnEntryNotFound::RETURN_NULL);
 	};
 	auto table_function = find(CatalogType::TABLE_MACRO_ENTRY);
-	if (!is_procedure) {
+	if (kind == PlHeader::FUNCTION) {
 		if (table_function) {
 			throw BinderException("there is already a table function or a procedure \"%s\"", name.ToString());
 		}
 		return;
 	}
-	if (find(CatalogType::MACRO_ENTRY) || (table_function && !IsPlObject(*table_function, PlHeader::PROCEDURE))) {
+	auto is_procedure = table_function && IsPlObject(*table_function, PlHeader::PROCEDURE);
+	if (kind == PlHeader::TABLE_FUNCTION && is_procedure) {
+		throw BinderException("there is already a procedure \"%s\"", name.ToString());
+	}
+	if (find(CatalogType::MACRO_ENTRY) || (kind == PlHeader::PROCEDURE && table_function && !is_procedure)) {
 		throw BinderException("there is already a function \"%s\"", name.ToString());
 	}
 }
@@ -468,7 +479,9 @@ unique_ptr<FunctionExpression> MakeCall(const char *function, vector<unique_ptr<
 	    std::move(arguments));
 }
 
-unique_ptr<MacroFunction> MakeProcedureMacro(const PlFunctionDefinition &definition, const PlHeader &header) {
+//! SELECT * FROM function(body, header, row(parameters))
+unique_ptr<MacroFunction> MakeTableMacro(const char *function, const PlFunctionDefinition &definition,
+                                         const PlHeader &header) {
 	vector<unique_ptr<ParsedExpression>> arguments;
 	arguments.push_back(ConstantExpression::String(definition.body));
 	arguments.push_back(ConstantExpression::FromValue(header.ToValue()));
@@ -481,7 +494,7 @@ unique_ptr<MacroFunction> MakeProcedureMacro(const PlFunctionDefinition &definit
 		arguments.push_back(MakeCall("row", std::move(values)));
 	}
 	auto from = make_uniq<TableFunctionRef>();
-	from->function = MakeCall(PL_CALL_PROCEDURE, std::move(arguments));
+	from->function = MakeCall(function, std::move(arguments));
 	auto node = make_uniq<SelectNode>();
 	node->select_list.push_back(make_uniq<StarExpression>());
 	node->from_table = std::move(from);
@@ -499,10 +512,20 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 	auto &home_context = home.GetContext();
 
 	PlHeader header;
-	header.kind = definition.is_procedure ? PlHeader::PROCEDURE : PlHeader::FUNCTION;
-	PlSignature signature {definition.name.Name(), {}, {}, definition.is_procedure};
+	auto has_rows = !definition.columns.empty();
+	header.kind = definition.is_procedure ? PlHeader::PROCEDURE
+	              : has_rows              ? PlHeader::TABLE_FUNCTION
+	                                      : PlHeader::FUNCTION;
+	PlSignature signature {definition.name.Name(), {}, {}, {}, definition.is_procedure};
 	auto binder = Binder::CreateBinder(home_context);
-	if (!definition.is_procedure) {
+	if (has_rows) {
+		auto columns = definition.columns;
+		for (auto &column : columns) {
+			binder->BindLogicalType(column.second);
+		}
+		signature.returns_rows = LogicalType::STRUCT(std::move(columns));
+		header.returns = "STRUCT(" + ColumnsToString(definition.columns) + ")";
+	} else if (!definition.is_procedure) {
 		signature.returns = definition.returns;
 		binder->BindLogicalType(*signature.returns);
 		header.returns = definition.returns.ToString();
@@ -521,8 +544,8 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 		}
 	}
 
-	auto info =
-	    make_uniq<CreateMacroInfo>(definition.is_procedure ? CatalogType::TABLE_MACRO_ENTRY : CatalogType::MACRO_ENTRY);
+	auto info = make_uniq<CreateMacroInfo>(header.kind == PlHeader::FUNCTION ? CatalogType::MACRO_ENTRY
+	                                                                         : CatalogType::TABLE_MACRO_ENTRY);
 	info->SetQualifiedName(definition.name);
 	info->on_conflict =
 	    definition.or_replace ? OnCreateConflict::REPLACE_ON_CONFLICT : OnCreateConflict::ERROR_ON_CONFLICT;
@@ -533,16 +556,20 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 	header.schema = full_name.Schema().GetIdentifierName();
 	header.name = definition.name.Name().GetIdentifierName();
 	header.path = CatalogSearchEntry::ListToString(path);
-	CheckName(home_context, full_name, definition.is_procedure);
+	CheckName(home_context, full_name, header.kind);
 
 	auto block = definition.block->CopyBlock();
 	unique_ptr<MacroFunction> macro;
-	if (definition.is_procedure) {
-		macro = MakeProcedureMacro(definition, header);
-	} else {
-		BodyCheck check(home_context);
+	BodyCheck check(home_context);
+	if (!definition.is_procedure) {
 		check.VisitNode(*block);
-		auto stability = definition.stability ? *definition.stability : check.stability;
+	}
+	auto stability = definition.stability ? *definition.stability : check.stability;
+	if (definition.is_procedure) {
+		macro = MakeTableMacro(PL_CALL_PROCEDURE, definition, header);
+	} else if (has_rows) {
+		macro = MakeTableMacro(CallName(stability, true), definition, header);
+	} else {
 		auto scalar_macro = make_uniq<ScalarMacroFunction>();
 		if (stability != FunctionStability::VOLATILE) {
 			scalar_macro->expression = Inliner(home_context, definition, signature).Inline(*block);
@@ -578,6 +605,40 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 
 bool IsRepeatableCall(const Identifier &function) {
 	return function == Identifier(PL_CALL_IMMUTABLE) || function == Identifier(PL_CALL_STABLE);
+}
+
+const char *GetListFunction(const Identifier &table_function) {
+	return table_function == Identifier(PL_ROWS_IMMUTABLE) ? PL_CALL_IMMUTABLE
+	       : table_function == Identifier(PL_ROWS_STABLE)  ? PL_CALL_STABLE
+	                                                       : PL_CALL_VOLATILE;
+}
+
+void CheckPlDepth(ClientContext &context, const string &name) {
+	if (context.internal_depth >= MAX_DEPTH) {
+		throw InvalidInputException("the calls are nested too deep at the function \"%s\"", name);
+	}
+}
+
+void RunPlFunction(ClientContext &context, bool can_repeat, const std::function<void()> &run) {
+	for (idx_t attempt = 0;; attempt++) {
+		ErrorData error;
+		try {
+			run();
+			return;
+		} catch (std::exception &ex) {
+			error = ErrorData(ex);
+		}
+		// thrown here and not in the catch, see ErrorAtPlace
+		if (Exception::InvalidatesDatabase(error.Type())) {
+			error.Throw();
+		}
+		// a function writes nothing. Who caught the error, as TRY or the planner of DuckDB, may go on
+		PlConnection::ForgetError(context);
+		// the error of a call on another thread, which will show it
+		if (!can_repeat || !PlConnection::IsAborted(error) || attempt == MAX_ATTEMPTS) {
+			error.Throw();
+		}
+	}
 }
 
 void RegisterPlFunctions(ExtensionLoader &loader) {

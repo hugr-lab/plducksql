@@ -664,3 +664,58 @@ statement error
 CALL clear();
 ----
 clear does not exist
+
+# --- the return code -------------------------------------------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE coded(a VARCHAR, INOUT b INT DEFAULT 0) AS $$ BEGIN
+  b := b + 77; IF a = 'none' THEN RETURN; ELSIF a = 'null' THEN RETURN NULL; END IF; RETURN (SELECT a::INT);
+END $$;
+
+statement ok
+CREATE PROCEDURE codes(a VARCHAR, OUT x INT, OUT y VARCHAR, OUT z INT) AS $$ BEGIN
+  z := 0; x := CALL coded(a, z); y := CALL coded(a);
+END $$;
+
+query III
+CALL codes('5');
+----
+5	5	77
+
+query III
+CALL codes('none');
+----
+0	0	77
+
+query III
+CALL codes('null');
+----
+0	0	77
+
+# the code comes last, as in SQL Server
+statement ok
+CREATE PROCEDURE one(OUT x INT) AS $$ BEGIN x := 1; x := CALL coded('5', x); END $$;
+
+query I
+CALL one();
+----
+5
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN r := CALL coded('1'); END $$;
+----
+the record "r" cannot take a return code
+
+statement error
+DO $$ BEGIN r := CALL coded('1'); END $$;
+----
+there is no variable "r"
+
+# after an error, also of the cast of the code, all variables are as before
+statement ok
+CREATE PROCEDURE small(OUT x TINYINT, OUT y INT) AS $$ BEGIN x := CALL coded('300', y); END $$;
+
+statement error
+CALL small();
+----
+INT8

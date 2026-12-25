@@ -268,6 +268,17 @@ private:
 		if (rule("PlExit") || rule("PlContinue") || rule("PlReturn")) {
 			return Exit(list, location);
 		}
+		if (rule("PlReturnNext") || rule("PlReturnQuery")) {
+			return Rows(list, location);
+		}
+		if (rule("PlAssignCall")) {
+			// PlAssignCall <- ColId ':=' CallStatement ';'
+			auto statement = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(2));
+			transformer.PivotEntryCheck("block");
+			auto call = Call(statement->Cast<CallStatement>(), location);
+			call->Cast<PlCall>().target = Name(list.GetChild(0));
+			return call;
+		}
 		if (rule("PlRaise")) {
 			return Raise(list, location);
 		}
@@ -355,6 +366,20 @@ private:
 		if (when.HasResult()) {
 			// PlWhen <- 'WHEN' Expression
 			result->condition = Expression(when.GetResult().Cast<ListParseResult>().GetChild(1));
+		}
+		return std::move(result);
+	}
+
+	// PlReturnNext <- 'RETURN' 'NEXT' List(Expression) ';'
+	// PlReturnQuery <- 'RETURN' 'QUERY' SelectStatement ';'
+	unique_ptr<PlNode> Rows(ListParseResult &list, QueryLocation location) {
+		auto result = make_uniq<PlReturnRows>(location);
+		if (StringUtil::CIEquals(list.Name(), "PlReturnQuery")) {
+			result->query = Query(list.GetChild(2));
+		} else {
+			for (auto &value : PEGTransformerFactory::ExtractParseResultsFromList(list.GetChild(2))) {
+				result->values.push_back(Expression(value.get()));
+			}
 		}
 		return std::move(result);
 	}
@@ -551,6 +576,21 @@ void AddParameters(PEGTransformer &transformer, PlFunctionDefinition &definition
 	}
 }
 
+// PlReturnsTable <- 'TABLE' Parens(List(PlColumn))
+void AddColumns(PEGTransformer &transformer, PlFunctionDefinition &definition, ParseResult &parse_result) {
+	auto &columns = PEGTransformerFactory::ExtractResultFromParens(parse_result.Cast<ListParseResult>().GetChild(1));
+	identifier_set_t names;
+	for (auto &column : PEGTransformerFactory::ExtractParseResultsFromList(columns)) {
+		// PlColumn <- ColId Type
+		auto &parts = column.get().Cast<ListParseResult>();
+		auto name = transformer.Transform<Identifier>(parts.GetChild(0));
+		if (!names.insert(name).second) {
+			throw ParserException(parts.GetLocation(), "the column \"%s\" is there twice", name.GetIdentifierName());
+		}
+		definition.columns.emplace_back(std::move(name), transformer.Transform<LogicalType>(parts.GetChild(1)));
+	}
+}
+
 //! Reads the body, the last part of both statements
 arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
                                                  unique_ptr<PlFunctionDefinition> definition, ParseResult &literal) {
@@ -561,8 +601,10 @@ arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
 		throw ParserException("the body of a function is a plain string: $$ .. $$ or ' .. '");
 	}
 	definition->body = transformer.Transform<string>(literal);
-	PlSignature signature {definition->name.Name(), definition->parameters, {}, definition->is_procedure};
-	if (!definition->is_procedure) {
+	PlSignature signature {definition->name.Name(), definition->parameters, {}, {}, definition->is_procedure};
+	if (!definition->columns.empty()) {
+		signature.returns_rows = LogicalType::STRUCT(definition->columns);
+	} else if (!definition->is_procedure) {
 		signature.returns = definition->returns;
 	}
 	definition->block = ParsePlBody(*transformer.options.context, transformer.options, definition->body, signature);
@@ -575,7 +617,7 @@ arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
 	    make_uniq<ExtensionStatement>(std::move(extension), std::move(data)));
 }
 
-// PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(List(PlParameter)?) 'RETURNS' Type
+// PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(List(PlParameter)?) 'RETURNS' PlReturns
 //                     PlVolatility? 'AS' StringLiteral
 arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
@@ -583,7 +625,13 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 	result->or_replace = list.Child<OptionalParseResult>(1).HasResult();
 	result->name = transformer.Transform<QualifiedName>(list.GetChild(3));
 	AddParameters(transformer, *result, list.GetChild(4));
-	result->returns = transformer.Transform<LogicalType>(list.GetChild(6));
+	// PlReturns <- PlReturnsTable / Type
+	auto &returns = list.Child<ListParseResult>(6).Child<ChoiceParseResult>(0).GetResult();
+	if (StringUtil::CIEquals(returns.Name(), "PlReturnsTable")) {
+		AddColumns(transformer, *result, returns);
+	} else {
+		result->returns = transformer.Transform<LogicalType>(returns);
+	}
 	auto &volatility = list.Child<OptionalParseResult>(7);
 	if (volatility.HasResult()) {
 		// PlVolatility <- PlImmutable / PlStable / PlVolatile
@@ -595,7 +643,8 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 	return FinishDefinition(transformer, std::move(result), list.GetChild(9));
 }
 
-// PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName Parens(List(PlAnyParameter)?) 'AS' StringLiteral
+// PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName Parens(List(PlAnyParameter)?)
+//                      PlProcedureReturns? 'AS' StringLiteral
 arena_ptr<TransformResultValue> FinalizeCreateProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto result = make_uniq<PlFunctionDefinition>();
@@ -603,7 +652,12 @@ arena_ptr<TransformResultValue> FinalizeCreateProcedure(PEGTransformer &transfor
 	result->or_replace = list.Child<OptionalParseResult>(1).HasResult();
 	result->name = transformer.Transform<QualifiedName>(list.GetChild(3));
 	AddParameters(transformer, *result, list.GetChild(4));
-	return FinishDefinition(transformer, std::move(result), list.GetChild(6));
+	auto &returns = list.Child<OptionalParseResult>(5);
+	if (returns.HasResult()) {
+		// PlProcedureReturns <- 'RETURNS' PlReturnsTable
+		AddColumns(transformer, *result, returns.GetResult().Cast<ListParseResult>().GetChild(1));
+	}
+	return FinishDefinition(transformer, std::move(result), list.GetChild(7));
 }
 
 arena_ptr<TransformProcess> StartCreateProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
@@ -648,14 +702,18 @@ public:
 		    GrammarChange::AddRule("PlDo <- 'DO' StringLiteral", StartDo),
 		    GrammarChange::PrependChoice("Statement", "PlDo"),
 		    GrammarChange::AddRule("PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
-		                           "Parens(List(PlParameter)?) 'RETURNS' Type PlVolatility? 'AS' StringLiteral",
+		                           "Parens(List(PlParameter)?) 'RETURNS' PlReturns PlVolatility? 'AS' StringLiteral",
 		                           StartCreateFunction),
 		    GrammarChange::AddRule("PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName "
-		                           "Parens(List(PlAnyParameter)?) 'AS' StringLiteral",
+		                           "Parens(List(PlAnyParameter)?) PlProcedureReturns? 'AS' StringLiteral",
 		                           StartCreateProcedure),
 		    GrammarChange::AddRule("PlDropProcedure <- 'DROP' 'PROCEDURE' IfExists? QualifiedName", StartDropProcedure),
 		    GrammarChange::AddRule("PlParameter <- TypeFuncName Type PlDefault?"),
 		    GrammarChange::AddRule("PlDefault <- 'DEFAULT' Expression"),
+		    GrammarChange::AddRule("PlReturns <- PlReturnsTable / Type"),
+		    GrammarChange::AddRule("PlReturnsTable <- 'TABLE' Parens(List(PlColumn))"),
+		    GrammarChange::AddRule("PlColumn <- ColId Type"),
+		    GrammarChange::AddRule("PlProcedureReturns <- 'RETURNS' PlReturnsTable"),
 		    // a parameter may be called out: then the rest does not fit the first form
 		    GrammarChange::AddRule("PlAnyParameter <- PlModeParameter / PlParameter"),
 		    GrammarChange::AddRule("PlModeParameter <- PlMode PlParameter"),
@@ -673,7 +731,8 @@ public:
 //! The end of each statement is in its rule: a rule that stops halfway gives way to the next one
 constexpr const char *STATEMENT_RULE =
     "PlStatement <- PlTransaction / PlInnerBlock / PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
-    "PlReturn / PlRaise / PlAssignQuery / PlAssignRow / PlAssignExpression / PlSql";
+    "PlReturnNext / PlReturnQuery / PlReturn / PlRaise / PlAssignCall / PlAssignQuery / PlAssignRow / "
+    "PlAssignExpression / PlSql";
 
 //! The rules of the language. Names, types, expressions, queries and statements are DuckDB's own rules
 constexpr const char *BODY_RULES[] = {
@@ -700,6 +759,9 @@ constexpr const char *BODY_RULES[] = {
     "PlContinue <- 'CONTINUE' ColId? PlWhen? ';'",
     "PlWhen <- 'WHEN' Expression",
     "PlReturn <- 'RETURN' Expression? ';'",
+    "PlReturnNext <- 'RETURN' 'NEXT' List(Expression) ';'",
+    "PlReturnQuery <- 'RETURN' 'QUERY' SelectStatement ';'",
+    "PlAssignCall <- ColId ':=' CallStatement ';'",
     "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'",
     "PlRaiseValue <- ',' Expression",
     "PlAssignQuery <- ColId ':=' SelectStatement ';'",

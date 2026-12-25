@@ -120,6 +120,7 @@ constexpr const char *CALLED = "plducksql_called";
 //! DuckDB makes SELECT * FROM p() of a CALL p(). This remembers which of the two is being planned
 struct CalledProcedure : public ClientContextState {
 	Identifier name;
+	bool is_call = false;
 };
 
 void RememberCall(PlannerExtensionInput &input, SQLStatement &statement) {
@@ -141,64 +142,50 @@ void RememberCall(PlannerExtensionInput &input, SQLStatement &statement) {
 	if (name.empty() && !states.Get<CalledProcedure>(CALLED)) {
 		return;
 	}
-	states.GetOrCreate<CalledProcedure>(CALLED)->name = name;
+	auto state = states.GetOrCreate<CalledProcedure>(CALLED);
+	state->name = name;
+	state->is_call = planned.get().type == StatementType::CALL_STATEMENT;
 }
 
 struct CallProcedureData : public TableFunctionData {
-	PlStoredObject object;
-	vector<CatalogSearchEntry> path;
-	PlSignature signature;
-	//! For each parameter, NULL for OUT
-	vector<Value> arguments;
+	PlTableCall call;
 	//! The parameters that make the result
 	vector<idx_t> results;
 };
 
 struct CallProcedureState : public GlobalTableFunctionState {
 	bool is_done = false;
+	unique_ptr<PlRows> rows;
 };
 
 unique_ptr<FunctionData> BindProcedure(ClientContext &context, TableFunctionBindInput &input,
                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
 	CheckDuckDBSource(DuckDB::SourceID());
-	auto result = make_uniq<CallProcedureData>();
-	auto &header = result->object.header;
-	header = PlHeader::FromValue(input.inputs[1]);
+	auto header = PlHeader::FromValue(input.inputs[1]);
 	auto called = context.registered_state->Get<CalledProcedure>(CALLED);
 	if (!called || called->name != Identifier(header.name)) {
 		throw BinderException("\"%s\" is a procedure: use CALL %s(..)", header.name, header.name);
 	}
-	if (input.inputs[0].IsNull()) {
-		throw BinderException("the header of the procedure \"%s\" is damaged, create it again", header.name);
-	}
-	result->object.body = StringValue::Get(input.inputs[0]);
-	result->path = GetAuthorPath(context, header, result->object.body);
-	PlConnection home(context, result->path);
-	result->signature = header.GetSignature(home.GetContext());
-	auto &parameters = result->signature.parameters;
-	vector<Value> arguments;
-	if (input.inputs.size() > 2) {
-		arguments = StructValue::GetChildren(input.inputs[2]);
-	}
-	if (arguments.size() != parameters.size()) {
-		throw BinderException("the header of the procedure \"%s\" is damaged, create it again", header.name);
-	}
-	for (idx_t i = 0; i < parameters.size(); i++) {
-		auto &parameter = parameters[i];
+	auto result = make_uniq<CallProcedureData>();
+	result->call = ReadPlTableCall(context, input.inputs, PlHeader::PROCEDURE);
+	auto &signature = result->call.signature;
+	for (idx_t i = 0; i < signature.parameters.size(); i++) {
+		auto &parameter = signature.parameters[i];
 		if (parameter.mode != PlParameterMode::IN) {
 			result->results.push_back(i);
 			names.push_back(parameter.name);
 			return_types.push_back(parameter.type);
 		}
-		if (parameter.mode == PlParameterMode::OUT) {
-			result->arguments.emplace_back(parameter.type);
-			continue;
+	}
+	if (signature.returns_rows) {
+		if (!names.empty()) {
+			throw BinderException("the procedure \"%s\" gives both rows and OUT parameters, CALL has one result",
+			                      header.name);
 		}
-		if (IsMissingArgument(arguments[i].type())) {
-			throw BinderException("the procedure \"%s\" needs the parameter \"%s\"", header.name,
-			                      parameter.name.GetIdentifierName());
+		for (auto &column : StructType::GetChildTypes(*signature.returns_rows)) {
+			names.push_back(column.first);
+			return_types.push_back(column.second);
 		}
-		result->arguments.push_back(arguments[i].CastAs(home.GetContext(), parameter.type));
 	}
 	if (names.empty()) {
 		// a statement has a column even when it returns nothing
@@ -213,14 +200,18 @@ unique_ptr<GlobalTableFunctionState> InitProcedure(ClientContext &, TableFunctio
 	return make_uniq<CallProcedureState>();
 }
 
-//! The whole procedure in one call, on one thread
+//! The whole procedure in one call, on one thread: it runs to its end even if nobody reads all of its rows
 void RunProcedure(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
 	auto &state = input.global_state->Cast<CallProcedureState>();
 	if (state.is_done) {
+		if (state.rows) {
+			state.rows->Scan(output);
+		}
 		return;
 	}
 	state.is_done = true;
-	auto &call = input.bind_data->Cast<CallProcedureData>();
+	auto &data = input.bind_data->Cast<CallProcedureData>();
+	auto &call = data.call;
 	PlConnection home(context, call.path);
 	auto program = CompileProcedure(home.GetContext(), call.object, call.signature);
 	PlExecutor executor(home.GetContext(), *program, 1);
@@ -228,11 +219,16 @@ void RunProcedure(ClientContext &context, TableFunctionInput &input, DataChunk &
 		executor.frame.data[i].SetValue(0, call.arguments[i]);
 	}
 	executor.Run();
-	if (call.results.empty()) {
+	if (call.signature.returns_rows) {
+		state.rows = executor.TakeRows();
+		state.rows->Scan(output);
 		return;
 	}
-	for (idx_t i = 0; i < call.results.size(); i++) {
-		output.data[i].SetValue(0, executor.frame.GetValue(call.results[i], 0));
+	if (data.results.empty()) {
+		return;
+	}
+	for (idx_t i = 0; i < data.results.size(); i++) {
+		output.data[i].SetValue(0, executor.frame.GetValue(data.results[i], 0));
 	}
 	output.SetChildCardinality(1);
 }
@@ -280,7 +276,7 @@ vector<Value> ListRow(const CatalogEntry &entry, const PlStoredObject &object) {
 	        Value(entry.name.GetIdentifierName()),
 	        Value(header.kind),
 	        Value::LIST(ParameterType(), std::move(parameters)),
-	        text(header.returns),
+	        text(header.ReturnsToString()),
 	        text(object.volatility),
 	        Value(object.body)};
 }
@@ -316,6 +312,41 @@ void RunList(ClientContext &, TableFunctionInput &input, DataChunk &output) {
 }
 
 } // namespace
+
+PlTableCall ReadPlTableCall(ClientContext &context, const vector<Value> &inputs, const string &kind) {
+	PlTableCall result;
+	auto &header = result.object.header;
+	header = PlHeader::FromValue(inputs[1]);
+	vector<Value> arguments;
+	if (inputs.size() > 2) {
+		arguments = StructValue::GetChildren(inputs[2]);
+	}
+	if (header.kind != kind || inputs[0].IsNull() || arguments.size() != header.parameters.size()) {
+		throw BinderException("the header of the %s \"%s\" is damaged, create it again", header.kind, header.name);
+	}
+	result.object.body = StringValue::Get(inputs[0]);
+	result.path = GetAuthorPath(context, header, result.object.body);
+	PlConnection home(context, result.path);
+	result.signature = header.GetSignature(home.GetContext());
+	for (idx_t i = 0; i < arguments.size(); i++) {
+		auto &parameter = result.signature.parameters[i];
+		if (parameter.mode == PlParameterMode::OUT) {
+			result.arguments.emplace_back(parameter.type);
+			continue;
+		}
+		if (IsMissingArgument(arguments[i].type())) {
+			throw BinderException("the %s \"%s\" needs the parameter \"%s\"", header.kind, header.name,
+			                      parameter.name.GetIdentifierName());
+		}
+		result.arguments.push_back(arguments[i].CastAs(home.GetContext(), parameter.type));
+	}
+	return result;
+}
+
+bool IsCalled(ClientContext &context, const string &name) {
+	auto called = context.registered_state->Get<CalledProcedure>(CALLED);
+	return called && called->is_call && called->name == Identifier(name);
+}
 
 void RegisterPlProcedures(ExtensionLoader &loader) {
 	TableFunctionSet call {Identifier(PL_CALL_PROCEDURE)};
