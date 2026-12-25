@@ -18,18 +18,18 @@ void BuildAll(pl_statements_t &statements, PlPlanNode &parent) {
 	}
 }
 
-unique_ptr<PlPlanNode> BuildRun(unique_ptr<SQLStatement> statement) {
-	auto result = make_uniq<PlPlanNode>(PlPlanType::RUN);
+unique_ptr<PlPlanNode> BuildRun(unique_ptr<SQLStatement> statement, QueryLocation location) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::RUN, location);
 	result->statement = std::move(statement);
 	return result;
 }
 
 unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
-	auto result = make_uniq<PlPlanNode>(PlPlanType::BLOCK);
+	auto result = make_uniq<PlPlanNode>(PlPlanType::BLOCK, block.location);
 	result->label = block.label;
 	// a block in a loop declares its variables anew at every turn, so NULL is assigned too
 	for (auto &variable : block.variables) {
-		auto assign = make_uniq<PlPlanNode>(PlPlanType::ASSIGN);
+		auto assign = make_uniq<PlPlanNode>(PlPlanType::ASSIGN, variable.location);
 		assign->targets.push_back(variable.name);
 		assign->declared_type = variable.type;
 		assign->expression = std::move(variable.value);
@@ -43,19 +43,20 @@ unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
 }
 
 unique_ptr<PlPlanNode> BuildAssign(PlAssign &assign) {
-	auto result = make_uniq<PlPlanNode>(PlPlanType::ASSIGN);
+	auto result = make_uniq<PlPlanNode>(PlPlanType::ASSIGN, assign.location);
 	result->targets = assign.targets;
 	result->expression = std::move(assign.expression);
 	if (assign.query) {
-		result->children.push_back(BuildRun(std::move(assign.query)));
+		result->children.push_back(BuildRun(std::move(assign.query), assign.location));
 	}
 	return result;
 }
 
 unique_ptr<PlPlanNode> BuildIf(PlIf &node) {
-	auto result = make_uniq<PlPlanNode>(PlPlanType::IF);
+	auto result = make_uniq<PlPlanNode>(PlPlanType::IF, node.location);
 	for (auto &branch : node.branches) {
-		auto block = make_uniq<PlPlanNode>(PlPlanType::BLOCK);
+		auto location = branch.condition ? branch.condition->GetQueryLocation() : node.location;
+		auto block = make_uniq<PlPlanNode>(PlPlanType::BLOCK, location);
 		block->is_else = !branch.condition;
 		block->expression = std::move(branch.condition);
 		BuildAll(branch.statements, *block);
@@ -65,20 +66,20 @@ unique_ptr<PlPlanNode> BuildIf(PlIf &node) {
 }
 
 unique_ptr<PlPlanNode> BuildLoop(PlLoop &loop) {
-	auto result = make_uniq<PlPlanNode>(PlPlanType::LOOP);
+	auto result = make_uniq<PlPlanNode>(PlPlanType::LOOP, loop.location);
 	result->label = loop.label;
 	result->expression = std::move(loop.condition);
 	result->targets = loop.targets;
 	result->by_column = loop.by_column;
 	if (loop.query) {
-		result->children.push_back(BuildRun(std::move(loop.query)));
+		result->children.push_back(BuildRun(std::move(loop.query), loop.location));
 	}
 	BuildAll(loop.statements, *result);
 	return result;
 }
 
 unique_ptr<PlPlanNode> BuildExit(PlExit &exit) {
-	auto result = make_uniq<PlPlanNode>(PlPlanType::EXIT);
+	auto result = make_uniq<PlPlanNode>(PlPlanType::EXIT, exit.location);
 	result->exit_kind = exit.kind;
 	result->label = exit.label;
 	result->expression = std::move(exit.condition);
@@ -86,7 +87,7 @@ unique_ptr<PlPlanNode> BuildExit(PlExit &exit) {
 }
 
 unique_ptr<PlPlanNode> BuildRaise(PlRaise &raise) {
-	auto result = make_uniq<PlPlanNode>(PlPlanType::RAISE);
+	auto result = make_uniq<PlPlanNode>(PlPlanType::RAISE, raise.location);
 	result->format = raise.format;
 	result->values = std::move(raise.values);
 	return result;
@@ -99,7 +100,7 @@ unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
 	case PlNodeType::ASSIGN:
 		return BuildAssign(node.Cast<PlAssign>());
 	case PlNodeType::SQL:
-		return BuildRun(std::move(node.Cast<PlSql>().statement));
+		return BuildRun(std::move(node.Cast<PlSql>().statement), node.location);
 	case PlNodeType::IF:
 		return BuildIf(node.Cast<PlIf>());
 	case PlNodeType::LOOP:

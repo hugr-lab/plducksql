@@ -68,8 +68,11 @@ END $$;
 - **Names**: a variable and a column of the same name in one statement are an error when the statement is bound,
   columns of outer queries included. `ORDER BY x` and `GROUP BY x` always mean a column, `LIMIT x` a variable. A
   nested `DECLARE` cannot reuse a visible name. `RETURNING` cannot use variables: DuckDB passes no parameters there.
-- **Before anything runs**: syntax, unknown and repeated variables, labels, `EXIT` outside a loop. **When control
-  reaches the statement**: tables, columns and types, as an earlier statement may have created them.
+- **Before anything runs**: syntax, unknown and repeated variables, labels, `EXIT` outside a loop, the types of
+  variables, expressions without a query. **When control reaches the statement**: the tables, columns and types of a
+  query, as an earlier statement may have created them.
+- **`RAISE`**: `%` stands for the next value, `%%` for a percent sign, `NULL` is shown as `<NULL>`. The number of values
+  is checked before anything runs. The error is an `Invalid Input Error`.
 
 ### Refused
 
@@ -110,8 +113,9 @@ ended the prototype's process in 1 run of 15, and in none of 15 outside a block.
   transaction and temporary objects and takes over the search path, the settings and the cancellation. A nested executor
   in the caller's own context crashed the prototype after a caught error next to a hash join.
 - `ASSIGN` and `IF` without a query use DuckDB's `ExpressionExecutor`, without planning.
-- The frame is a `DataChunk` and control flow moves lists of rows, though a block is always one row: functions will run
-  the same executor on 2048. Queries for more than one row are not in this spec.
+- The nodes are laid out as a flat list of steps with jumps, and each row has its own place in it, so nested nodes take
+  no stack. The frame is a `DataChunk` and control flow moves lists of rows, though a block is always one row: functions
+  will run the same executor on 2048. Queries for more than one row are not in this spec.
 
 ### Transactions and errors
 
@@ -126,7 +130,7 @@ ended the prototype's process in 1 run of 15, and in none of 15 outside a block.
 One pull request each:
 
 1. The grammar, the tree and its walk; the plan of nodes and `plducksql_plan`. **done**
-2. Variables, `ASSIGN`, `IF`, `LOOP` and `WHILE`, `RAISE`.
+2. Variables, `ASSIGN`, `IF`, `LOOP` and `WHILE`, `RAISE`. **done**
 3. `RUN` in the caller's transaction, assignment from a query, `FOUND` and `ROW_COUNT`, the conflict of names,
    cancellation.
 4. `FOR` over a query.
@@ -141,7 +145,8 @@ Step 1 settled what was not proven, on v2.0.1:
 - duckdb-acl refuses `DO` under a role, with its prefix and on a bound connection, whichever of the two is loaded first.
 - `PREPARE` does not take a `DO`: DuckDB prepares no statement of an extension.
 
-Until step 3 a correct `DO` ends with a "not implemented" error. Names inside an expression are checked from step 2 on.
+Until steps 3 and 4 a block with a query, `FOUND`, `ROW_COUNT` or `FOR` is refused with a "not implemented" error before
+anything of it runs.
 
 ## Enforcement & security
 

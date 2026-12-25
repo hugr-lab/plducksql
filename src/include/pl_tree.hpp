@@ -201,6 +201,9 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
+//! The text of a RAISE around its values: % stands for a value, %% for a percent sign
+vector<string> SplitRaiseFormat(const string &format);
+
 //! What can be said of a body before it runs: names of variables, labels, EXIT outside a loop
 void CheckPlTree(PlBlock &block);
 

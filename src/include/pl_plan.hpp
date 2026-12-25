@@ -8,10 +8,12 @@ enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE };
 
 //! A step of the procedure plan: control flow is ours, a RUN holds a query for DuckDB to plan
 struct PlPlanNode {
-	explicit PlPlanNode(PlPlanType type) : type(type) {
+	PlPlanNode(PlPlanType type, QueryLocation location) : type(type), location(location) {
 	}
 
 	PlPlanType type;
+	//! The place in the text of the body
+	QueryLocation location;
 	//! BLOCK, LOOP: their own label; EXIT: where to
 	Identifier label;
 	PlExitKind exit_kind = PlExitKind::EXIT;
