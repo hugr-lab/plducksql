@@ -77,8 +77,9 @@ The parser gives a typed tree, and it is the contract between front ends, the co
   variable is marked as one, so nobody takes it for a column or a table.
 
 **Text is read by DuckDB's PEG parser only.** The language is a set of rules on top of DuckDB's grammar. Queries,
-expressions, types and names are DuckDB's own rules and transformers, unchanged but for the two reserved words. No code
-of ours scans, splits or rewrites the text, and DuckDB's tokenizer is used as it is.
+expressions, types and names are DuckDB's own rules and transformers, unchanged but for the two reserved words and
+the transaction statements, which a body does not have as such. No code of ours scans, splits or rewrites the text, and
+DuckDB's tokenizer is used as it is.
 
 A platform walks the tree recursively before anything runs: it checks rights to tables and functions and replaces a
 query with its own version. A query that follows a change of the catalog or of the rights in the same block may be
