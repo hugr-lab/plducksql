@@ -621,20 +621,22 @@ void CheckPlDepth(ClientContext &context, const string &name) {
 
 void RunPlFunction(ClientContext &context, bool can_repeat, const std::function<void()> &run) {
 	for (idx_t attempt = 0;; attempt++) {
+		ErrorData error;
 		try {
 			run();
 			return;
 		} catch (std::exception &ex) {
-			ErrorData error(ex);
-			if (Exception::InvalidatesDatabase(error.Type())) {
-				throw;
-			}
-			// a function writes nothing. Who caught the error, as TRY or the planner of DuckDB, may go on
-			PlConnection::ForgetError(context);
-			// the error of a call on another thread, which will show it
-			if (!can_repeat || !PlConnection::IsAborted(error) || attempt == MAX_ATTEMPTS) {
-				throw;
-			}
+			error = ErrorData(ex);
+		}
+		// thrown here and not in the catch, see ErrorAtPlace
+		if (Exception::InvalidatesDatabase(error.Type())) {
+			error.Throw();
+		}
+		// a function writes nothing. Who caught the error, as TRY or the planner of DuckDB, may go on
+		PlConnection::ForgetError(context);
+		// the error of a call on another thread, which will show it
+		if (!can_repeat || !PlConnection::IsAborted(error) || attempt == MAX_ATTEMPTS) {
+			error.Throw();
 		}
 	}
 }
