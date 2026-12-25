@@ -1,5 +1,6 @@
 #include "plducksql_extension.hpp"
 
+#include "pl_function.hpp"
 #include "pl_grammar.hpp"
 #include "pl_plan_function.hpp"
 #include "pl_variables.hpp"
@@ -19,6 +20,7 @@ void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("plducksql_version", {}, LogicalType::VARCHAR, VersionFunction));
 	RegisterPlPlanFunction(loader);
 	RegisterPlVariables(loader);
+	RegisterPlFunctions(loader);
 	RegisterPlGrammar(loader);
 }
 

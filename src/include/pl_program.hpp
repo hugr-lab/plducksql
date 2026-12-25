@@ -81,18 +81,16 @@ struct PlProgram {
 	vector<PlStep> steps;
 	idx_t found_slot = 0;
 	idx_t row_count_slot = 0;
+	//! A function: where its value is at the end. It only reads
+	bool is_function = false;
+	idx_t result_slot = 0;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;
 };
 
-struct PlParameter {
-	Identifier name;
-	LogicalType type;
-};
-
 //! Binds the names and the types of a plan. The parameters take the first slots of the frame
 unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
-                                    const vector<PlParameter> &parameters = {});
+                                    const PlSignature &signature = PlSignature());
 
 //! Binds an expression over the variables. The types are those of the slots, the properties say what it writes to
 unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<ParsedExpression> expression,

@@ -4,9 +4,12 @@
 #include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_config.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/valid_checker.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
@@ -15,10 +18,12 @@ namespace plducksql {
 namespace {
 
 //! The only place that reaches into DuckDB: no public call lets one context work in the transaction of another.
-//! Look at TransactionContext again before the id is changed (docs/UPDATING.md)
+//! And none makes a transaction valid again. Look at TransactionContext and ValidChecker again before the id is changed
+//! (docs/UPDATING.md)
 constexpr const char *CHECKED_SOURCE_ID = "8d78114e90";
 
 using transaction_field_t = unique_ptr<MetaTransaction> TransactionContext::*;
+using invalidated_field_t = atomic<bool> ValidChecker::*;
 
 //! The arguments of an explicit instantiation may name a private member
 template <transaction_field_t FIELD>
@@ -29,6 +34,30 @@ struct PrivateField {
 };
 transaction_field_t TransactionField();
 template struct PrivateField<&TransactionContext::current_transaction>;
+
+template <invalidated_field_t FIELD>
+struct PrivateFlag {
+	friend invalidated_field_t InvalidatedField() {
+		return FIELD;
+	}
+};
+invalidated_field_t InvalidatedField();
+template struct PrivateFlag<&ValidChecker::is_invalidated>;
+
+constexpr const char *NO_TEMPORARY = "plducksql_no_temporary";
+
+//! An empty database for temporary objects. A transaction takes only one that is called "temp", and that is the
+//! caller's
+struct NoTemporaryObjects : public ClientContextState {
+	explicit NoTemporaryObjects(ClientContext &context)
+	    : database(make_shared_ptr<AttachedDatabase>(*context.db, AttachedDatabaseType::TEMP_DATABASE)) {
+		database->oid = DatabaseManager::Get(context).NextOid();
+		database->name = Identifier(NO_TEMPORARY);
+		database->Initialize();
+	}
+
+	shared_ptr<AttachedDatabase> database;
+};
 
 unique_ptr<MetaTransaction> &GetTransaction(ClientContext &context) {
 	return context.transaction.*TransactionField();
@@ -43,7 +72,25 @@ void CheckDuckDBSource(const string &source_id) {
 	}
 }
 
-PlConnection::PlConnection(ClientContext &caller) : caller(caller), connection(Connection::CreateInternal(caller)) {
+vector<CatalogSearchEntry> PlConnection::GetPath(ClientContext &context) {
+	auto paths = ClientData::Get(context).catalog_search_path->GetSetPaths();
+	for (auto &path : paths) {
+		if (path.GetCatalog().empty()) {
+			path.SetCatalog(DatabaseManager::GetDefaultDatabase(context));
+		}
+	}
+	return paths;
+}
+
+PlConnection::PlConnection(ClientContext &caller) : PlConnection(caller, GetPath(caller), true) {
+}
+
+PlConnection::PlConnection(ClientContext &caller, vector<CatalogSearchEntry> path)
+    : PlConnection(caller, std::move(path), false) {
+}
+
+PlConnection::PlConnection(ClientContext &caller, vector<CatalogSearchEntry> path, bool share_temporary_objects)
+    : caller(caller), connection(Connection::CreateInternal(caller)) {
 	auto &context = *connection.context;
 	auto &config = ClientConfig::GetConfig(context);
 	config = ClientConfig::GetConfig(caller);
@@ -54,23 +101,37 @@ PlConnection::PlConnection(ClientContext &caller) : caller(caller), connection(C
 
 	auto &data = ClientData::Get(context);
 	auto &caller_data = ClientData::Get(caller);
-	data.default_database = caller_data.default_database;
-	auto paths = caller_data.catalog_search_path->GetSetPaths();
-	for (auto &path : paths) {
-		if (path.GetCatalog().empty()) {
-			path.SetCatalog(DatabaseManager::GetDefaultDatabase(caller));
-		}
-	}
-	data.catalog_search_path->Set(std::move(paths), CatalogSetPathType::SET_DIRECTLY);
+	data.default_database =
+	    share_temporary_objects || path.empty() ? caller_data.default_database : path[0].GetCatalog();
+	data.catalog_search_path->Set(std::move(path), CatalogSetPathType::SET_DIRECTLY);
 	// after setseed() a block gives the same numbers again
-	data.random_engine->SetSeed(caller_data.random_engine->NextRandomInteger64());
+	{
+		// threads of one query may call functions at the same time
+		const lock_guard<mutex> guard(caller_data.random_engine->lock);
+		data.random_engine->SetSeed(caller_data.random_engine->NextRandomInteger64());
+	}
 
 	// the end of the transaction is the caller's business
 	context.transaction.SetAutoCommit(false);
 	own_temporary_objects = data.temporary_objects;
-	data.temporary_objects = caller_data.temporary_objects;
+	if (share_temporary_objects) {
+		data.temporary_objects = caller_data.temporary_objects;
+	} else {
+		// kept by the connection of the user, longer than the transaction that uses it
+		auto &root = caller.base_context ? *caller.base_context : caller;
+		data.temporary_objects = root.registered_state->GetOrCreate<NoTemporaryObjects>(NO_TEMPORARY, root)->database;
+	}
 	// nothing may throw from here on: both contexts own the transaction until the destructor
 	GetTransaction(context).reset(GetTransaction(caller).get());
+}
+
+bool PlConnection::IsAborted(const ErrorData &error) {
+	return error.Type() == ExceptionType::TRANSACTION &&
+	       StringUtil::Contains(error.RawMessage(), "Current transaction is aborted");
+}
+
+void PlConnection::ForgetError(ClientContext &context) {
+	ValidChecker::Get(*GetTransaction(context)).*InvalidatedField() = false;
 }
 
 PlConnection::~PlConnection() {

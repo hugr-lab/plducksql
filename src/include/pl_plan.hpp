@@ -27,7 +27,7 @@ struct PlPlanNode {
 	bool is_else = false;
 	//! ASSIGN: the value, without it the child RUN gives it; BLOCK in an IF, LOOP, EXIT: the condition
 	unique_ptr<ParsedExpression> expression;
-	//! RAISE
+	//! RAISE; the only value of a RETURN in a function
 	string format;
 	vector<unique_ptr<ParsedExpression>> values;
 	//! RUN

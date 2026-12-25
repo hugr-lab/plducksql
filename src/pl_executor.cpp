@@ -110,6 +110,9 @@ PlExecutor::StepState &PlExecutor::GetState(const PlStep &step) {
 			state->executor->AddExpression(*expression.get());
 			result_types.push_back(expression.get()->GetReturnType());
 		}
+		if (program.is_function && !properties.modified_databases.empty()) {
+			throw BinderException("a function only reads, it cannot call nextval or another function that writes");
+		}
 		// what DuckDB does for a statement before it starts
 		for (auto &entry : properties.modified_databases) {
 			auto database = DatabaseManager::Get(context).GetDatabase(context, entry.first);
@@ -235,7 +238,11 @@ unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t
 	} else {
 		statement = state.statement->Copy();
 	}
-	return connections.back()->Start(std::move(statement), parameters);
+	auto stream = connections.back()->Start(std::move(statement), parameters);
+	if (program.is_function && !stream->GetStatementProperties().IsReadOnly()) {
+		throw InvalidInputException("a function only reads, it cannot call nextval or another function that writes");
+	}
+	return stream;
 }
 
 unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,

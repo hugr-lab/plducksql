@@ -1,0 +1,91 @@
+# name: test/sql/function_storage.test
+# description: spec 003, step 1 - functions in a database file, under another name, and in EXPORT DATABASE
+# group: [sql]
+
+require plducksql
+
+statement ok
+ATTACH '{TEST_DIR}/functions.db' AS first_name;
+
+statement ok
+USE first_name;
+
+statement ok
+CREATE TABLE k AS SELECT 5 AS i, 35 AS v;
+
+statement ok
+CREATE FUNCTION lookup(n BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = n); END $$;
+
+statement ok
+CREATE FUNCTION quoted("a ""b" INT) RETURNS VARCHAR AS 'DECLARE s VARCHAR := ''it''''s ''; BEGIN RETURN s || "a ""b"; END';
+
+query II
+SELECT lookup(5), quoted(1);
+----
+35	it's 1
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/functions_export';
+
+statement ok
+USE memory;
+
+statement ok
+DETACH first_name;
+
+# the file is known by another name now; the body still finds its table
+statement ok
+ATTACH '{TEST_DIR}/functions.db' AS second_name;
+
+query II
+SELECT second_name.lookup(5), second_name.quoted(2);
+----
+35	it's 2
+
+# nor does it look into another database that took the old name
+statement ok
+ATTACH ':memory:' AS first_name;
+
+statement ok
+CREATE TABLE first_name.k AS SELECT 5 AS i, -1 AS v;
+
+query I
+SELECT second_name.lookup(5);
+----
+35
+
+statement ok
+DETACH first_name;
+
+statement ok
+DETACH second_name;
+
+statement ok
+ATTACH '{TEST_DIR}/functions.db' AS second_name (READ_ONLY);
+
+query I
+SELECT second_name.lookup(5);
+----
+35
+
+statement error
+CREATE FUNCTION second_name.f() RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+read-only
+
+statement ok
+DETACH second_name;
+
+statement ok
+ATTACH ':memory:' AS third_name;
+
+statement ok
+USE third_name;
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/functions_export';
+
+query II
+SELECT lookup(5), quoted(3);
+----
+35	it's 3

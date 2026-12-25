@@ -19,7 +19,8 @@
 using namespace plducksql;
 
 static unique_ptr<PlProgram> Compile(Connection &con, const string &body, const vector<PlParameter> &parameters) {
-	return CompilePlPlan(*con.context, BuildPlPlan(ParsePlBlock(*con.context, body)), body, parameters);
+	return CompilePlPlan(*con.context, BuildPlPlan(ParsePlBlock(*con.context, body)), body,
+	                     {Identifier(), parameters, {}});
 }
 
 //! Rows that turn a different number of times, go into different branches and leave at different places
@@ -275,6 +276,36 @@ static void TestSource() {
 	Check(StringUtil::Contains(error, "DO is switched off"), "another DuckDB: " + error);
 }
 
+//! Threads of one query call a function with queries, and some calls fail: the answer is right, or the error is that of
+//! the call and not that the transaction was aborted by another thread
+static void TestFailingFunctions(DuckDB &db) {
+	Connection made(db);
+	made.Query("CREATE TABLE calls AS SELECT i, i % 50000 = 49999 AS wrong FROM range(400000) r(i)");
+	auto created =
+	    made.Query("CREATE FUNCTION fails(i BIGINT, wrong BOOLEAN) RETURNS BIGINT AS $$ DECLARE n BIGINT := i; "
+	               "BEGIN IF i % 2000 = 0 OR wrong THEN "
+	               "n := SELECT CASE WHEN wrong THEN CAST('stop' AS BIGINT) ELSE i END; END IF; "
+	               "RETURN n; END $$");
+	Check(!created->HasError(), "a function that fails" + (created->HasError() ? created->GetError() : ""));
+	std::atomic<idx_t> wrong {0};
+	vector<std::thread> threads;
+	for (idx_t t = 0; t < 2; t++) {
+		threads.emplace_back([&]() {
+			Connection con(db);
+			for (idx_t i = 0; i < 5; i++) {
+				wrong += FirstValue(con.Query("SELECT count(TRY(fails(c.i, c.wrong))) FROM calls c")) != "399992";
+				wrong += FirstValue(con.Query("SELECT sum(fails(c.i, false)) FROM calls c")) != "79999800000";
+				auto failed = con.Query("SELECT sum(fails(c.i, c.wrong)) FROM calls c");
+				wrong += !failed->HasError() || !StringUtil::Contains(failed->GetError(), "Could not convert");
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	Check(wrong == 0, "failing functions on many threads: " + to_string(wrong.load()) + " wrong answers");
+}
+
 //! A block hears the cancellation, in a loop and in a query, and the connection lives on
 static void TestCancel(Connection &con, const string &block) {
 	std::atomic<bool> done {false};
@@ -315,5 +346,13 @@ void TestExecutor() {
 	TestCancel(con, "DO $$ DECLARE i BIGINT := 0; BEGIN LOOP i := i + 1; END LOOP; END $$");
 	TestCancel(con, "DO $$ BEGIN SELECT sum(sin(i)) FROM range(100000000000) r(i); END $$");
 	TestCancel(con, "DO $$ DECLARE n INT; BEGIN LOOP n := SELECT 1; END LOOP; END $$");
+	con.Query("CREATE FUNCTION forever(n BIGINT) RETURNS BIGINT AS $$ BEGIN LOOP n := n + 1; END LOOP; END $$");
+	con.Query("CREATE FUNCTION long(n BIGINT) RETURNS DOUBLE AS "
+	          "$$ BEGIN RETURN (SELECT sum(sin(i + n)) FROM range(100000000000) r(i)); END $$");
+	TestCancel(con, "SELECT sum(forever(i)) FROM range(5000) r(i)");
+	TestCancel(con, "SELECT long(i) FROM range(3) r(i)");
+	// computed by the planner
+	TestCancel(con, "SELECT forever(1)");
 	TestFailingBlocks(db);
+	TestFailingFunctions(db);
 }

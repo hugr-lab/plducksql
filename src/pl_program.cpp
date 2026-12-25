@@ -23,6 +23,8 @@ namespace {
 
 //! The table DuckDB finds the variables in. No user writes a name like this
 constexpr const char *VARIABLES = "0_plducksql_variables";
+//! Goes with an error that shows its line
+constexpr const char *PLACED = "plducksql_line";
 
 //! DuckDB's own rules for names, with the variables as the only columns
 class VariableBinder : public ExpressionBinder {
@@ -123,13 +125,26 @@ public:
 	Compiler(ClientContext &context, PlProgram &program) : context(context), program(program) {
 	}
 
-	void Compile(PlPlanNode &plan, const vector<PlParameter> &parameters) {
-		for (auto &parameter : parameters) {
-			Declare(parameter.name, parameter.type);
+	void Compile(PlPlanNode &plan, const PlSignature &signature) {
+		for (auto &parameter : signature.parameters) {
+			variables.push_back({parameter.name, AddSlot(parameter.type), true, signature.name});
 		}
 		program.found_slot = AddSlot(LogicalType::BOOLEAN);
 		program.row_count_slot = AddSlot(LogicalType::BIGINT);
+		if (!signature.returns) {
+			return Node(plan);
+		}
+		program.is_function = true;
+		program.result_slot = AddSlot(*signature.returns);
 		Node(plan);
+		// who gets here has not met a RETURN
+		PlStep missing(PlStepType::RAISE, plan.location);
+		missing.format.push_back("the function \"" + signature.name.GetIdentifierName() + "\" ended without RETURN");
+		program.steps.push_back(std::move(missing));
+		SetTargets(returning);
+		if (!program.properties.modified_databases.empty()) {
+			throw BinderException("a function only reads, it cannot call nextval or another function that writes");
+		}
 	}
 
 	//! The node being compiled, for an error that names no place
@@ -222,12 +237,19 @@ private:
 	}
 
 	void Run(unique_ptr<SQLStatement> statement, QueryLocation location, vector<idx_t> targets, bool sets_state) {
+		CheckReads(*statement, location);
 		PlStep step(PlStepType::RUN, location);
 		step.statement = std::move(statement);
 		step.targets = std::move(targets);
 		step.sets_state = sets_state;
 		step.visible = VisibleVariables();
 		program.steps.push_back(std::move(step));
+	}
+
+	void CheckReads(const SQLStatement &statement, QueryLocation location) const {
+		if (program.is_function && MarkVariables(*statement.Copy(), {}, false).writes) {
+			throw BinderException(location, "a function only reads: a statement that writes needs a procedure");
+		}
 	}
 
 	//! An expression with a query inside is run as SELECT <expression>
@@ -278,6 +300,7 @@ private:
 		auto open = program.steps.size();
 		PlStep open_step(PlStepType::OPEN, node.location);
 		open_step.statement = std::move(node.children[0]->statement);
+		CheckReads(*open_step.statement, node.location);
 		open_step.is_counter = IsCounter(*open_step.statement);
 		open_step.by_column = node.by_column;
 		open_step.materialize = node.materialize;
@@ -315,6 +338,9 @@ private:
 	}
 
 	void Exit(PlPlanNode &node) {
+		if (!node.values.empty()) {
+			return Return(node);
+		}
 		auto type = node.expression ? PlStepType::JUMP_WHEN : PlStepType::JUMP;
 		auto jump = Jump(type, node.location, std::move(node.expression));
 		auto &scope = FindScope(node);
@@ -323,6 +349,18 @@ private:
 		} else {
 			scope.leaving.push_back(jump);
 		}
+	}
+
+	void Return(PlPlanNode &node) {
+		if (node.values[0]->HasSubquery()) {
+			RunExpression(std::move(node.values[0]), node.location, program.result_slot);
+		} else {
+			PlStep step(PlStepType::ASSIGN, node.location);
+			step.slot = program.result_slot;
+			AddExpression(step, std::move(node.values[0]), program.slots[program.result_slot]);
+			program.steps.push_back(std::move(step));
+		}
+		returning.push_back(Jump(PlStepType::JUMP, node.location));
 	}
 
 	void Raise(PlPlanNode &node) {
@@ -372,11 +410,6 @@ private:
 			}
 		}
 		throw InternalException("plducksql: EXIT without its loop");
-	}
-
-	idx_t Declare(const Identifier &name, const LogicalType &type) {
-		variables.push_back({name, AddSlot(type), true, Identifier()});
-		return variables.back().slot;
 	}
 
 	idx_t AddSlot(const LogicalType &type) {
@@ -451,6 +484,8 @@ private:
 	vector<PlVisibleVariable> variables;
 	unordered_set<idx_t> records;
 	vector<Scope> scopes;
+	//! The jumps of RETURN with a value
+	vector<idx_t> returning;
 };
 
 } // namespace
@@ -491,20 +526,26 @@ void ThrowAtPlace(std::exception &ex, QueryLocation location, const string &body
 	default:
 		break;
 	}
+	if (error.ExtraInfo().count(PLACED) > 0) {
+		// in a function that this body calls
+		throw;
+	}
 	if (error.ExtraInfo().find("position") == error.ExtraInfo().end()) {
 		error.AddQueryLocation(location);
 	}
 	error.AddErrorLocation(body);
-	error.Throw();
+	auto info = error.ExtraInfo();
+	info[PLACED] = "true";
+	throw Exception(info, error.Type(), error.RawMessage());
 }
 
 unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
-                                    const vector<PlParameter> &parameters) {
+                                    const PlSignature &signature) {
 	auto program = make_uniq<PlProgram>();
 	program->body = body;
 	Compiler compiler(context, *program);
 	try {
-		compiler.Compile(*plan, parameters);
+		compiler.Compile(*plan, signature);
 	} catch (std::exception &ex) {
 		ThrowAtPlace(ex, compiler.location, body);
 	}

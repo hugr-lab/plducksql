@@ -2,6 +2,7 @@
 
 #include "pl_connection.hpp"
 #include "pl_executor.hpp"
+#include "pl_function.hpp"
 #include "pl_plan.hpp"
 #include "pl_program.hpp"
 
@@ -15,6 +16,7 @@
 #include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parser_extension.hpp"
@@ -94,6 +96,39 @@ unique_ptr<SQLStatement> MakeStatement(unique_ptr<BlockData> data) {
 	ParserExtension extension;
 	extension.plan_function = PlanBlock;
 	return make_uniq<ExtensionStatement>(std::move(extension), std::move(data));
+}
+
+struct FunctionParseData : public ParserExtensionParseData {
+	unique_ptr<PlFunctionDefinition> definition;
+
+	unique_ptr<ParserExtensionParseData> Copy() const override {
+		auto result = make_uniq<FunctionParseData>();
+		result->definition = definition->Copy();
+		return std::move(result);
+	}
+	string ToString() const override {
+		return definition->ToString();
+	}
+};
+
+struct CreateFunctionInfo : public TableFunctionInfo {
+	unique_ptr<PlFunctionDefinition> definition;
+};
+
+void RunCreateFunction(ClientContext &context, TableFunctionInput &input, DataChunk &) {
+	auto &info = input.bind_data->Cast<DoBindData>().info->Cast<CreateFunctionInfo>();
+	CreatePlFunction(context, *info.definition);
+}
+
+ParserExtensionPlanResult PlanCreateFunction(ParserExtensionInfo *, ClientContext &,
+                                             unique_ptr<ParserExtensionParseData> parse_data) {
+	CheckDuckDBSource(DuckDB::SourceID());
+	auto info = make_shared_ptr<CreateFunctionInfo>();
+	info->definition = std::move(parse_data->Cast<FunctionParseData>().definition);
+	ParserExtensionPlanResult result;
+	result.function = TableFunction("plducksql_create_function", {}, RunCreateFunction, BindBlock);
+	result.function.function_info = std::move(info);
+	return result;
 }
 
 optional_ptr<BlockData> GetBlockData(SQLStatement &statement) {
@@ -250,7 +285,13 @@ private:
 
 	unique_ptr<PlNode> Exit(ListParseResult &list, QueryLocation location) {
 		if (StringUtil::CIEquals(list.Name(), "PlReturn")) {
-			return make_uniq<PlExit>(location, PlExitKind::RETURN);
+			// PlReturn <- 'RETURN' Expression? ';'
+			auto result = make_uniq<PlExit>(location, PlExitKind::RETURN);
+			auto &value = list.Child<OptionalParseResult>(1);
+			if (value.HasResult()) {
+				result->value = Expression(value.GetResult());
+			}
+			return std::move(result);
 		}
 		// PlExit <- 'EXIT' ColId? PlWhen? ';'
 		auto kind = StringUtil::CIEquals(list.Name(), "PlExit") ? PlExitKind::EXIT : PlExitKind::CONTINUE;
@@ -371,7 +412,8 @@ arena_ptr<TransformProcess> StartBlock(PEGTransformer &transformer, ParseResult 
 }
 
 //! Reads the text of a body: DuckDB's parser with the rules of the language on top. An error names the line of the body
-unique_ptr<PlBlock> ParsePlBody(ClientContext &context, const ParserOptions &options, const string &body) {
+unique_ptr<PlBlock> ParsePlBody(ClientContext &context, const ParserOptions &options, const string &body,
+                                const PlSignature &signature = PlSignature()) {
 	auto body_options = options;
 	// other parser extensions get whole statements, never a body
 	body_options.extensions = nullptr;
@@ -390,7 +432,7 @@ unique_ptr<PlBlock> ParsePlBody(ClientContext &context, const ParserOptions &opt
 		if (!data) {
 			throw InternalException("plducksql: the body is not a block");
 		}
-		CheckPlTree(*data->block);
+		CheckPlTree(*data->block, signature);
 		return std::move(data->block);
 	} catch (std::exception &ex) {
 		// the place is in the text of the body, not in that of the statement around it
@@ -415,6 +457,56 @@ arena_ptr<TransformResultValue> FinalizeDo(PEGTransformer &transformer, ParseRes
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(MakeStatement(std::move(data)));
 }
 
+// PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(PlParameters?) 'RETURNS' Type PlVolatility?
+//                     'AS' StringLiteral
+arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
+	if (!transformer.options.context) {
+		throw ParserException("CREATE FUNCTION .. RETURNS is read only on a connection");
+	}
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto result = make_uniq<PlFunctionDefinition>();
+	result->or_replace = list.Child<OptionalParseResult>(1).HasResult();
+	result->name = transformer.Transform<QualifiedName>(list.GetChild(3));
+	auto &parameters = PEGTransformerFactory::ExtractResultFromParens(list.GetChild(4)).Cast<OptionalParseResult>();
+	if (parameters.HasResult()) {
+		// PlParameters <- List(PlParameter)
+		auto &names = parameters.GetResult().Cast<ListParseResult>().GetChild(0);
+		for (auto &parameter : PEGTransformerFactory::ExtractParseResultsFromList(names)) {
+			// PlParameter <- TypeFuncName Type
+			auto &parts = parameter.get().Cast<ListParseResult>();
+			result->parameters.push_back({transformer.Transform<Identifier>(parts.GetChild(0)),
+			                              transformer.Transform<LogicalType>(parts.GetChild(1))});
+		}
+	}
+	result->returns = transformer.Transform<LogicalType>(list.GetChild(6));
+	auto &volatility = list.Child<OptionalParseResult>(7);
+	if (volatility.HasResult()) {
+		// PlVolatility <- PlImmutable / PlStable / PlVolatile
+		auto word = volatility.GetResult().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult().Name();
+		result->stability = StringUtil::CIEquals(word, "PlImmutable") ? FunctionStability::CONSISTENT
+		                    : StringUtil::CIEquals(word, "PlStable")  ? FunctionStability::CONSISTENT_WITHIN_QUERY
+		                                                              : FunctionStability::VOLATILE;
+	}
+	auto &literal = list.GetChild(9);
+	if (literal.Cast<StringLiteralParseResult>().string_type != SpecialStringCharacter::STANDARD) {
+		throw ParserException("the body of a function is a plain string: $$ .. $$ or ' .. '");
+	}
+	result->body = transformer.Transform<string>(literal);
+	PlSignature signature {result->name.Name(), result->parameters, result->returns};
+	result->block = ParsePlBody(*transformer.options.context, transformer.options, result->body, signature);
+
+	ParserExtension extension;
+	extension.plan_function = PlanCreateFunction;
+	auto data = make_uniq<FunctionParseData>();
+	data->definition = std::move(result);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(
+	    make_uniq<ExtensionStatement>(std::move(extension), std::move(data)));
+}
+
+arena_ptr<TransformProcess> StartCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeCreateFunction);
+}
+
 arena_ptr<TransformProcess> StartDo(PEGTransformer &transformer, ParseResult &parse_result) {
 	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeDo);
 }
@@ -424,12 +516,22 @@ arena_ptr<TransformProcess> StartDo(PEGTransformer &transformer, ParseResult &pa
 //===--------------------------------------------------------------------===//
 class DoGrammar : public GrammarExtension {
 public:
-	DoGrammar() : GrammarExtension(GRAMMAR, "DO $$ .. $$: a block of statements") {
+	DoGrammar() : GrammarExtension(GRAMMAR, "DO and CREATE FUNCTION .. RETURNS: bodies of statements") {
 	}
 
 	vector<GrammarChange> GetChanges() const override {
 		return {GrammarChange::AddRule("PlDo <- 'DO' StringLiteral", StartDo),
-		        GrammarChange::PrependChoice("Statement", "PlDo")};
+		        GrammarChange::PrependChoice("Statement", "PlDo"),
+		        GrammarChange::AddRule("PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
+		                               "Parens(PlParameters?) 'RETURNS' Type PlVolatility? 'AS' StringLiteral",
+		                               StartCreateFunction),
+		        GrammarChange::AddRule("PlParameters <- List(PlParameter)"),
+		        GrammarChange::AddRule("PlParameter <- TypeFuncName Type"),
+		        GrammarChange::AddRule("PlVolatility <- PlImmutable / PlStable / PlVolatile"),
+		        GrammarChange::AddRule("PlImmutable <- 'IMMUTABLE'"),
+		        GrammarChange::AddRule("PlStable <- 'STABLE'"),
+		        GrammarChange::AddRule("PlVolatile <- 'VOLATILE'"),
+		        GrammarChange::PrependChoice("Statement", "PlCreateFunction")};
 	}
 };
 
@@ -462,7 +564,7 @@ constexpr const char *BODY_RULES[] = {
     "PlExit <- 'EXIT' ColId? PlWhen? ';'",
     "PlContinue <- 'CONTINUE' ColId? PlWhen? ';'",
     "PlWhen <- 'WHEN' Expression",
-    "PlReturn <- 'RETURN' ';'",
+    "PlReturn <- 'RETURN' Expression? ';'",
     "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'",
     "PlRaiseValue <- ',' Expression",
     "PlAssignQuery <- ColId ':=' SelectStatement ';'",
@@ -551,6 +653,16 @@ unique_ptr<PlBlock> ParsePlBlock(ClientContext &context, const string &body) {
 		throw InternalException("plducksql: DO did not give a block");
 	}
 	return std::move(data->block);
+}
+
+unique_ptr<PlBlock> ParsePlFunctionBody(ClientContext &context, const string &body, const PlSignature &signature) {
+	// what DuckDB gives a parser of its own
+	auto options = ParserOptions::Builtin();
+	options.identifier_case_mode = Settings::Get<PreserveIdentifierCaseSetting>(context);
+	options.integer_division = Settings::Get<IntegerDivisionSetting>(context);
+	options.regex_match_operator_semantics = Settings::Get<RegexMatchOperatorSemanticsSetting>(context);
+	options.max_expression_depth = Settings::Get<MaxExpressionDepthSetting>(context);
+	return ParsePlBody(context, options, body, signature);
 }
 
 void RegisterPlGrammar(ExtensionLoader &loader) {

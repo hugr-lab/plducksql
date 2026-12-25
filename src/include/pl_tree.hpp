@@ -188,6 +188,8 @@ public:
 	Identifier label;
 	//! WHEN, may be not set
 	unique_ptr<ParsedExpression> condition;
+	//! RETURN in a function: the result
+	unique_ptr<ParsedExpression> value;
 
 public:
 	unique_ptr<PlNode> Copy() const override;
@@ -213,7 +215,21 @@ public:
 //! The text of a RAISE around its values: % stands for a value, %% for a percent sign
 vector<string> SplitRaiseFormat(const string &format);
 
+struct PlParameter {
+	Identifier name;
+	LogicalType type;
+};
+
+//! What surrounds the body of a function
+struct PlSignature {
+	//! Of the function: a label for its parameters
+	Identifier name;
+	vector<PlParameter> parameters;
+	//! Not set: a block, it gives no value
+	optional<LogicalType> returns;
+};
+
 //! What can be said of a body before it runs: names of variables, labels, EXIT outside a loop
-void CheckPlTree(PlBlock &block);
+void CheckPlTree(PlBlock &block, const PlSignature &signature = PlSignature());
 
 } // namespace plducksql
