@@ -1,0 +1,543 @@
+# name: test/sql/table_function.test
+# description: spec 003, step 4 - functions and procedures with rows
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE t AS SELECT i, i % 100 AS g, 's' || i AS s FROM range(5000) r(i);
+
+# --- one call: the order of the body, RETURN QUERY sets FOUND and ROW_COUNT ------------------------------
+
+statement ok
+CREATE FUNCTION f(n BIGINT, k INT DEFAULT 2) RETURNS TABLE (a BIGINT, b VARCHAR) AS $$ BEGIN
+  RETURN QUERY SELECT i, s FROM t WHERE i >= n ORDER BY i LIMIT k;
+  RETURN NEXT n, found || ' ' || row_count;
+  IF n = 5 THEN RETURN; END IF;
+  RETURN NEXT -1, NULL;
+END $$;
+
+query II
+FROM f(5);
+----
+5	s5
+6	s6
+5	true 2
+
+query II
+FROM f(4998, k => 9);
+----
+4998	s4998
+4999	s4999
+4998	true 2
+-1	NULL
+
+query II
+SELECT q.a + 1, q.b FROM f(k := 1, n := NULL) AS q WHERE a IS NOT NULL;
+----
+0	NULL
+
+# the argument is a query, or comes when the statement runs
+query I
+SELECT count(*) FROM f((SELECT 7));
+----
+4
+
+statement ok
+PREPARE q AS SELECT count(*), min(a) FROM f($1, $2);
+
+query II
+EXECUTE q(10, 3);
+----
+5	-1
+
+query II
+EXECUTE q(20, 30);
+----
+32	-1
+
+# no rows
+statement ok
+CREATE FUNCTION nothing() RETURNS TABLE (a INT) AS $$ BEGIN END $$;
+
+query I
+SELECT count(*) FROM nothing();
+----
+0
+
+query II
+SELECT x, a FROM range(2) r(x) LEFT JOIN nothing() ON true ORDER BY x;
+----
+0	NULL
+1	NULL
+
+# columns are not variables, and may have the names of some
+statement ok
+CREATE FUNCTION squares(n INT) RETURNS TABLE (i BIGINT, "a b" DECIMAL(9, 2), l INT[], r STRUCT(x INT)) AS $$ BEGIN
+  FOR i IN FROM range(n) LOOP CONTINUE WHEN i = 1; RETURN NEXT i, i * i, [i, n], {'x': i}; END LOOP;
+END $$;
+
+query IIII
+FROM squares(4);
+----
+0	0.00	[0, 4]	{'x': 0}
+2	4.00	[2, 4]	{'x': 2}
+3	9.00	[3, 4]	{'x': 3}
+
+# a value with a query inside
+statement ok
+CREATE FUNCTION sums() RETURNS TABLE (n BIGINT) AS $$ BEGIN
+  RETURN NEXT (SELECT count(*) FROM t) + 1; RETURN NEXT (SELECT max(i) FROM t);
+END $$;
+
+query I
+FROM sums();
+----
+5001
+4999
+
+# --- the rows leave while the function runs --------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION endless(q BOOLEAN) RETURNS TABLE (i BIGINT) AS $$ DECLARE n BIGINT := 0; BEGIN
+  LOOP
+    IF q THEN RETURN QUERY FROM range(1000000000000); ELSE RETURN NEXT n; n := n + 1; END IF;
+  END LOOP;
+END $$;
+
+foreach is_query true false
+
+query I
+SELECT sum(i) FROM (FROM endless({is_query}) LIMIT 5000);
+----
+12497500
+
+endloop
+
+query I
+SELECT count(*) FROM (FROM endless(true) UNION ALL FROM endless(false) LIMIT 10000);
+----
+10000
+
+# but not into a table that it reads
+statement ok
+CREATE TABLE grows AS FROM range(5000) r(i);
+
+statement ok
+CREATE FUNCTION all_twice() RETURNS TABLE (i BIGINT) AS $$ BEGIN
+  RETURN QUERY FROM grows; RETURN QUERY SELECT count(*) FROM grows;
+END $$;
+
+statement ok
+INSERT INTO grows FROM all_twice();
+
+query II
+SELECT count(*), max(i) FROM grows;
+----
+10001	5000
+
+# --- FROM t, f(t.x): the calls of a batch run together, with the same rows ---------------------------------
+
+foreach batch 0 2 8
+
+statement ok
+SET plducksql_batch_rows = {batch};
+
+statement ok
+CREATE OR REPLACE FUNCTION of_group(n BIGINT) RETURNS TABLE (i BIGINT, s VARCHAR, seen BIGINT) AS $$ BEGIN
+  RETURN NEXT n, 'first', row_count;
+  IF n % 3 = 0 THEN RETURN; END IF;
+  RETURN QUERY SELECT t.i, t.s, n FROM t WHERE g = n AND t.i < 1000;
+  RETURN NEXT -1, found::VARCHAR, row_count;
+END $$;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE by_function AS
+SELECT x, q.* FROM (SELECT CASE WHEN x = 7 THEN NULL ELSE x END AS x FROM range(3000) r(x)) AS v, of_group(x) AS q;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE by_hand AS
+WITH v AS (SELECT CASE WHEN x = 7 THEN NULL ELSE x END AS x FROM range(3000) r(x))
+SELECT x, x AS i, 'first' AS s, 0::BIGINT AS seen FROM v
+UNION ALL SELECT x, t.i, t.s, x FROM v JOIN t ON g = x WHERE x % 3 <> 0 AND t.i < 1000
+UNION ALL SELECT x, -1, (x < 100 AND x IS NOT NULL)::VARCHAR, CASE WHEN x < 100 THEN 10 ELSE 0 END FROM v
+  WHERE (x % 3 <> 0) IS NOT false;
+
+query II
+SELECT (SELECT count(*) FROM (FROM by_function EXCEPT ALL FROM by_hand)),
+       (SELECT count(*) FROM (FROM by_hand EXCEPT ALL FROM by_function));
+----
+0	0
+
+query I
+SELECT count(*) FROM by_function;
+----
+5650
+
+# in the query of a function, which runs on a batch itself
+statement ok
+CREATE OR REPLACE FUNCTION nested(n BIGINT) RETURNS BIGINT AS $$ DECLARE r BIGINT; BEGIN
+  r := SELECT sum(q.i) FROM of_group(n) q; RETURN r;
+END $$;
+
+query I
+SELECT count(*) FILTER (nested(x) IS DISTINCT FROM (SELECT sum(i) FROM by_hand h WHERE h.x IS NOT DISTINCT FROM r.x))
+FROM range(8, 300) r(x);
+----
+0
+
+# DuckDB cannot run this for a batch: LIMIT with a variable
+query II
+SELECT count(*), sum(a) FROM range(1000) r(x), f(x, 3);
+----
+4999	2000001
+
+# a volatile function runs for each row
+statement ok
+CREATE OR REPLACE FUNCTION dice(n BIGINT) RETURNS TABLE (d DOUBLE) AS $$ BEGIN RETURN QUERY SELECT random(); END $$;
+
+statement ok
+CREATE OR REPLACE FUNCTION throw() RETURNS DOUBLE AS $$ DECLARE d DOUBLE; BEGIN d := FROM dice(1); RETURN d; END $$;
+
+query III
+SELECT count(DISTINCT d), (SELECT count(DISTINCT throw()) FROM range(100)),
+       (SELECT count(*) FROM plducksql_functions() WHERE name IN ('dice', 'throw') AND volatility = 'VOLATILE')
+FROM range(100) r(x), dice(x);
+----
+100	100	2
+
+query II
+SELECT count(*), count(DISTINCT d) FROM (VALUES (1), (1), (2)) v(x), dice(x);
+----
+3	3
+
+# an error of one call ends the query
+statement ok
+CREATE OR REPLACE FUNCTION fails(n BIGINT) RETURNS TABLE (d BIGINT) AS $$ BEGIN
+  RETURN NEXT n; RETURN QUERY SELECT CASE WHEN n = 50 THEN error('it is ' || n) ELSE 1 END; END $$;
+
+statement error
+FROM range(100) r(x), fails(x);
+----
+it is 50
+
+query I
+SELECT sum(d) FROM range(50) r(x), fails(x);
+----
+1275
+
+endloop
+
+# correlated in other places
+query II
+SELECT x, q.i FROM range(1, 3) r(x), (SELECT * FROM of_group(x) ORDER BY i DESC LIMIT 2) AS q ORDER BY ALL;
+----
+1	801
+1	901
+2	802
+2	902
+
+query I
+SELECT count(*) FROM t WHERE EXISTS (FROM of_group(g) q WHERE q.i = t.i);
+----
+694
+
+query I
+SELECT list((SELECT count(*) FROM of_group(x)) ORDER BY x) FROM range(1, 4) r(x);
+----
+[12, 12, 1]
+
+statement ok
+CREATE VIEW groups AS SELECT x, q.s FROM range(2) r(x), of_group(x) AS q;
+
+query I
+SELECT count(*) FROM groups;
+----
+13
+
+# --- recursion -----------------------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION down(n INT) RETURNS TABLE (d INT) AS $$ BEGIN
+  RETURN NEXT n; IF n > 0 THEN RETURN QUERY SELECT q.d FROM down(n - 1) q; END IF; END $$;
+
+query I
+SELECT list(d) FROM down(5);
+----
+[5, 4, 3, 2, 1, 0]
+
+query II
+SELECT count(*), sum(d) FROM range(10) r(x), down(x::INT);
+----
+55	165
+
+statement error
+FROM down(1000);
+----
+the calls are nested too deep at the function "down"
+
+# --- names, storage ------------------------------------------------------------------------------------------
+
+query III
+SELECT name, returns, volatility FROM plducksql_functions() WHERE kind = 'table function' AND name IN ('squares', 'nothing')
+ORDER BY name;
+----
+nothing	TABLE(a INTEGER)	IMMUTABLE
+squares	TABLE(i BIGINT, "a b" DECIMAL(9, 2), l INTEGER[], r STRUCT(x INTEGER))	STABLE
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TYPE s.mood AS ENUM ('good', 'bad');
+
+statement ok
+CREATE TABLE s.own AS SELECT 'mine' AS a;
+
+statement ok
+USE s;
+
+statement ok
+CREATE FUNCTION here(n INT) RETURNS TABLE (a VARCHAR, m mood) AS $$ BEGIN RETURN QUERY SELECT a, 'bad' FROM own; END $$;
+
+statement ok
+USE main;
+
+statement ok
+CREATE TEMP TABLE own AS SELECT 'not mine' AS a;
+
+query II
+FROM s.here(1);
+----
+mine	bad
+
+query III
+SELECT x, a, m FROM range(2) r(x), s.here(x::INT) ORDER BY x;
+----
+0	mine	bad
+1	mine	bad
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+there is already a table function or a procedure
+
+statement error
+CREATE PROCEDURE f() AS $$ BEGIN END $$;
+----
+there is already a function
+
+statement ok
+CREATE FUNCTION one() RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+
+statement error
+CREATE FUNCTION one() RETURNS TABLE (a INT) AS $$ BEGIN END $$;
+----
+there is already a function
+
+statement error
+CALL f(1);
+----
+"f" is a function: use SELECT * FROM f(..)
+
+statement error
+SELECT f(1);
+----
+f
+
+statement error
+FROM f();
+----
+f
+
+statement ok
+DROP FUNCTION f;
+
+statement error
+FROM f(1);
+----
+does not exist
+
+# --- mistakes ------------------------------------------------------------------------------------------------
+
+statement error
+CREATE FUNCTION bad() RETURNS TABLE (a INT) AS $$ BEGIN RETURN NEXT 1, 2; END $$;
+----
+RETURN NEXT gives 2 values for 1 columns
+
+statement error
+CREATE FUNCTION bad() RETURNS TABLE (a INT) AS $$ BEGIN RETURN 1; END $$;
+----
+RETURN ends a table function
+
+statement error
+CREATE FUNCTION bad() RETURNS TABLE (a INT, A INT) AS $$ BEGIN END $$;
+----
+the column "A" is there twice
+
+statement error
+CREATE FUNCTION bad() RETURNS TABLE () AS $$ BEGIN END $$;
+----
+Parser Error
+
+statement error
+CREATE FUNCTION bad() RETURNS TABLE (a INT) AS $$ BEGIN INSERT INTO t VALUES (1); END $$;
+----
+a function only reads
+
+statement error
+CREATE FUNCTION bad() RETURNS INT AS $$ BEGIN RETURN NEXT 1; END $$;
+----
+RETURN NEXT needs RETURNS TABLE
+
+statement error
+CREATE PROCEDURE bad() AS $$ BEGIN RETURN QUERY SELECT 1; END $$;
+----
+RETURN QUERY needs RETURNS TABLE
+
+statement error
+DO $$ BEGIN RETURN QUERY SELECT 1; END $$;
+----
+RETURN QUERY needs RETURNS TABLE
+
+statement ok
+CREATE FUNCTION wide() RETURNS TABLE (a INT) AS $$ BEGIN RETURN QUERY SELECT 1, 2; END $$;
+
+statement error
+FROM wide();
+----
+the query gives 2 columns, RETURNS TABLE has 1
+
+statement ok
+CREATE FUNCTION typed(v VARCHAR) RETURNS TABLE (a INT) AS $$ BEGIN RETURN QUERY SELECT v; END $$;
+
+query I
+FROM typed('12');
+----
+12
+
+statement error
+FROM typed('x');
+----
+Could not convert string 'x' to INT32
+
+statement error
+SELECT * FROM plducksql_rows_stable('BEGIN END', 1);
+----
+another version
+
+statement error
+SELECT * FROM range(3) r(x), plducksql_rows_stable('BEGIN END', 1, x);
+----
+is called by its name only
+
+# a header made by hand does not let a query write
+statement ok
+CREATE MACRO forged(k) AS {'version': '1', 'kind': k, 'database': 'memory', 'schema': 'main', 'name': 'x',
+  'parameters': []::VARCHAR[], 'types': []::VARCHAR[], 'modes': []::VARCHAR[], 'returns': 'STRUCT(a INT)', 'path': ''};
+
+statement error
+SELECT * FROM plducksql_rows_stable('BEGIN CREATE TABLE hole (i INT); END', forged('procedure'));
+----
+is damaged
+
+statement error
+SELECT plducksql_call_stable('BEGIN CREATE TABLE hole (i INT); END', forged('procedure'));
+----
+"x" is a procedure
+
+statement error
+SELECT * FROM plducksql_rows_stable('BEGIN END', forged('function'));
+----
+is damaged
+
+query I
+SELECT count(*) FROM plducksql_rows_stable('BEGIN RETURN NEXT 1; END', forged('table function'));
+----
+1
+
+# --- procedures ----------------------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE log (i INT);
+
+statement ok
+CREATE PROCEDURE p(n INT) RETURNS TABLE (a INT, b VARCHAR) AS $$ BEGIN
+  INSERT INTO log VALUES (n);
+  RETURN NEXT n, 'written';
+  RETURN QUERY SELECT i, 'log' FROM log ORDER BY i;
+  INSERT INTO log FROM range(2);
+  RETURN QUERY SELECT i, 'more' FROM log;
+  RETURN 3;
+END $$;
+
+query II
+CALL p(-1);
+----
+-1	written
+-1	log
+-1	more
+0	more
+1	more
+
+query I
+SELECT count(*) FROM log;
+----
+3
+
+statement error
+FROM p(1);
+----
+"p" is a procedure: use CALL p(..)
+
+statement error
+DO $$ BEGIN CALL p(1); END $$;
+----
+returns rows, a CALL in a body has no place for them
+
+query I
+SELECT count(*) FROM log;
+----
+3
+
+query II
+SELECT kind, returns FROM plducksql_functions() WHERE name = 'p';
+----
+procedure	TABLE(a INTEGER, b VARCHAR)
+
+statement ok
+CREATE PROCEDURE rows_and_out(OUT n INT) RETURNS TABLE (a INT) AS $$ BEGIN RETURN NEXT 1; END $$;
+
+statement error
+CALL rows_and_out();
+----
+gives both rows and OUT parameters
+
+# EXPORT writes what IMPORT reads
+statement ok
+EXPORT DATABASE '__TEST_DIR__/table_function';
+
+statement ok
+ATTACH ':memory:' AS copy;
+
+statement ok
+USE copy;
+
+statement ok
+IMPORT DATABASE '__TEST_DIR__/table_function';
+
+query II
+SELECT q.a, b FROM range(2) r(x), squares(1) s, typed('1') q, (SELECT 'b' AS b);
+----
+1	b
+1	b
+
+query II
+SELECT count(*), any_value(returns) FROM plducksql_functions() WHERE database_name = 'copy' AND name = 'squares';
+----
+1	TABLE(i BIGINT, "a b" DECIMAL(9, 2), l INTEGER[], r STRUCT(x INTEGER))

@@ -105,12 +105,19 @@ SELECT m FROM log WHERE id = 5;
 ----
 24000
 
-# rows are read as the loop goes: the one that fails is never reached. MATERIALIZE reads them all before the first turn
+# rows are read as the loop goes: the one that fails is never reached. MATERIALIZE reads them all before the first turn.
+# On one thread: others may start at the end of the table and meet it
 statement ok
 CREATE OR REPLACE TABLE big AS SELECT i, i AS v FROM range(1000000) r(i);
 
 statement ok
+SET threads = 1;
+
+statement ok
 DO $$ BEGIN FOR r IN SELECT i, CASE WHEN i = 999999 THEN error('last') END AS e FROM big LOOP EXIT; END LOOP; END $$;
+
+statement ok
+SET threads = {threads};
 
 statement error
 DO $$ BEGIN FOR r IN MATERIALIZE SELECT i, CASE WHEN i = 999999 THEN error('last') END AS e FROM big LOOP EXIT; END LOOP; END $$;

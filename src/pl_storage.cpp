@@ -59,6 +59,20 @@ const MacroFunction &GetMacro(const CatalogEntry &entry) {
 	return *entry.Cast<MacroCatalogEntry>().macros[0];
 }
 
+//! Empty for a procedure and for what is not ours
+string VolatilityOf(const Identifier &function) {
+	if (function == Identifier(PL_CALL_IMMUTABLE) || function == Identifier(PL_ROWS_IMMUTABLE)) {
+		return "IMMUTABLE";
+	}
+	if (function == Identifier(PL_CALL_STABLE) || function == Identifier(PL_ROWS_STABLE)) {
+		return "STABLE";
+	}
+	if (function == Identifier(PL_CALL_VOLATILE) || function == Identifier(PL_ROWS_VOLATILE)) {
+		return "VOLATILE";
+	}
+	return "";
+}
+
 //! The call of our function in the body of a macro
 optional_ptr<const FunctionExpression> GetCall(const CatalogEntry &entry) {
 	optional_ptr<const ParsedExpression> expression;
@@ -80,8 +94,7 @@ optional_ptr<const FunctionExpression> GetCall(const CatalogEntry &entry) {
 	}
 	auto &call = expression->Cast<FunctionExpression>();
 	auto &name = call.FunctionName();
-	auto is_ours = name == Identifier(PL_CALL_IMMUTABLE) || name == Identifier(PL_CALL_STABLE) ||
-	               name == Identifier(PL_CALL_VOLATILE) || name == Identifier(PL_CALL_PROCEDURE);
+	auto is_ours = !VolatilityOf(name).empty() || name == Identifier(PL_CALL_PROCEDURE);
 	auto &arguments = call.GetArguments();
 	if (!is_ours || arguments.size() < 2 ||
 	    arguments[0].GetExpression().GetExpressionClass() != ExpressionClass::CONSTANT) {
@@ -179,15 +192,34 @@ PlSignature PlHeader::GetSignature(ClientContext &context) const {
 		result.parameters.push_back({Identifier(parameters[i]), ParseType(context, types[i]), ParseMode(modes[i])});
 	}
 	result.is_procedure = kind == PROCEDURE;
-	if (!result.is_procedure) {
+	if (kind == FUNCTION) {
 		result.returns = ParseType(context, returns);
+	} else if (!returns.empty()) {
+		result.returns_rows = ParseType(context, returns);
+		if (result.returns_rows->id() != LogicalTypeId::STRUCT) {
+			throw BinderException("the header of the function \"%s\" is damaged, create it again", name);
+		}
+	}
+	if (kind == TABLE_FUNCTION && !result.returns_rows) {
+		throw BinderException("the header of the function \"%s\" is damaged, create it again", name);
 	}
 	return result;
 }
 
+string PlHeader::ReturnsToString() const {
+	return kind == FUNCTION || returns.empty() ? returns : "TABLE" + returns.substr(string("STRUCT").size());
+}
+
 bool IsPlObject(const CatalogEntry &entry, const char *kind) {
 	auto call = GetCall(entry);
-	return call && (call->FunctionName() == Identifier(PL_CALL_PROCEDURE)) == (string(kind) == PlHeader::PROCEDURE);
+	if (!call) {
+		return false;
+	}
+	auto is_procedure = call->FunctionName() == Identifier(PL_CALL_PROCEDURE);
+	auto found = is_procedure                             ? PlHeader::PROCEDURE
+	             : entry.type == CatalogType::MACRO_ENTRY ? PlHeader::FUNCTION
+	                                                      : PlHeader::TABLE_FUNCTION;
+	return string(kind) == found;
 }
 
 optional<PlStoredObject> ReadPlObject(const CatalogEntry &entry) {
@@ -201,11 +233,7 @@ optional<PlStoredObject> ReadPlObject(const CatalogEntry &entry) {
 			return {};
 		}
 		header = *constant;
-		auto &name = call->FunctionName();
-		result.volatility = name == Identifier(PL_CALL_IMMUTABLE)  ? "IMMUTABLE"
-		                    : name == Identifier(PL_CALL_STABLE)   ? "STABLE"
-		                    : name == Identifier(PL_CALL_VOLATILE) ? "VOLATILE"
-		                                                           : "";
+		result.volatility = VolatilityOf(call->FunctionName());
 	} else if (entry.type == CatalogType::MACRO_ENTRY && entry.tags.contains(TAG_HEADER)) {
 		result.body = entry.tags.at(TAG_BODY);
 		result.volatility = entry.tags.at(TAG_VOLATILITY);
@@ -232,7 +260,7 @@ optional<PlStoredObject> ReadPlObject(const CatalogEntry &entry) {
 vector<CatalogSearchEntry> GetAuthorPath(ClientContext &context, const PlHeader &header, const string &body) {
 	auto path = CatalogSearchEntry::ParseList(header.path);
 	Identifier made_in(header.database);
-	auto type = header.kind == PlHeader::PROCEDURE ? CatalogType::TABLE_MACRO_ENTRY : CatalogType::MACRO_ENTRY;
+	auto type = header.kind == PlHeader::FUNCTION ? CatalogType::MACRO_ENTRY : CatalogType::TABLE_MACRO_ENTRY;
 	auto is_here = [&](const Identifier &database) {
 		EntryLookupInfo lookup(type, QualifiedName(database, Identifier(header.schema), Identifier(header.name)));
 		auto entry = Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);

@@ -21,7 +21,10 @@ enum class PlStepType : uint8_t {
 	OPEN,
 	FETCH,
 	CLOSE,
-	CALL
+	CALL,
+	//! RETURN NEXT and RETURN QUERY
+	RETURN_ROW,
+	RETURN_QUERY
 };
 
 //! A variable at some place of a block
@@ -43,13 +46,14 @@ struct PlStep {
 	PlStepType type;
 	//! The place in the text of the body, for an error
 	QueryLocation location;
-	//! ASSIGN: the value, of the type of the variable; JUMP_*: the condition; RAISE: the values, as text
+	//! ASSIGN: the value, of the type of the variable; JUMP_*: the condition; RAISE: the values, as text;
+	//! RETURN_ROW: those of the columns
 	vector<unique_ptr<Expression>> expressions;
 	//! The same before binding, when it reads or sets a variable of a FOR or a record: the query gives its type
 	vector<unique_ptr<ParsedExpression>> unbound;
 	//! What unbound and the statement can see
 	vector<PlVisibleVariable> visible;
-	//! ASSIGN: the variable
+	//! ASSIGN: the variable; CALL: that of the return code
 	idx_t slot = 0;
 	//! JUMP*: the next step; FETCH: that after the last row
 	idx_t target = 0;
@@ -73,6 +77,7 @@ struct PlStep {
 	bool sets_state = false;
 	//! CALL. What the arguments are is known when the procedure is found
 	QualifiedName procedure;
+	bool takes_code = false;
 	vector<FunctionArgument> arguments;
 };
 
@@ -90,6 +95,8 @@ struct PlProgram {
 	bool is_function = false;
 	//! Where the value of a function or the return code of a procedure is at the end
 	idx_t result_slot = 0;
+	//! RETURNS TABLE: the types of the columns
+	vector<LogicalType> columns;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;
 };

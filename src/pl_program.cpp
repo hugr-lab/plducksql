@@ -5,9 +5,11 @@
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/operator_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -133,8 +135,18 @@ public:
 		}
 		program.found_slot = AddSlot(LogicalType::BOOLEAN);
 		program.row_count_slot = AddSlot(LogicalType::BIGINT);
+		if (signature.returns_rows) {
+			for (auto &column : StructType::GetChildTypes(*signature.returns_rows)) {
+				program.columns.push_back(column.second);
+			}
+		}
 		if (signature.is_procedure) {
 			return Procedure(plan);
+		}
+		if (signature.returns_rows) {
+			program.is_function = true;
+			Node(plan);
+			return CheckFunction();
 		}
 		if (!signature.returns) {
 			return Node(plan);
@@ -147,9 +159,7 @@ public:
 		missing.format.push_back("the function \"" + signature.name.GetIdentifierName() + "\" ended without RETURN");
 		program.steps.push_back(std::move(missing));
 		SetTargets(returning);
-		if (!program.properties.modified_databases.empty()) {
-			throw BinderException("a function only reads, it cannot call nextval or another function that writes");
-		}
+		CheckFunction();
 	}
 
 	//! The node being compiled, for an error that names no place
@@ -164,6 +174,12 @@ private:
 		//! The jumps to its end, which is not known yet
 		vector<idx_t> leaving;
 	};
+
+	void CheckFunction() const {
+		if (!program.properties.modified_databases.empty()) {
+			throw BinderException("a function only reads, it cannot call nextval or another function that writes");
+		}
+	}
 
 	void Procedure(PlPlanNode &plan) {
 		program.result_slot = AddSlot(LogicalType::INTEGER);
@@ -194,6 +210,8 @@ private:
 			return Run(std::move(node.statement), node.location, {}, true);
 		case PlPlanType::CALL:
 			return Call(node);
+		case PlPlanType::ROWS:
+			return Rows(node);
 		}
 		throw InternalException("plducksql: unknown node of a plan");
 	}
@@ -297,6 +315,10 @@ private:
 			results.push_back(std::move(result));
 		}
 		step.arguments = std::move(node.arguments);
+		if (!node.targets.empty()) {
+			step.takes_code = true;
+			step.slot = FindSlot(node.targets[0]);
+		}
 		step.visible = VisibleVariables();
 		step.visible.insert(step.visible.end(), results.begin(), results.end());
 		program.steps.push_back(std::move(step));
@@ -407,7 +429,31 @@ private:
 		}
 	}
 
+	void Rows(PlPlanNode &node) {
+		if (!node.children.empty()) {
+			Run(std::move(node.children[0]->statement), node.location, {}, true);
+			program.steps.back().type = PlStepType::RETURN_QUERY;
+			return;
+		}
+		if (node.values.size() != program.columns.size()) {
+			throw BinderException(node.location, "RETURN NEXT gives %llu values for %llu columns", node.values.size(),
+			                      program.columns.size());
+		}
+		PlStep step(PlStepType::RETURN_ROW, node.location);
+		for (idx_t i = 0; i < node.values.size(); i++) {
+			AddExpression(step, std::move(node.values[i]), program.columns[i]);
+		}
+		program.steps.push_back(std::move(step));
+	}
+
 	void Return(PlPlanNode &node) {
+		if (!program.is_function) {
+			// a return code is never NULL
+			node.values[0] = make_uniq<OperatorExpression>(
+			    ExpressionType::OPERATOR_COALESCE,
+			    make_uniq<CastExpression>(LogicalType::INTEGER, std::move(node.values[0])),
+			    ConstantExpression::FromValue(Value::INTEGER(0)));
+		}
 		if (node.values[0]->HasSubquery()) {
 			RunExpression(std::move(node.values[0]), node.location, program.result_slot);
 		} else {

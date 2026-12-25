@@ -1,6 +1,7 @@
 #include "pl_batch.hpp"
 
 #include "pl_function.hpp"
+#include "pl_storage.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/function/lambda_functions.hpp"
@@ -17,6 +18,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/planner.hpp"
 
 namespace plducksql {
@@ -55,6 +57,10 @@ bool IsVolatile(const Expression &expression) {
 
 bool HasOneAnswer(LogicalOperator &plan) {
 	if (plan.type == LogicalOperatorType::LOGICAL_SAMPLE) {
+		return false;
+	}
+	if (plan.type == LogicalOperatorType::LOGICAL_GET &&
+	    plan.Cast<LogicalGet>().function.GetName() == Identifier(PL_ROWS_VOLATILE)) {
 		return false;
 	}
 	bool result = true;

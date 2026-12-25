@@ -5,6 +5,7 @@
 #include "pl_grammar.hpp"
 #include "pl_plan_function.hpp"
 #include "pl_procedure.hpp"
+#include "pl_table_function.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/function/scalar_function.hpp"
@@ -25,6 +26,7 @@ void LoadInternal(ExtensionLoader &loader) {
 	RegisterPlVariables(loader);
 	RegisterPlFunctions(loader);
 	RegisterPlProcedures(loader);
+	RegisterPlTableFunctions(loader);
 	RegisterPlGrammar(loader);
 	DBConfig::GetConfig(loader.GetDatabaseInstance())
 	    .AddExtensionOption(Identifier(PL_BATCH_SETTING),

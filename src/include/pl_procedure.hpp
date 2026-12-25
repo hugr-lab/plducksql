@@ -63,6 +63,20 @@ optional_ptr<CatalogEntry> FindPlProcedure(ClientContext &context, const Qualifi
 //! DROP PROCEDURE
 void DropPlProcedure(ClientContext &context, const QualifiedName &name, bool if_exists);
 
+//! What the macro of a procedure or of a function with rows hands over, read and checked
+struct PlTableCall {
+	PlStoredObject object;
+	vector<CatalogSearchEntry> path;
+	PlSignature signature;
+	//! For each parameter, NULL for OUT
+	vector<Value> arguments;
+};
+//! Body, header and row(arguments). The header must be of this kind: a query must not run a procedure
+PlTableCall ReadPlTableCall(ClientContext &context, const vector<Value> &inputs, const string &kind);
+
+//! Whether the statement being planned is a CALL of this name: DuckDB makes SELECT * FROM p() of it
+bool IsCalled(ClientContext &context, const string &name);
+
 //! What CALL runs, and plducksql_functions()
 void RegisterPlProcedures(ExtensionLoader &loader);
 

@@ -18,6 +18,7 @@ build_extension_library(
   src/pl_procedure.cpp
   src/pl_program.cpp
   src/pl_storage.cpp
+  src/pl_table_function.cpp
   src/pl_tree.cpp
   src/pl_variables.cpp
   src/plducksql_extension.cpp)
