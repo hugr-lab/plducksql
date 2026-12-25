@@ -620,20 +620,20 @@ unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<Parse
 	return result;
 }
 
-void ThrowAtPlace(std::exception &ex, QueryLocation location, const string &body) {
+ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const string &body) {
 	ErrorData error(ex);
 	switch (error.Type()) {
 	case ExceptionType::INTERRUPT:
 	case ExceptionType::INTERNAL:
 	case ExceptionType::FATAL:
 		// not a mistake of the block
-		throw;
+		return error;
 	default:
 		break;
 	}
 	if (error.ExtraInfo().count(PLACED) > 0) {
 		// in a function that this body calls
-		throw;
+		return error;
 	}
 	if (error.ExtraInfo().find("position") == error.ExtraInfo().end()) {
 		error.AddQueryLocation(location);
@@ -641,7 +641,7 @@ void ThrowAtPlace(std::exception &ex, QueryLocation location, const string &body
 	error.AddErrorLocation(body);
 	auto info = error.ExtraInfo();
 	info[PLACED] = "true";
-	throw Exception(info, error.Type(), error.RawMessage());
+	return ErrorData(Exception(info, error.Type(), error.RawMessage()));
 }
 
 unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
@@ -649,10 +649,14 @@ unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNod
 	auto program = make_uniq<PlProgram>();
 	program->body = body;
 	Compiler compiler(context, *program);
+	ErrorData error;
 	try {
 		compiler.Compile(*plan, signature);
 	} catch (std::exception &ex) {
-		ThrowAtPlace(ex, compiler.location, body);
+		error = ErrorAtPlace(ex, compiler.location, body);
+	}
+	if (error.HasError()) {
+		error.Throw();
 	}
 	return program;
 }
