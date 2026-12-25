@@ -87,7 +87,7 @@ ParserExtensionPlanResult PlanBlock(ParserExtensionInfo *, ClientContext &contex
 	CheckDuckDBSource(DuckDB::SourceID());
 	auto &data = parse_data->Cast<BlockData>();
 	auto info = make_shared_ptr<DoInfo>();
-	info->program = CompilePlPlan(context, BuildPlPlan(std::move(data.block)), data.body);
+	info->program = CompilePlBlock(context, std::move(data.block), data.body);
 
 	ParserExtensionPlanResult result;
 	result.function = TableFunction("plducksql_do", {}, RunBlock, BindBlock);

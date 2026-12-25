@@ -14,10 +14,12 @@ build_extension_library(
   src/pl_executor.cpp
   src/pl_function.cpp
   src/pl_grammar.cpp
+  src/pl_marks.cpp
   src/pl_plan.cpp
   src/pl_plan_function.cpp
   src/pl_procedure.cpp
   src/pl_program.cpp
+  src/pl_query_walk.cpp
   src/pl_storage.cpp
   src/pl_table_function.cpp
   src/pl_table_variable.cpp

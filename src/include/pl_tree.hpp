@@ -110,6 +110,8 @@ public:
 	pl_statements_t statements;
 	//! For the errors of the statements, the first that fits runs
 	vector<PlHandler> handlers;
+	//! Of a whole body: MarkPlNames has been here
+	bool is_marked = false;
 
 public:
 	unique_ptr<PlNode> Copy() const override;

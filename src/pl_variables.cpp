@@ -1,22 +1,21 @@
 #include "pl_variables.hpp"
 
+#include "pl_marks.hpp"
+#include "pl_query_walk.hpp"
+
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/function/scalar_function.hpp"
-#include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
-#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
-#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/copy_query_node.hpp"
 #include "duckdb/parser/query_node/delete_query_node.hpp"
@@ -55,202 +54,90 @@ constexpr const char *LABEL_PREFIX = "0_plducksql_label:";
 //! are bound, but not one with a function of a local database. Once bound the call is gone. See also InsertValues
 constexpr const char *LOCAL_FUNCTION = "plducksql_variable";
 
-using expression_set_t = reference_set_t<const ParsedExpression>;
-
-//! Finds the names of variables where DuckDB's own iterator finds expressions
-class VariableMarker {
+//! Puts what DuckDB can bind in the place of the marked names, and looks at what the statement does
+class VariableMarker : public PlQueryWalk {
 public:
-	VariableMarker(SQLStatement &statement, const vector<PlQueryVariable> &variables,
+	//! Without the variables it only looks
+	VariableMarker(SQLStatement &statement, optional_ptr<const vector<PlQueryVariable>> variables,
 	               optional_ptr<const vector<Value>> values, const Identifier &table)
-	    : statement(statement), variables(variables), values(values), table(table) {
+	    : statement(statement), visible(variables), values(values), table(table) {
 	}
 
 	PlMarkedStatement result;
 
-public:
-	void Statement(SQLStatement &part) {
-		result.writes = result.writes || part.type != StatementType::SELECT_STATEMENT;
-		switch (part.type) {
-		case StatementType::SELECT_STATEMENT:
-			return Query(*part.Cast<SelectStatement>().node);
-		case StatementType::INSERT_STATEMENT:
-			return Query(*part.Cast<InsertStatement>().node);
-		case StatementType::UPDATE_STATEMENT:
-			return Query(*part.Cast<UpdateStatement>().node);
-		case StatementType::DELETE_STATEMENT:
-			return Query(*part.Cast<DeleteStatement>().node);
-		case StatementType::MERGE_INTO_STATEMENT:
-			return Query(*part.Cast<MergeIntoStatement>().node);
-		case StatementType::COPY_STATEMENT:
-			return Copy(*part.Cast<CopyStatement>().info);
-		case StatementType::CREATE_STATEMENT: {
-			// CREATE TABLE .. AS. What a view or a macro keeps would outlive the variable
-			auto &info = *part.Cast<CreateStatement>().info;
-			if (info.type == CatalogType::TABLE_ENTRY && info.Cast<CreateTableInfo>().query) {
-				Query(*info.Cast<CreateTableInfo>().query->node);
-			}
-			return;
-		}
-		default:
-			return;
-		}
-	}
-
-	void Expression(unique_ptr<ParsedExpression> &expression, bool in_query) {
-		switch (expression->GetExpressionClass()) {
-		case ExpressionClass::COLUMN_REF:
-			return Name(expression, in_query);
-		case ExpressionClass::SUBQUERY:
-			Query(*expression->Cast<SubqueryExpression>().SubqueryMutable()->node);
-			break;
-		case ExpressionClass::LAMBDA: {
-			auto &lambda = expression->Cast<LambdaExpression>();
-			if (lambda.GetLambdaSyntaxType() != LambdaSyntaxType::LAMBDA_KEYWORD) {
-				// the JSON operator ->
-				break;
-			}
-			// its parameters hide the variables
-			auto outer_count = lambda_parameters.size();
-			string error;
-			for (auto &parameter : lambda.ExtractColumnRefExpressions(error)) {
-				lambda_parameters.push_back(parameter.get().Cast<ColumnRefExpression>().ColumnNames()[0]);
-			}
-			Expression(lambda.RightMutable(), in_query);
-			lambda_parameters.resize(outer_count);
-			return;
-		}
-		default:
-			break;
-		}
-		ParsedExpressionIterator::EnumerateChildren(
-		    *expression, [&](unique_ptr<ParsedExpression> &child) { Expression(child, in_query); });
-	}
-
 private:
-	void Query(QueryNode &node) {
-		Collect(node);
+	void Expression(unique_ptr<ParsedExpression> &expression) override {
+		if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+			return Name(expression);
+		}
+		if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			Query(*expression->Cast<SubqueryExpression>().SubqueryMutable()->node);
+		}
+		ParsedExpressionIterator::EnumerateChildren(*expression,
+		                                            [&](unique_ptr<ParsedExpression> &child) { Expression(child); });
+	}
+
+	void Query(QueryNode &node) override {
+		LookAt(node);
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    node, [](unique_ptr<ParsedExpression> &) {},
+		    node, [&](unique_ptr<ParsedExpression> &expression) { Expression(expression); },
 		    [&](TableRef &ref) {
 			    if (ref.type == TableReferenceType::SUBQUERY) {
-				    Collect(*ref.Cast<SubqueryRef>().subquery->node);
+				    LookAt(*ref.Cast<SubqueryRef>().subquery->node);
 			    } else if (ref.type == TableReferenceType::BASE_TABLE) {
-				    AddBareName(result.tables, ref.Cast<BaseTableRef>().GetQualifiedName());
+				    AddTable(result.tables, ref.Cast<BaseTableRef>().GetQualifiedName());
 			    }
 		    });
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(node, [&](unique_ptr<ParsedExpression> &expression) {
-			if (columns.find(*expression) != columns.end()) {
-				return;
-			}
-			auto is_result = results.find(*expression) != results.end();
-			auto name = is_result ? expression->GetName() : Identifier();
-			auto count = marked;
-			auto outer_aliases = std::move(visible_aliases);
-			auto aliases = select_aliases.find(*expression);
-			visible_aliases = aliases == select_aliases.end() ? vector<Identifier>() : aliases->second;
-			in_do_update = do_update.find(*expression) != do_update.end();
-			Expression(expression, true);
-			in_do_update = false;
-			visible_aliases = std::move(outer_aliases);
-			if (is_result && marked != count && !expression->HasAlias()) {
-				// the column of the result keeps the name it would have
-				expression->SetAlias(name);
-			}
-		});
 	}
 
-	static void AddBareName(identifier_set_t &names, const QualifiedName &name) {
-		if (name.Path().size() == 1) {
-			names.insert(name.Name());
+	void CopiedTable(QualifiedName &name) override {
+		AddTable(result.changed_tables, name);
+	}
+
+	static void AddTable(identifier_set_t &names, const QualifiedName &name) {
+		auto table = GetTableVariable(name);
+		if (table) {
+			names.insert(*table);
 		}
 	}
 
-	void AddChanged(const unique_ptr<TableRef> &table) {
-		if (table && table->type == TableReferenceType::BASE_TABLE) {
-			AddBareName(result.changed_tables, table->Cast<BaseTableRef>().GetQualifiedName());
+	void AddChanged(const unique_ptr<TableRef> &changed) {
+		if (changed && changed->type == TableReferenceType::BASE_TABLE) {
+			AddTable(result.changed_tables, changed->Cast<BaseTableRef>().GetQualifiedName());
 		}
 	}
 
-	//! It gives several columns, each with its own name
-	static bool HasStar(const ParsedExpression &expression) {
-		bool result = false;
-		ParsedExpressionIterator::VisitExpression<StarExpression>(expression,
-		                                                          [&](const StarExpression &) { result = true; });
-		return result;
-	}
-
-	//! ORDER BY x, GROUP BY x and DISTINCT ON (x) always mean a column; what a SELECT returns has a name to keep
-	void Collect(QueryNode &node) {
-		auto collect_column = [&](unique_ptr<ParsedExpression> &expression) {
-			if (expression->GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-				columns.insert(*expression);
-			}
-		};
-		for (auto &modifier : node.modifiers) {
-			if (modifier->type == ResultModifierType::ORDER_MODIFIER) {
-				for (auto &order : modifier->Cast<OrderModifier>().orders) {
-					collect_column(order.expression);
-				}
-			} else if (modifier->type == ResultModifierType::DISTINCT_MODIFIER) {
-				for (auto &target : modifier->Cast<DistinctModifier>().distinct_on_targets) {
-					collect_column(target);
-				}
-			}
-		}
+	//! Whether it changes something, and which table variables
+	void LookAt(QueryNode &node) {
 		for (auto &entry : node.cte_map.map) {
-			result.ctes.insert(entry.first);
 			if (entry.second->query_node) {
-				Collect(*entry.second->query_node);
+				LookAt(*entry.second->query_node);
 			}
 		}
 		switch (node.type) {
 		case QueryNodeType::SELECT_NODE:
-		case QueryNodeType::SET_OPERATION_NODE:
-		case QueryNodeType::RECURSIVE_CTE_NODE:
 		case QueryNodeType::CTE_NODE:
-			break;
+			return;
+		case QueryNodeType::SET_OPERATION_NODE:
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				LookAt(*child);
+			}
+			return;
+		case QueryNodeType::RECURSIVE_CTE_NODE:
+			LookAt(*node.Cast<RecursiveCTENode>().left);
+			LookAt(*node.Cast<RecursiveCTENode>().right);
+			return;
 		default:
 			// INSERT and the like. A kind of node DuckDB adds later counts too
 			result.writes = true;
 			result.has_inner_write = true;
 		}
 		switch (node.type) {
-		case QueryNodeType::SELECT_NODE: {
-			auto &select = node.Cast<SelectNode>();
-			for (auto &expression : select.select_list) {
-				if (!HasStar(*expression)) {
-					results.insert(*expression);
-				}
-			}
-			for (auto &expression : select.groups.group_expressions) {
-				collect_column(expression);
-			}
-			CollectAliases(select);
-			break;
-		}
-		case QueryNodeType::SET_OPERATION_NODE:
-			for (auto &child : node.Cast<SetOperationNode>().children) {
-				Collect(*child);
-			}
-			break;
-		case QueryNodeType::RECURSIVE_CTE_NODE:
-			Collect(*node.Cast<RecursiveCTENode>().left);
-			Collect(*node.Cast<RecursiveCTENode>().right);
-			break;
 		case QueryNodeType::INSERT_QUERY_NODE: {
 			auto &insert = node.Cast<InsertQueryNode>();
-			AddBareName(result.changed_tables, insert.qualified_name);
+			AddTable(result.changed_tables, insert.qualified_name);
 			if (insert.select_statement) {
-				Collect(*insert.select_statement->node);
-			}
-			if (insert.on_conflict_info && insert.on_conflict_info->set_info) {
-				auto &set_info = *insert.on_conflict_info->set_info;
-				for (auto &expression : set_info.expressions) {
-					do_update.insert(*expression);
-				}
-				if (set_info.condition) {
-					do_update.insert(*set_info.condition);
-				}
+				LookAt(*insert.select_statement->node);
 			}
 			break;
 		}
@@ -265,62 +152,11 @@ private:
 			break;
 		case QueryNodeType::COPY_QUERY_NODE:
 			if (node.Cast<CopyQueryNode>().info->select_statement) {
-				Collect(*node.Cast<CopyQueryNode>().info->select_statement);
+				LookAt(*node.Cast<CopyQueryNode>().info->select_statement);
 			}
 			break;
 		default:
 			break;
-		}
-	}
-
-	//! DuckDB lets the other parts of a SELECT use the names it gives to its results
-	void CollectAliases(SelectNode &select) {
-		vector<Identifier> aliases;
-		for (auto &expression : select.select_list) {
-			if (expression->HasAlias()) {
-				aliases.push_back(expression->GetAlias());
-			}
-		}
-		if (aliases.empty()) {
-			return;
-		}
-		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
-		    select, [&](unique_ptr<ParsedExpression> &expression) { select_aliases[*expression] = aliases; });
-		for (auto &expression : select.groups.group_expressions) {
-			select_aliases[*expression] = aliases;
-		}
-		for (auto &clause : {reference<unique_ptr<ParsedExpression>>(select.where_clause),
-		                     reference<unique_ptr<ParsedExpression>>(select.having),
-		                     reference<unique_ptr<ParsedExpression>>(select.qualify)}) {
-			if (clause.get()) {
-				select_aliases[*clause.get()] = aliases;
-			}
-		}
-		for (auto &expression : select.select_list) {
-			// x + 1 AS x reads the variable
-			auto others = aliases;
-			if (expression->HasAlias()) {
-				others.erase_at(NumericCast<idx_t>(std::find(others.begin(), others.end(), expression->GetAlias()) -
-				                                   others.begin()));
-			}
-			select_aliases[*expression] = std::move(others);
-		}
-	}
-
-	void Copy(CopyInfo &info) {
-		if (info.select_statement) {
-			Query(*info.select_statement);
-		} else {
-			// COPY t TO reads it, but there is no query to read it with
-			AddBareName(result.changed_tables, info.GetQualifiedName());
-		}
-		if (info.file_path_expression) {
-			Expression(info.file_path_expression, true);
-		}
-		for (auto &option : info.parsed_options) {
-			if (option.second) {
-				Expression(option.second, true);
-			}
 		}
 	}
 
@@ -329,25 +165,23 @@ private:
 		return Identifier(LABEL_PREFIX + to_string(label.size()) + ":" + label + variable.name.GetIdentifierName());
 	}
 
-	void Name(unique_ptr<ParsedExpression> &expression, bool in_query) {
-		auto names = expression->Cast<ColumnRefExpression>().ColumnNames();
-		idx_t index = 0;
-		auto matched = FindVariable(names, variables, in_query, index);
-		if (matched == 0) {
+	void Name(unique_ptr<ParsedExpression> &expression) {
+		auto &written = expression->Cast<ColumnRefExpression>().ColumnNames();
+		auto in_do_update = IsInDoUpdate(written);
+		auto marked = GetVariableNames(written);
+		if (!marked || !visible) {
 			return;
 		}
-		if (matched == 1 &&
-		    std::find(lambda_parameters.begin(), lambda_parameters.end(), names[0]) != lambda_parameters.end()) {
-			return;
+		auto &variables = *visible;
+		auto names = std::move(*marked);
+		idx_t index = 0;
+		auto matched = FindVariable(names, variables, index);
+		if (matched == 0) {
+			throw BinderException(expression->GetQueryLocation(),
+			                      "\"%s\" is a variable without fields: rename it, or give the table an alias",
+			                      names[0].GetIdentifierName());
 		}
 		auto &variable = variables[index];
-		for (auto &visible_alias : visible_aliases) {
-			if (matched == 1 && visible_alias == names[0]) {
-				throw BinderException(expression->GetQueryLocation(),
-				                      "\"%s\" is both a variable and a result of the SELECT: rename one of them",
-				                      names[0].GetIdentifierName());
-			}
-		}
 		auto alias = expression->GetAlias();
 		auto location = expression->GetQueryLocation();
 		auto parameter =
@@ -373,7 +207,6 @@ private:
 			expression->SetQueryLocation(location);
 		}
 		expression->SetAlias(alias);
-		marked++;
 		if (values) {
 			return;
 		}
@@ -383,18 +216,9 @@ private:
 	}
 
 	SQLStatement &statement;
-	const vector<PlQueryVariable> &variables;
+	optional_ptr<const vector<PlQueryVariable>> visible;
 	optional_ptr<const vector<Value>> values;
 	const Identifier &table;
-	idx_t marked = 0;
-	//! Expressions with rules of their own, see Collect
-	expression_set_t columns;
-	expression_set_t results;
-	expression_set_t do_update;
-	bool in_do_update = false;
-	reference_map_t<const ParsedExpression, vector<Identifier>> select_aliases;
-	vector<Identifier> visible_aliases;
-	vector<Identifier> lambda_parameters;
 };
 
 unique_ptr<Expression> TakeArgument(FunctionBindExpressionInput &input) {
@@ -461,14 +285,10 @@ GetSQLValueFunctionReturnType BindVariable(PlannerExtensionInput &input, const s
 
 } // namespace
 
-idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable> &variables, bool in_query,
-                   idx_t &index) {
+idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable> &variables, idx_t &index) {
 	idx_t matched = 0;
 	for (idx_t i = 0; i < variables.size(); i++) {
 		auto &variable = variables[i];
-		if (in_query && !variable.in_query) {
-			continue;
-		}
 		if (variable.name == names[0] && names.size() > 1 && variable.type.id() == LogicalTypeId::SQLNULL) {
 			throw BinderException("the record \"%s\" has no row yet, assign one first: %s := (SELECT ..)",
 			                      names[0].GetIdentifierName(), names[0].GetIdentifierName());
@@ -486,15 +306,19 @@ idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable
 	return matched;
 }
 
-PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression,
+PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables,
                                 optional_ptr<const vector<Value>> values, const Identifier &table) {
 	VariableMarker marker(statement, variables, values, table);
-	if (is_expression) {
-		auto &node = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
-		marker.Expression(node.select_list[0], false);
-	} else {
-		marker.Statement(statement);
-	}
+	marker.result.writes = statement.type != StatementType::SELECT_STATEMENT;
+	marker.Statement(statement);
+	return std::move(marker.result);
+}
+
+PlMarkedStatement LookAtStatement(SQLStatement &statement) {
+	const Identifier no_table;
+	VariableMarker marker(statement, nullptr, nullptr, no_table);
+	marker.result.writes = statement.type != StatementType::SELECT_STATEMENT;
+	marker.Statement(statement);
 	return std::move(marker.result);
 }
 

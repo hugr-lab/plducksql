@@ -1,0 +1,137 @@
+# name: test/sql/marked_names.test
+# description: spec 005, step 1 - which names of a body are variables is settled before it is compiled
+# group: [sql]
+
+require plducksql
+
+statement ok
+CREATE TABLE x(y INT, z INT);
+
+statement ok
+INSERT INTO x VALUES (7, 8);
+
+# a plain value has no fields: x.y is the column of the table
+statement error
+DO $$ DECLARE x INT := 1; n INT; BEGIN n := SELECT x.y FROM x; RAISE EXCEPTION 'column %', n; END $$;
+----
+column 7
+
+# what a loop gives may be a row, so x.y is its field
+statement error
+DO $$ DECLARE n INT; BEGIN FOR x IN SELECT 1 LOOP n := SELECT x.y FROM x; END LOOP; END $$;
+----
+"x" is a variable without fields: rename it, or give the table an alias
+
+statement error
+DO $$ DECLARE n INT; BEGIN FOR x IN SELECT 1 LOOP n := SELECT q.y + x FROM x q; END LOOP; RAISE EXCEPTION 'got %', n; END $$;
+----
+got 8
+
+# --- a WITH hides a table variable only where it is visible ------------------------------------------------------
+
+statement error
+DO $$ DECLARE t TABLE (a INT); n INT; BEGIN
+  t := SELECT 1;
+  n := SELECT s FROM (WITH t AS (SELECT 10 AS a) SELECT (SELECT sum(a) FROM t) AS s);
+  RAISE EXCEPTION 'inner %', n;
+END $$;
+----
+inner 10
+
+statement error
+DO $$ DECLARE t TABLE (a INT); n INT; BEGIN
+  t := SELECT 1;
+  n := SELECT (SELECT sum(a) FROM t) + s FROM (WITH t AS (SELECT 10 AS a) SELECT a AS s FROM t);
+  RAISE EXCEPTION 'both %', n;
+END $$;
+----
+both 11
+
+statement error
+DO $$ DECLARE t TABLE (a INT); n INT; BEGIN
+  t := SELECT 1;
+  n := SELECT t.a + u.a + v.a FROM t, t u JOIN (SELECT t.a FROM t) v ON v.a = u.a;
+  RAISE EXCEPTION 'alias %', n;
+END $$;
+----
+alias 3
+
+# --- a message has the names as they were written ----------------------------------------------------------------
+
+statement error
+DO $$ DECLARE t TABLE (a INT); BEGIN SELECT t.b FROM t; END $$;
+----
+"t" does not have a column named "b"
+
+statement error
+DO $$ DECLARE r RECORD; n INT; BEGIN r := (SELECT 1 AS a); n := r.b; END $$;
+----
+Could not find key "b" in struct
+
+# --- nobody writes the name of a mark ----------------------------------------------------------------------------
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN SELECT "0_plducksql_name:a"; END $$;
+----
+a name cannot begin with "0_plducksql"
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN SELECT * FROM "0_plducksql_table:t"; END $$;
+----
+a name cannot begin with "0_plducksql"
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN WITH "0_plducksql_table:t" AS (SELECT 1) SELECT 1; END $$;
+----
+a name cannot begin with "0_plducksql"
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN a := "0_PLDUCKSQL_name:a"; END $$;
+----
+a name cannot begin with "0_plducksql"
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN SELECT 1 AS b ORDER BY "0_plducksql_name:a"; END $$;
+----
+a name cannot begin with "0_plducksql"
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN INSERT INTO "0_plducksql_table:t" VALUES (1); END $$;
+----
+a name cannot begin with "0_plducksql"
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN DELETE FROM "0_plducksql_table:t"; END $$;
+----
+a name cannot begin with "0_plducksql"
+
+statement error
+DO $$ DECLARE a INT; t TABLE (a INT); BEGIN SELECT alias."0_plducksql_name:a"; END $$;
+----
+a name cannot begin with "0_plducksql"
+
+# FOUND and ROW_COUNT are variables of a row of values, but not of a query
+statement error
+DO $$ DECLARE t TABLE (a INT); n INT; BEGIN
+  INSERT INTO t FROM range(3); INSERT INTO t VALUES (row_count); n := SELECT max(a) || count(*) FROM t;
+  RAISE EXCEPTION 'rows %', n;
+END $$;
+----
+rows 34
+
+# --- a transaction may declare what has the name of a variable around it ------------------------------------------
+
+statement ok
+DO $$ DECLARE t TRANSACTION; r RECORD; s TABLE (a INT); n INT; BEGIN
+  r := (SELECT 1 AS a);
+  s := SELECT 1;
+  BEGIN t;
+  AT t INTO n DO
+    <<own>> DECLARE r INT := 5; s TABLE (a INT); BEGIN
+      INSERT INTO s VALUES (r);
+      n := own.r + (SELECT sum(a) + r FROM s);
+    END;
+  END AT;
+  COMMIT t;
+  IF n <> 15 THEN RAISE EXCEPTION 'own %', n; END IF;
+END $$;

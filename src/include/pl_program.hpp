@@ -44,8 +44,6 @@ enum class PlStepType : uint8_t {
 struct PlVisibleVariable {
 	Identifier name;
 	idx_t slot;
-	//! FOUND and ROW_COUNT are not visible inside a query
-	bool in_query;
 	//! Of its block or loop, may be empty
 	Identifier label;
 	bool is_record = false;
@@ -186,9 +184,9 @@ struct PlProgram {
 	StatementProperties properties;
 };
 
-//! Binds the names and the types of a plan. The parameters take the first slots of the frame
-unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
-                                    const PlSignature &signature = PlSignature());
+//! Marks the names, if nobody did, makes the plan and binds the types. The parameters take the first slots of the frame
+unique_ptr<PlProgram> CompilePlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
+                                     const PlSignature &signature = PlSignature());
 
 //! Throws for a parameter of type ANY whose argument was a bare NULL: any value put into it would be lost
 void CheckHasType(const Identifier &variable, const LogicalType &type);
