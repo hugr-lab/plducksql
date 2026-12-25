@@ -60,6 +60,8 @@ unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 		copy.type = variable.type;
 		copy.is_table = variable.is_table;
 		copy.is_shared = variable.is_shared;
+		copy.is_transaction = variable.is_transaction;
+		copy.database = variable.database;
 		copy.value = CopyOf(variable.value);
 		result->variables.push_back(std::move(copy));
 	}
@@ -72,7 +74,7 @@ unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 
 void PlBlock::VisitChildren(PlVisitor &visitor) {
 	for (auto &variable : variables) {
-		if (!variable.IsRecord()) {
+		if (!variable.IsRecord() && !variable.is_transaction) {
 			visitor.VisitType(variable.type);
 		}
 		VisitOptional(visitor, variable.value);
@@ -209,6 +211,19 @@ void PlCall::VisitChildren(PlVisitor &visitor) {
 	}
 }
 
+unique_ptr<PlNode> PlTransaction::Copy() const {
+	auto result = make_uniq<PlTransaction>(location, kind);
+	result->name = name;
+	result->inputs = inputs;
+	result->outputs = outputs;
+	result->statements = CopyOf(statements);
+	return std::move(result);
+}
+
+void PlTransaction::VisitChildren(PlVisitor &visitor) {
+	VisitAll(visitor, statements);
+}
+
 namespace {
 
 class TreeCheck : public PlVisitor {
@@ -233,10 +248,18 @@ public:
 					throw BinderException(variable.location,
 					                      "SHARED needs a procedure: its calls of itself share the table");
 				}
+				if (variable.is_shared && !inside.empty()) {
+					throw BinderException(variable.location,
+					                      "SHARED is not allowed in AT: no other call sees the table");
+				}
+				if (variable.is_transaction) {
+					CheckDeclared(variable);
+				}
 				Declare(variable.name, variable.location,
-				        variable.is_table     ? VariableKind::TABLE
-				        : variable.IsRecord() ? VariableKind::RECORD
-				                              : VariableKind::VALUE);
+				        variable.is_transaction ? VariableKind::TRANSACTION
+				        : variable.is_table     ? VariableKind::TABLE
+				        : variable.IsRecord()   ? VariableKind::RECORD
+				                                : VariableKind::VALUE);
 			}
 			break;
 		}
@@ -246,6 +269,7 @@ public:
 			for (auto &target : loop.targets) {
 				if (!loop.by_column && IsRecord(target)) {
 					// the loop fills the one that is declared
+					CheckTargets({target}, node.location);
 					continue;
 				}
 				Declare(target, node.location, VariableKind::VALUE);
@@ -289,10 +313,18 @@ public:
 		case PlNodeType::RAISE:
 			CheckRaise(node.Cast<PlRaise>());
 			break;
+		case PlNodeType::TRANSACTION:
+			return Transaction(node.Cast<PlTransaction>());
 		default:
 			break;
 		}
 		PlVisitor::VisitNode(node);
+		for (idx_t i = variable_count; i < variables.size(); i++) {
+			// the next block may have another one of this name
+			if (variables[i].kind == VariableKind::TRANSACTION) {
+				begun.erase(variables[i].name);
+			}
+		}
 		variables.resize(variable_count);
 		scopes.resize(scope_count);
 	}
@@ -321,12 +353,114 @@ private:
 		scopes.push_back({label, is_loop});
 	}
 
-	enum class VariableKind : uint8_t { VALUE, RECORD, TABLE };
+	enum class VariableKind : uint8_t { VALUE, RECORD, TABLE, TRANSACTION };
 
 	struct Variable {
 		Identifier name;
 		VariableKind kind;
+		//! It came in through USING
+		bool is_input;
 	};
+
+	void CheckDeclared(const PlVariable &variable) const {
+		if (!is_procedure && (has_value || has_rows)) {
+			throw BinderException(variable.location,
+			                      "a function only reads: a transaction needs a procedure or a block");
+		}
+		if (!inside.empty()) {
+			throw BinderException(variable.location,
+			                      "a transaction cannot be declared in AT: call a procedure that does");
+		}
+	}
+
+	void Transaction(PlTransaction &node) {
+		if (!inside.empty()) {
+			throw BinderException(node.location, "AT \"%s\" is one transaction, no other can be used in it",
+			                      inside.GetIdentifierName());
+		}
+		auto entry = FindVariable(node.name);
+		if (entry == variables.end() || entry->kind != VariableKind::TRANSACTION) {
+			throw BinderException(node.location, "there is no transaction \"%s\": DECLARE %s TRANSACTION",
+			                      node.name.GetIdentifierName(), node.name.GetIdentifierName());
+		}
+		vector<Variable> visible;
+		for (auto &name : node.inputs) {
+			AddCrossing(visible, name, node, true);
+		}
+		if (node.kind == PlTransactionKind::BEGIN) {
+			auto known = begun.find(node.name);
+			if (known != begun.end() && !HasSameNames(known->second, visible)) {
+				throw BinderException(node.location,
+				                      "each BEGIN \"%s\" needs the same USING: what AT sees depends on it",
+				                      node.name.GetIdentifierName());
+			}
+			begun[node.name] = std::move(visible);
+			return;
+		}
+		if (node.kind != PlTransactionKind::AT) {
+			return;
+		}
+		auto known = begun.find(node.name);
+		if (known == begun.end()) {
+			throw BinderException(node.location, "AT \"%s\" needs a BEGIN %s above it", node.name.GetIdentifierName(),
+			                      node.name.GetIdentifierName());
+		}
+		for (auto &name : node.outputs) {
+			AddCrossing(visible, name, node, false);
+		}
+		for (auto &given : known->second) {
+			for (auto &variable : visible) {
+				if (variable.name == given.name) {
+					throw BinderException(node.location, "\"%s\" is already in the USING of BEGIN \"%s\"",
+					                      given.name.GetIdentifierName(), node.name.GetIdentifierName());
+				}
+			}
+			visible.push_back(given);
+		}
+		// nothing else crosses the border: no variable, no label, no error
+		std::swap(variables, visible);
+		auto outer_scopes = std::move(scopes);
+		scopes.clear();
+		auto outer_handlers = handler_count;
+		handler_count = 0;
+		inside = node.name;
+		PlVisitor::VisitNode(node);
+		inside = Identifier();
+		handler_count = outer_handlers;
+		scopes = std::move(outer_scopes);
+		std::swap(variables, visible);
+	}
+
+	static bool HasSameNames(const vector<Variable> &left, const vector<Variable> &right) {
+		return left.size() == right.size() &&
+		       std::equal(left.begin(), left.end(), right.begin(),
+		                  [](const Variable &a, const Variable &b) { return a.name == b.name && a.kind == b.kind; });
+	}
+
+	void AddCrossing(vector<Variable> &visible, const Identifier &name, const PlTransaction &node,
+	                 bool is_input) const {
+		auto kind = VariableKind::VALUE;
+		auto is_error = name == Identifier("sqlstate") || name == Identifier("sqlerrm");
+		if (!is_input || !is_error || handler_count == 0) {
+			auto entry = FindVariable(name);
+			if (entry == variables.end()) {
+				throw BinderException(node.location, "there is no variable \"%s\"", name.GetIdentifierName());
+			}
+			kind = entry->kind;
+		}
+		if (kind == VariableKind::TRANSACTION) {
+			throw BinderException(node.location, "\"%s\" is a transaction, it has no value", name.GetIdentifierName());
+		}
+		for (auto &variable : visible) {
+			if (variable.name == name) {
+				throw BinderException(node.location,
+				                      "\"%s\" is given twice: a variable goes in with USING or comes out "
+				                      "with INTO",
+				                      name.GetIdentifierName());
+			}
+		}
+		visible.push_back({name, kind, is_input});
+	}
 
 	vector<Variable>::const_iterator FindVariable(const Identifier &name) const {
 		return std::find_if(variables.begin(), variables.end(),
@@ -360,7 +494,7 @@ private:
 		if (IsVariable(name)) {
 			throw BinderException(location, "the variable \"%s\" is already declared", name.GetIdentifierName());
 		}
-		variables.push_back({name, kind});
+		variables.push_back({name, kind, false});
 	}
 
 	void CheckTargets(const vector<Identifier> &targets, QueryLocation location) const {
@@ -368,6 +502,16 @@ private:
 			auto &target = targets[i];
 			if (!IsVariable(target)) {
 				throw BinderException(location, "there is no variable \"%s\"", target.GetIdentifierName());
+			}
+			auto entry = FindVariable(target);
+			if (entry->kind == VariableKind::TRANSACTION) {
+				throw BinderException(location, "\"%s\" is a transaction, it has no value", target.GetIdentifierName());
+			}
+			if (entry->is_input) {
+				throw BinderException(location,
+				                      "\"%s\" came in through USING and cannot be set in AT: take a result out "
+				                      "with INTO",
+				                      target.GetIdentifierName());
 			}
 			if (targets.size() > 1 && IsRecord(target)) {
 				throw BinderException(location, "the record \"%s\" takes a whole row: %s := (SELECT ..)",
@@ -387,6 +531,9 @@ private:
 	}
 
 	void CheckRows(const char *words, QueryLocation location) const {
+		if (!inside.empty()) {
+			throw BinderException(location, "%s cannot leave AT: take the rows out with INTO", words);
+		}
 		if (!has_rows) {
 			throw BinderException(location, "%s needs RETURNS TABLE (..) in the header of its function or procedure",
 			                      words);
@@ -395,6 +542,9 @@ private:
 
 	void CheckExit(const PlExit &exit) const {
 		if (exit.kind == PlExitKind::RETURN) {
+			if (!inside.empty()) {
+				throw BinderException(exit.location, "RETURN cannot leave AT");
+			}
 			if (has_value && !exit.value) {
 				throw BinderException(exit.location, "RETURN in a function needs a value");
 			}
@@ -420,6 +570,9 @@ private:
 				throw BinderException(exit.location, "CONTINUE needs a loop, \"%s\" is a block",
 				                      exit.label.GetIdentifierName());
 			}
+		}
+		if (!inside.empty()) {
+			throw BinderException(exit.location, "%s cannot leave AT", word);
 		}
 		if (exit.label.empty()) {
 			throw BinderException(exit.location, "%s without a label is allowed only in a loop", word);
@@ -449,6 +602,10 @@ private:
 	vector<Variable> variables;
 	vector<Scope> scopes;
 	idx_t handler_count = 0;
+	//! What each transaction got with its BEGIN
+	identifier_map_t<vector<Variable>> begun;
+	//! The transaction of the AT around the current place
+	Identifier inside;
 };
 
 } // namespace

@@ -94,7 +94,7 @@ OperatorResultType RunRows(ExecutionContext &execution, TableFunctionInput &inpu
 	if (state.has_ended) {
 		return OperatorResultType::FINISHED;
 	}
-	CheckPlDepth(context, call.object.header.name);
+	CheckPlDepth(context, "function", call.object.header.name);
 	RunPlFunction(context, !state.has_given, [&]() {
 		if (!state.has_given) {
 			state.Start(context, call);

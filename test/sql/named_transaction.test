@@ -1,0 +1,812 @@
+# name: test/sql/named_transaction.test
+# description: spec 004, step 2 - DECLARE t TRANSACTION, BEGIN, AT, COMMIT, ROLLBACK, USING, INTO
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+ATTACH '{TEST_DIR}/named_transaction.db' AS other;
+
+statement ok
+CREATE TABLE other.orders (id INT PRIMARY KEY, v INT);
+
+statement ok
+CREATE TABLE log (state VARCHAR, message VARCHAR);
+
+statement ok
+CREATE TABLE keys (i INT PRIMARY KEY);
+
+# --- the example of the spec, without its short form -----------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE load(d INT, bad BOOLEAN) AS $$
+DECLARE
+  t TRANSACTION ON other;
+  lg TRANSACTION;
+  stage TABLE (id INT, v INT);
+  n BIGINT;
+BEGIN
+  stage := SELECT i, i * 2 FROM range(5000) r(i);
+  BEGIN t USING stage;
+  -- what BEGIN took stays as it was
+  stage := SELECT 1, 1 WHERE false;
+  AT t DELETE FROM other.orders;
+  AT t USING d, bad INTO n DO
+    INSERT INTO other.orders SELECT id, v + d FROM stage;
+    n := row_count;
+    IF bad THEN INSERT INTO other.orders SELECT id, v FROM stage; END IF;
+  END AT;
+  COMMIT t;
+  BEGIN lg;
+  AT lg USING n INSERT INTO log VALUES ('loaded', n);
+  COMMIT lg;
+EXCEPTION WHEN OTHERS THEN
+  ROLLBACK t;
+  BEGIN lg;
+  AT lg USING sqlstate, sqlerrm INSERT INTO log VALUES (sqlstate, left(sqlerrm, 32));
+  COMMIT lg;
+  RAISE;
+END $$;
+
+statement ok
+CALL load(5, false);
+
+query II
+SELECT count(*), sum(v) FROM other.orders;
+----
+5000	25020000
+
+# the log is written although the call fails, in a transaction of the client that is undone
+statement ok
+BEGIN;
+
+statement error
+CALL load(6, true);
+----
+duplicate key
+
+statement ok
+ROLLBACK;
+
+query II
+FROM log ORDER BY ALL;
+----
+23505	PRIMARY KEY or UNIQUE constraint
+loaded	5000
+
+query II
+SELECT count(*), sum(v) FROM other.orders;
+----
+5000	25020000
+
+statement ok
+TRUNCATE log;
+
+# --- a failed write in t: the caller's transaction is whole ---------------------------------------------------
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO keys VALUES (1);
+
+statement ok
+DO $$ DECLARE t TRANSACTION; BEGIN
+  INSERT INTO log VALUES ('before', '');
+  BEGIN t;
+  AT t DO
+    INSERT INTO log VALUES ('lost', '');
+    INSERT INTO log SELECT CASE WHEN i = 299999 THEN error('stop') ELSE 'part' END, '' FROM range(300000) r(i);
+  END AT;
+  COMMIT t;
+EXCEPTION WHEN OTHERS THEN
+  ROLLBACK t;
+  INSERT INTO log VALUES (sqlstate, sqlerrm);
+END $$;
+
+statement ok
+COMMIT;
+
+query II
+FROM log ORDER BY ALL;
+----
+22023	stop
+before	(empty)
+
+query I
+FROM keys;
+----
+1
+
+statement ok
+TRUNCATE log;
+
+# --- what t and the caller see of each other ------------------------------------------------------------------
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO keys VALUES (2);
+
+statement ok
+CREATE TEMP TABLE mine AS SELECT 1 AS i;
+
+statement ok
+DO $$ DECLARE t TRANSACTION; n BIGINT; m BIGINT; seen BIGINT; BEGIN
+  m := (SELECT count(*) FROM log);
+  BEGIN t;
+  AT t INTO n, seen DO
+    n := (SELECT count(*) FROM keys);
+    seen := (SELECT count(*) FROM duckdb_tables() WHERE table_name = 'mine');
+    INSERT INTO log VALUES ('from t', '');
+  END AT;
+  COMMIT t;
+  -- the caller keeps its snapshot
+  m := (SELECT count(*) FROM log);
+  INSERT INTO log VALUES (n || ' ' || m || ' ' || seen, '');
+END $$;
+
+statement ok
+ROLLBACK;
+
+# undone with the caller, but not what t has committed
+query II
+FROM log;
+----
+from t	(empty)
+
+query I
+SELECT count(*) FROM keys;
+----
+1
+
+statement ok
+TRUNCATE log;
+
+# the numbers of the test above, with a COMMIT
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO keys VALUES (2);
+
+statement ok
+DO $$ DECLARE t TRANSACTION; n BIGINT; BEGIN
+  BEGIN t; AT t INTO n n := (SELECT count(*) FROM keys); COMMIT t;
+  INSERT INTO log VALUES (n, '');
+END $$;
+
+statement ok
+COMMIT;
+
+query II
+FROM log;
+----
+1	(empty)
+
+statement ok
+TRUNCATE log;
+
+# --- the border -----------------------------------------------------------------------------------------------
+
+# variables of a FOR, records and table variables go in and out
+statement ok
+DO $$ DECLARE r RECORD; q RECORD; o TABLE (i INT); BEGIN
+  r := (SELECT 1 AS a, 'x' AS b);
+  FOR f IN SELECT i FROM range(4) r(i) LOOP
+    DECLARE t TRANSACTION; BEGIN
+      BEGIN t USING r;
+      AT t USING f INTO q, o DO
+        q := (SELECT f + r.a AS c, r.b AS d);
+        INSERT INTO o SELECT range FROM range(f);
+        INSERT INTO o VALUES (10);
+      END AT;
+      COMMIT t;
+    END;
+    INSERT INTO log SELECT q.c || q.d, sum(i) FROM o;
+  END LOOP;
+END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+1x	10
+2x	10
+3x	11
+4x	13
+
+statement ok
+TRUNCATE log;
+
+# INTO starts as NULL inside and is set only when AT has succeeded; AT has a FOUND and ROW_COUNT of its own
+statement ok
+DO $$ DECLARE t TRANSACTION; x INT := 1; y VARCHAR; n BIGINT; BEGIN
+  SELECT i FROM range(3) r(i);
+  BEGIN t;
+  AT t INTO x, y DO y := coalesce(x::VARCHAR, 'none'); x := 2; SELECT 1 WHERE false; END AT;
+  n := row_count;
+  BEGIN
+    AT t INTO x DO x := 5; x := 1 // 0; END AT;
+  EXCEPTION WHEN division_by_zero THEN
+    INSERT INTO log VALUES (x || y, n);
+  END;
+  ROLLBACK t;
+END $$;
+
+query II
+FROM log;
+----
+2none	3
+
+statement ok
+TRUNCATE log;
+
+# a handler inside AT: t goes on after an error that left nothing
+statement ok
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN
+  BEGIN t;
+  AT t INTO x DO
+    INSERT INTO log VALUES ('kept', '');
+    BEGIN x := 1 // 0; EXCEPTION WHEN OTHERS THEN x := -1; END;
+  END AT;
+  COMMIT t;
+  INSERT INTO log VALUES ('x', x);
+END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+kept	(empty)
+x	-1
+
+statement ok
+TRUNCATE log;
+
+# .. not after a write, whose error may still be caught outside
+statement ok
+DO $$ DECLARE t TRANSACTION; BEGIN
+  BEGIN t;
+  AT t DO
+    INSERT INTO log VALUES ('lost', '');
+    BEGIN INSERT INTO keys VALUES (1); EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES ('never', ''); END;
+  END AT;
+  COMMIT t;
+EXCEPTION WHEN unique_violation THEN
+  ROLLBACK t;
+  INSERT INTO log VALUES ('outside', sqlerrm);
+END $$;
+
+query II
+FROM log;
+----
+outside	Duplicate key "i: 1" violates primary key constraint.
+
+statement ok
+TRUNCATE log;
+
+# a table variable that a loop is reading takes the rows of INTO: the loop goes on with those it began with
+statement ok
+DO $$ DECLARE t TRANSACTION; a TABLE (i INT); n INT := 0; BEGIN
+  a := FROM range(5000);
+  BEGIN t;
+  FOR r IN SELECT i FROM a LOOP
+    IF n = 0 THEN AT t INTO a a := SELECT 1; END IF;
+    n := n + 1;
+  END LOOP;
+  COMMIT t;
+  INSERT INTO log SELECT n, count(*) FROM a;
+END $$;
+
+# what BEGIN took outlives its variable
+statement ok
+DO $$ DECLARE t TRANSACTION; BEGIN
+  DECLARE x INT := 7; BEGIN BEGIN t USING x; END;
+  AT t INSERT INTO log VALUES ('x', x);
+  COMMIT t;
+END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+5000	1
+x	7
+
+statement ok
+TRUNCATE log;
+
+# loops, calls and queries that run along with a loop inside AT
+statement ok
+CREATE PROCEDURE note(what VARCHAR, OUT n INT) AS $$ BEGIN INSERT INTO log VALUES (what, ''); n := 7; END $$;
+
+statement ok
+DO $$ DECLARE t TRANSACTION; n INT; BEGIN
+  BEGIN t;
+  AT t INTO n DO
+    <<outer_loop>> FOR i IN SELECT id FROM other.orders ORDER BY id LOOP
+      LOOP
+        EXIT outer_loop WHEN i = 3;
+        CALL note('call ' || i, n);
+        EXIT;
+      END LOOP;
+    END LOOP;
+  END AT;
+  COMMIT t;
+  INSERT INTO log VALUES ('n', n);
+END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+call 0	(empty)
+call 1	(empty)
+call 2	(empty)
+n	7
+
+statement ok
+TRUNCATE log;
+
+# --- open, broken, closed --------------------------------------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE states(which INT) AS $$ DECLARE t TRANSACTION; BEGIN
+  IF which = 0 THEN BEGIN t; BEGIN t;
+  ELSIF which = 1 THEN COMMIT t;
+  ELSIF which = 2 THEN ROLLBACK t; ROLLBACK t; AT t SELECT 1;
+  ELSIF which = 3 THEN BEGIN t; RETURN;
+  ELSIF which = 4 THEN BEGIN t; RETURN 5;
+  ELSIF which = 5 THEN BEGIN t; COMMIT t; COMMIT t;
+  ELSIF which = 6 THEN
+    BEGIN t;
+    BEGIN AT t SELECT error('x'); EXCEPTION WHEN OTHERS THEN END;
+    COMMIT t;
+  ELSIF which = 7 THEN
+    BEGIN t;
+    BEGIN AT t SELECT error('x'); EXCEPTION WHEN OTHERS THEN END;
+    AT t SELECT 1;
+  ELSIF which = 8 THEN BEGIN t;
+  END IF;
+END $$;
+
+statement ok
+CREATE PROCEDURE state_of(which INT, OUT state VARCHAR) AS $$ BEGIN
+  CALL states(which); state := 'none';
+EXCEPTION WHEN OTHERS THEN state := sqlstate; END $$;
+
+statement ok
+DO $$ DECLARE s VARCHAR; BEGIN FOR i IN FROM range(10) LOOP CALL state_of(i::INT, s); INSERT INTO log VALUES (i, s); END LOOP; END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+0	25001
+1	25P01
+2	25P01
+3	2D000
+4	2D000
+5	25P01
+6	25P02
+7	25P02
+8	2D000
+9	none
+
+statement ok
+TRUNCATE log;
+
+statement error
+CALL states(8);
+----
+the transaction "t" was open at the end of its block and is undone: COMMIT t or ROLLBACK t first
+
+statement error
+CALL states(7);
+----
+an error has broken the transaction "t": only ROLLBACK t is left
+
+# EXIT and CONTINUE out of the block, also to the start of a loop that the block begins with
+foreach leave CONTINUE EXIT
+
+statement error
+DO $$ BEGIN FOR i IN FROM range(2) LOOP DECLARE t TRANSACTION; BEGIN BEGIN t; {leave}; COMMIT t; END; END LOOP; END $$;
+----
+the transaction "t" was open at the end of its block
+
+statement error
+DO $$ BEGIN LOOP DECLARE t TRANSACTION; BEGIN BEGIN t; {leave} WHEN true; COMMIT t; END; END LOOP; END $$;
+----
+the transaction "t" was open at the end of its block
+
+endloop
+
+# .. and inside of it: t stays open
+statement ok
+DO $$ DECLARE t TRANSACTION; BEGIN
+  BEGIN t;
+  FOR i IN FROM range(4) LOOP CONTINUE WHEN i = 1; EXIT WHEN i = 3; AT t USING i INSERT INTO log VALUES (i, ''); END LOOP;
+  COMMIT t;
+END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+0	(empty)
+2	(empty)
+
+statement ok
+TRUNCATE log;
+
+# an error that a block further out catches undoes t without a second error
+statement ok
+DO $$ BEGIN
+  FOR i IN FROM range(3) LOOP
+    BEGIN
+      DECLARE t TRANSACTION; BEGIN
+        BEGIN t; AT t USING i INSERT INTO log VALUES ('t', i);
+        IF i = 1 THEN RAISE EXCEPTION 'one'; END IF;
+        COMMIT t;
+      END;
+    EXCEPTION WHEN raise_exception THEN INSERT INTO log VALUES (sqlerrm, i); END;
+  END LOOP;
+END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+one	1
+t	0
+t	2
+
+statement ok
+TRUNCATE log;
+
+# --- two transactions -----------------------------------------------------------------------------------------
+
+# the same key: found when the second one commits
+statement ok
+DO $$ DECLARE a TRANSACTION; b TRANSACTION; BEGIN
+  BEGIN a; BEGIN b;
+  AT a INSERT INTO keys VALUES (50); AT b INSERT INTO keys VALUES (50);
+  COMMIT a; COMMIT b;
+EXCEPTION WHEN unique_violation THEN INSERT INTO log VALUES (sqlstate, sqlerrm); END $$;
+
+# the same row: found at once
+statement ok
+DO $$ DECLARE a TRANSACTION; b TRANSACTION; BEGIN
+  BEGIN a; BEGIN b;
+  AT a UPDATE other.orders SET v = 0 WHERE id = 1; AT b UPDATE other.orders SET v = 1 WHERE id = 1;
+  COMMIT a; COMMIT b;
+EXCEPTION WHEN serialization_failure THEN ROLLBACK a; ROLLBACK b; INSERT INTO log VALUES (sqlstate, 'conflict'); END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+23505	Failed to commit: PRIMARY KEY or UNIQUE constraint violation: duplicate key "50"
+40001	conflict
+
+query I
+SELECT v = 7 FROM other.orders WHERE id = 1;
+----
+true
+
+statement ok
+TRUNCATE log;
+
+# --- where it may write ---------------------------------------------------------------------------------------
+
+statement error
+DO $$ DECLARE t TRANSACTION ON other; BEGIN BEGIN t; AT t INSERT INTO log VALUES ('no', ''); COMMIT t; END $$;
+----
+that has already modified database "other"
+
+# it reads the others
+statement ok
+DO $$ DECLARE t TRANSACTION ON other; n BIGINT; BEGIN BEGIN t; AT t INTO n n := (SELECT count(*) FROM keys); COMMIT t; INSERT INTO log VALUES (n, ''); END $$;
+
+query II
+FROM log;
+----
+3	(empty)
+
+statement ok
+TRUNCATE log;
+
+statement error
+DO $$ DECLARE t TRANSACTION ON nowhere; BEGIN BEGIN t; END $$;
+----
+there is no database "nowhere"
+
+# a client that promised to read only
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t INSERT INTO log VALUES ('no', ''); COMMIT t; END $$;
+----
+read-only
+
+statement ok
+ROLLBACK;
+
+# temporary tables of t are its own
+statement ok
+DO $$ DECLARE t TRANSACTION; n INT; BEGIN BEGIN t; AT t INTO n DO CREATE TEMP TABLE passing AS SELECT 3 AS i; n := SELECT i FROM passing; END AT; COMMIT t; INSERT INTO log VALUES (n, ''); END $$;
+
+statement error
+FROM passing;
+----
+passing
+
+query II
+FROM log;
+----
+3	(empty)
+
+statement ok
+TRUNCATE log;
+
+# the search path is that of the caller
+statement ok
+CREATE SCHEMA side;
+
+statement ok
+CREATE TABLE side.here (i INT);
+
+statement ok
+SET search_path = 'side';
+
+statement ok
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t INSERT INTO here VALUES (1); COMMIT t; END $$;
+
+statement ok
+RESET search_path;
+
+query I
+FROM side.here;
+----
+1
+
+# transactions in transactions: through calls
+statement ok
+CREATE PROCEDURE nested(n INT) AS $$ DECLARE t TRANSACTION; BEGIN
+  IF n > 0 THEN BEGIN t; AT t USING n CALL nested(n - 1); COMMIT t; END IF;
+  INSERT INTO log VALUES (n, '');
+END $$;
+
+statement ok
+CALL nested(3);
+
+query I
+SELECT list(state ORDER BY state) FROM log;
+----
+[0, 1, 2, 3]
+
+statement ok
+TRUNCATE log;
+
+statement error
+CALL nested(100);
+----
+the calls are nested too deep at the transaction "t"
+
+query I
+SELECT count(*) FROM log;
+----
+0
+
+# --- a BEGIN with a name and a block --------------------------------------------------------------------------
+
+# t; alone is a query for DuckDB, and BEGIN EXIT; begins a block
+statement ok
+DO $$ DECLARE t TRANSACTION; BEGIN
+  BEGIN BEGIN t; COMMIT t; END;
+  LOOP BEGIN EXIT; END; END LOOP;
+  LOOP BEGIN EXIT WHEN true; SELECT 1; EXCEPTION WHEN OTHERS THEN SELECT 1; END; END LOOP;
+  FOR i IN FROM range(2) LOOP BEGIN CONTINUE; END; END LOOP;
+  BEGIN RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN
+    BEGIN BEGIN RAISE; END; EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES (sqlerrm, ''); END;
+  END;
+  BEGIN RETURN; END;
+END $$;
+
+query II
+FROM log;
+----
+x	(empty)
+
+query III
+FROM plducksql_plan('DECLARE t TRANSACTION ON other; a INT; b INT; c INT; BEGIN BEGIN t USING a; AT t USING b INTO c DO c := a + b; END AT; AT t SELECT 1; ROLLBACK t; COMMIT t; LOOP BEGIN EXIT; SELECT 1; END; END LOOP; END');
+----
+0	BLOCK	(empty)
+1	TRANSACTION	t ON other
+1	ASSIGN	a INTEGER := NULL
+1	ASSIGN	b INTEGER := NULL
+1	ASSIGN	c INTEGER := NULL
+1	BEGIN	t USING a
+1	AT	t USING b INTO c
+2	ASSIGN	c := (a + b)
+1	AT	t
+2	RUN	SELECT 1
+1	ROLLBACK	t
+1	COMMIT	t
+1	LOOP	(empty)
+2	BLOCK	(empty)
+3	EXIT	EXIT
+3	RUN	SELECT 1
+
+# --- what CREATE and DO refuse --------------------------------------------------------------------------------
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ DECLARE t TRANSACTION; BEGIN RETURN 1; END $$;
+----
+a function only reads: a transaction needs a procedure or a block
+
+statement error
+CREATE FUNCTION f() RETURNS TABLE (i INT) AS $$ DECLARE t TRANSACTION; BEGIN RETURN; END $$;
+----
+a function only reads: a transaction needs a procedure or a block
+
+statement error
+DO $$ BEGIN COMMIT; END $$;
+----
+it cannot begin or end that one
+
+statement error
+DO $$ BEGIN AT t SELECT 1; END $$;
+----
+there is no transaction "t"
+
+statement error
+DO $$ DECLARE t INT; BEGIN BEGIN t; END $$;
+----
+there is no transaction "t"
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN AT t SELECT 1; END $$;
+----
+AT "t" needs a BEGIN t above it
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN t := 1; END $$;
+----
+"t" is a transaction, it has no value
+
+# a variable that was not given: in an expression, a query, a table
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t DO IF x > 1 THEN END IF; END AT; END $$;
+----
+the variable "x" is not visible in AT "t": add it to USING
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t INSERT INTO log SELECT i, '' FROM keys WHERE i = x; END $$;
+----
+the variable "x" is not visible in AT "t": add it to USING
+
+# a column of the same name is written with its table, also when the variable is a record
+statement error
+DO $$ DECLARE t TRANSACTION; i INT; BEGIN BEGIN t; AT t DELETE FROM keys WHERE i = 5; COMMIT t; END $$;
+----
+or write a column of this name with its table
+
+statement ok
+DO $$ DECLARE t TRANSACTION; i INT; o RECORD; n INT; BEGIN
+  BEGIN t; AT t DELETE FROM keys WHERE keys.i = 5; AT t INTO n n := (SELECT o.i FROM keys o LIMIT 1); COMMIT t;
+END $$;
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t FOR i IN SELECT x LOOP END LOOP; END $$;
+----
+the variable "x" is not visible in AT "t": add it to USING
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t CALL note(x::VARCHAR, x); END $$;
+----
+the variable "x" is not visible in AT "t": add it to USING
+
+statement error
+DO $$ DECLARE t TRANSACTION; x TABLE (i INT); BEGIN BEGIN t; AT t INSERT INTO log SELECT i, '' FROM x; END $$;
+----
+the variable "x" is not visible in AT "t": add it to USING
+
+statement error
+DO $$ DECLARE t TRANSACTION; x TABLE (i INT); BEGIN BEGIN t; AT t INSERT INTO x VALUES (1); END $$;
+----
+the variable "x" is not visible in AT "t": add it to USING
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t x := 1; END $$;
+----
+there is no variable "x"
+
+# a name of its own inside hides nothing
+statement ok
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t DO DECLARE x INT := 1; BEGIN SELECT x; END; END AT; COMMIT t; END $$;
+
+# what came in keeps its value
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t USING x x := 1; END $$;
+----
+"x" came in through USING and cannot be set in AT
+
+statement error
+DO $$ DECLARE t TRANSACTION; x TABLE (i INT); BEGIN BEGIN t USING x; AT t INSERT INTO x VALUES (1); END $$;
+----
+"x" came in through USING and cannot be set in AT
+
+statement error
+DO $$ DECLARE t TRANSACTION; r RECORD; BEGIN BEGIN t USING r; AT t FOR r IN SELECT 1 LOOP END LOOP; END $$;
+----
+"r" came in through USING and cannot be set in AT
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t USING x CALL note('a', x); COMMIT t; END $$;
+----
+"x" came in through USING and cannot be set in AT
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t USING x INTO x SELECT 1; END $$;
+----
+"x" is given twice
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t USING x; AT t USING x SELECT 1; END $$;
+----
+"x" is already in the USING of BEGIN "t"
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t USING x; ROLLBACK t; BEGIN t; ROLLBACK t; END $$;
+----
+each BEGIN "t" needs the same USING
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN
+  DECLARE x INT; BEGIN BEGIN t USING x; ROLLBACK t; END;
+  DECLARE x INT; BEGIN BEGIN t USING x; ROLLBACK t; END;
+END $$;
+----
+"x" is another variable than in the BEGIN before
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t USING t; END $$;
+----
+"t" is a transaction, it has no value
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t USING sqlerrm SELECT 1; END $$;
+----
+there is no variable "sqlerrm"
+
+# nothing leaves AT but INTO
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t RETURN; END $$;
+----
+RETURN cannot leave AT
+
+statement error
+CREATE PROCEDURE p() RETURNS TABLE (i INT) AS $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t RETURN NEXT 1; END $$;
+----
+RETURN NEXT cannot leave AT
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; LOOP AT t EXIT; END LOOP; END $$;
+----
+EXIT cannot leave AT
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; EXCEPTION WHEN OTHERS THEN AT t RAISE; END $$;
+----
+RAISE without an error of its own is allowed only in an EXCEPTION
+
+statement error
+DO $$ DECLARE t TRANSACTION; u TRANSACTION; BEGIN BEGIN t; AT t BEGIN u; END $$;
+----
+is one transaction, no other can be used in it
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t DO DECLARE u TRANSACTION; BEGIN END; END AT; END $$;
+----
+a transaction cannot be declared in AT

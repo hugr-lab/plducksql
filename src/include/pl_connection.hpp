@@ -51,4 +51,21 @@ private:
 	unique_ptr<BufferManager> own_buffer_manager;
 };
 
+//! A transaction of its own beside that of the caller, with the caller's search path and settings but not its temporary
+//! objects. Without a Commit it is undone in the end
+class PlOwnTransaction {
+public:
+	//! With a database: the only one that it may write to
+	PlOwnTransaction(ClientContext &caller, const Identifier &database);
+
+	ClientContext &GetContext() const {
+		return *connection.context;
+	}
+	//! It is over after that, with an error too
+	void Commit();
+
+private:
+	Connection connection;
+};
+
 } // namespace plducksql

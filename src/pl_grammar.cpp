@@ -222,14 +222,7 @@ public:
 			}
 		}
 		result->statements = Statements(list.GetChild(3));
-		auto &exception = list.Child<OptionalParseResult>(4);
-		if (exception.HasResult()) {
-			// PlException <- 'EXCEPTION' PlHandler+
-			auto &handlers = exception.GetResult().Cast<ListParseResult>().Child<RepeatParseResult>(1);
-			for (auto &handler : handlers.GetChildren()) {
-				result->handlers.push_back(Handler(handler.get()));
-			}
-		}
+		result->handlers = Handlers(list.GetChild(4));
 		return result;
 	}
 
@@ -238,6 +231,31 @@ private:
 	Identifier Label(ParseResult &parse_result) {
 		auto &label = parse_result.Cast<OptionalParseResult>();
 		return label.HasResult() ? Name(label.GetResult().Cast<ListParseResult>().GetChild(1)) : Identifier();
+	}
+
+	// PlLeavingBlock <- 'BEGIN' PlLeaving PlStatement* PlException? 'END' ';'
+	unique_ptr<PlNode> LeavingBlock(ListParseResult &list, QueryLocation location) {
+		auto stack = transformer.StackCheck();
+		auto result = make_uniq<PlBlock>(location);
+		result->statements.push_back(Statement(list.GetChild(1)));
+		for (auto &statement : Statements(list.GetChild(2))) {
+			result->statements.push_back(std::move(statement));
+		}
+		result->handlers = Handlers(list.GetChild(3));
+		return std::move(result);
+	}
+
+	// PlException <- 'EXCEPTION' PlHandler+
+	vector<PlHandler> Handlers(ParseResult &parse_result) {
+		vector<PlHandler> result;
+		auto &exception = parse_result.Cast<OptionalParseResult>();
+		if (exception.HasResult()) {
+			auto &handlers = exception.GetResult().Cast<ListParseResult>().Child<RepeatParseResult>(1);
+			for (auto &handler : handlers.GetChildren()) {
+				result.push_back(Handler(handler.get()));
+			}
+		}
+		return result;
 	}
 
 	// PlHandler <- 'WHEN' PlCondition PlOrCondition* 'THEN' PlStatement*
@@ -281,7 +299,7 @@ private:
 		return state;
 	}
 
-	// PlVariable <- PlSharedVariable / PlTableVariable / PlValueVariable
+	// PlVariable <- PlSharedVariable / PlTableVariable / PlTransactionVariable / PlValueVariable
 	PlVariable Variable(ParseResult &choice) {
 		auto &parse_result = choice.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
 		auto &list = parse_result.Cast<ListParseResult>();
@@ -294,6 +312,18 @@ private:
 		}
 		if (StringUtil::CIEquals(parse_result.Name(), "PlTableVariable")) {
 			return TableVariable(parse_result);
+		}
+		if (StringUtil::CIEquals(parse_result.Name(), "PlTransactionVariable")) {
+			// PlTransactionVariable <- ColId 'TRANSACTION' PlOn? ';'
+			result.name = Name(list.GetChild(0));
+			result.location = parse_result.GetLocation();
+			result.is_transaction = true;
+			auto &database = list.Child<OptionalParseResult>(2);
+			if (database.HasResult()) {
+				// PlOn <- 'ON' ColId
+				result.database = Name(database.GetResult().Cast<ListParseResult>().GetChild(1));
+			}
+			return result;
 		}
 		// PlValueVariable <- ColId PlType PlValue? ';'
 		result.name = Name(list.GetChild(0));
@@ -344,9 +374,17 @@ private:
 		if (rule("PlInnerBlock")) {
 			return Block(list.GetChild(0));
 		}
+		if (rule("PlLeavingBlock")) {
+			return LeavingBlock(list, location);
+		}
 		if (rule("PlTransaction")) {
 			throw ParserException(location,
-			                      "a block runs in the transaction of its caller, it cannot begin or end one");
+			                      "a block runs in the transaction of its caller, it cannot begin or end that one: "
+			                      "DECLARE t TRANSACTION, then BEGIN t and COMMIT t");
+		}
+		if (rule("PlBegin") || rule("PlAt") || rule("PlAtStatement") || rule("PlCommitNamed") ||
+		    rule("PlRollbackNamed")) {
+			return Transaction(list, location);
 		}
 		if (rule("PlIf")) {
 			return If(list, location);
@@ -397,6 +435,50 @@ private:
 		}
 		CheckAllowed(*result->statement, location);
 		return std::move(result);
+	}
+
+	// PlCommitNamed <- 'COMMIT' ColId ';'
+	// PlRollbackNamed <- 'ROLLBACK' ColId ';'
+	// PlBegin <- 'BEGIN' ColId PlUsing? ';'
+	// PlAt <- 'AT' ColId PlUsing? PlInto? 'DO' PlStatement* 'END' 'AT' ';'
+	// PlAtStatement <- 'AT' ColId PlUsing? PlInto? PlStatement
+	unique_ptr<PlNode> Transaction(ListParseResult &list, QueryLocation location) {
+		auto is = [&](const char *name) {
+			return StringUtil::CIEquals(list.Name(), name);
+		};
+		auto kind = is("PlBegin")           ? PlTransactionKind::BEGIN
+		            : is("PlCommitNamed")   ? PlTransactionKind::COMMIT
+		            : is("PlRollbackNamed") ? PlTransactionKind::ROLLBACK
+		                                    : PlTransactionKind::AT;
+		auto result = make_uniq<PlTransaction>(location, kind);
+		result->name = Name(list.GetChild(1));
+		if (kind == PlTransactionKind::BEGIN || kind == PlTransactionKind::AT) {
+			result->inputs = CrossingNames(list.GetChild(2));
+		}
+		if (kind == PlTransactionKind::AT) {
+			result->outputs = CrossingNames(list.GetChild(3));
+			if (is("PlAt")) {
+				result->statements = Statements(list.GetChild(5));
+			} else {
+				auto stack = transformer.StackCheck();
+				result->statements.push_back(Statement(list.GetChild(4)));
+			}
+		}
+		return std::move(result);
+	}
+
+	// PlUsing <- 'USING' List(ColId)
+	// PlInto <- 'INTO' List(ColId)
+	vector<Identifier> CrossingNames(ParseResult &parse_result) {
+		vector<Identifier> result;
+		auto &names = parse_result.Cast<OptionalParseResult>();
+		if (names.HasResult()) {
+			auto &list = names.GetResult().Cast<ListParseResult>().GetChild(1);
+			for (auto &name : PEGTransformerFactory::ExtractParseResultsFromList(list)) {
+				result.push_back(Name(name.get()));
+			}
+		}
+		return result;
 	}
 
 	static unique_ptr<PlNode> Call(CallStatement &statement, QueryLocation location) {
@@ -856,7 +938,9 @@ public:
 
 //! The end of each statement is in its rule: a rule that stops halfway gives way to the next one
 constexpr const char *STATEMENT_RULE =
-    "PlStatement <- PlTransaction / PlInnerBlock / PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
+    "PlStatement <- PlTransaction / PlLeavingBlock / PlBegin / PlInnerBlock / PlAt / PlAtStatement / PlCommitNamed / "
+    "PlRollbackNamed / "
+    "PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
     "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaiseAgain / PlRaise / PlAssignCall / PlAssignQuery / "
     "PlAssignRow / "
     "PlAssignExpression / PlSql";
@@ -865,7 +949,9 @@ constexpr const char *STATEMENT_RULE =
 constexpr const char *BODY_RULES[] = {
     "PlLabel <- '<<' ColId '>>'",
     "PlDeclare <- 'DECLARE' PlVariable+",
-    "PlVariable <- PlSharedVariable / PlTableVariable / PlValueVariable",
+    "PlVariable <- PlSharedVariable / PlTableVariable / PlTransactionVariable / PlValueVariable",
+    "PlTransactionVariable <- ColId 'TRANSACTION' PlOn? ';'",
+    "PlOn <- 'ON' ColId",
     "PlSharedVariable <- 'SHARED' PlTableVariable",
     "PlTableVariable <- ColId PlColumns ';'",
     "PlColumns <- 'TABLE' Parens(List(PlVariableColumn))",
@@ -883,6 +969,17 @@ constexpr const char *BODY_RULES[] = {
     "PlTransaction <- PlTransactionWords ';'",
     "PlTransactionWords <- BeginTransaction / RollbackTransaction / PlCommit",
     "PlCommit <- 'COMMIT' Transaction?",
+    // BEGIN t; COMMIT t; END; would be a block: t; is a query for DuckDB. So a BEGIN with a name is tried before a
+    // block, and before that the block BEGIN EXIT; END;
+    "PlLeavingBlock <- 'BEGIN' PlLeaving PlStatement* PlException? 'END' ';'",
+    "PlLeaving <- PlExit / PlContinue / PlReturn / PlRaiseAgain",
+    "PlBegin <- 'BEGIN' ColId PlUsing? ';'",
+    "PlAt <- 'AT' ColId PlUsing? PlInto? 'DO' PlStatement* 'END' 'AT' ';'",
+    "PlAtStatement <- 'AT' ColId PlUsing? PlInto? PlStatement",
+    "PlCommitNamed <- 'COMMIT' ColId ';'",
+    "PlRollbackNamed <- 'ROLLBACK' ColId ';'",
+    "PlUsing <- 'USING' List(ColId)",
+    "PlInto <- 'INTO' List(ColId)",
     "PlIf <- 'IF' Expression 'THEN' PlStatement* PlElsif* PlElse? 'END' 'IF' ';'",
     "PlElsif <- 'ELSIF' Expression 'THEN' PlStatement*",
     "PlElse <- 'ELSE' PlStatement*",

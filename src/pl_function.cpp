@@ -175,7 +175,7 @@ void ExecuteCall(DataChunk &arguments, ExpressionState &state, Vector &result) {
 	auto &call = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<CallData>();
 	auto &function = state.expr.Cast<BoundFunctionExpression>().Function();
 	auto &context = state.GetContext();
-	CheckPlDepth(context, call.header.name);
+	CheckPlDepth(context, "function", call.header.name);
 	auto is_constant = function.GetName() != Identifier(PL_CALL_VOLATILE) && arguments.AllConstant();
 	auto count = is_constant ? 1 : arguments.size();
 	if (count == 0) {
@@ -646,9 +646,9 @@ const char *GetListFunction(const Identifier &table_function) {
 	                                                       : PL_CALL_VOLATILE;
 }
 
-void CheckPlDepth(ClientContext &context, const string &name) {
+void CheckPlDepth(ClientContext &context, const char *kind, const string &name) {
 	if (context.internal_depth >= MAX_DEPTH) {
-		throw InvalidInputException("the calls are nested too deep at the function \"%s\"", name);
+		throw InvalidInputException("the calls are nested too deep at the %s \"%s\"", kind, name);
 	}
 }
 

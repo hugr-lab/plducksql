@@ -1,6 +1,7 @@
 #include "pl_connection.hpp"
 
 #include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -83,6 +84,23 @@ vector<CatalogSearchEntry> PlConnection::GetPath(ClientContext &context) {
 	return paths;
 }
 
+static void CopySettings(ClientContext &caller, ClientContext &context, vector<CatalogSearchEntry> path) {
+	auto &config = ClientConfig::GetConfig(context);
+	config = ClientConfig::GetConfig(caller);
+	// these are for the statement of the user
+	config.enable_profiler = false;
+	config.enable_progress_bar = false;
+	config.get_result_collector = nullptr;
+
+	auto &data = ClientData::Get(context);
+	auto &caller_data = ClientData::Get(caller);
+	data.catalog_search_path->Set(std::move(path), CatalogSetPathType::SET_DIRECTLY);
+	// after setseed() a block gives the same numbers again.
+	// Threads of one query may call functions at the same time
+	const lock_guard<mutex> guard(caller_data.random_engine->lock);
+	data.random_engine->SetSeed(caller_data.random_engine->NextRandomInteger64());
+}
+
 PlConnection::PlConnection(ClientContext &caller) : PlConnection(caller, GetPath(caller), true) {
 }
 
@@ -93,24 +111,11 @@ PlConnection::PlConnection(ClientContext &caller, vector<CatalogSearchEntry> pat
 PlConnection::PlConnection(ClientContext &caller, vector<CatalogSearchEntry> path, bool share_temporary_objects)
     : caller(caller), connection(Connection::CreateInternal(caller)) {
 	auto &context = *connection.context;
-	auto &config = ClientConfig::GetConfig(context);
-	config = ClientConfig::GetConfig(caller);
-	// these are for the statement of the user
-	config.enable_profiler = false;
-	config.enable_progress_bar = false;
-	config.get_result_collector = nullptr;
-
 	auto &data = ClientData::Get(context);
 	auto &caller_data = ClientData::Get(caller);
 	data.default_database =
 	    share_temporary_objects || path.empty() ? caller_data.default_database : path[0].GetCatalog();
-	data.catalog_search_path->Set(std::move(path), CatalogSetPathType::SET_DIRECTLY);
-	// after setseed() a block gives the same numbers again
-	{
-		// threads of one query may call functions at the same time
-		const lock_guard<mutex> guard(caller_data.random_engine->lock);
-		data.random_engine->SetSeed(caller_data.random_engine->NextRandomInteger64());
-	}
+	CopySettings(caller, context, std::move(path));
 
 	// the end of the transaction is the caller's business
 	context.transaction.SetAutoCommit(false);
@@ -167,6 +172,37 @@ unique_ptr<DataChunk> PlConnection::Fetch(QueryResultStream<> &stream) {
 		stream.GetErrorObject().Throw();
 	}
 	return chunk;
+}
+
+PlOwnTransaction::PlOwnTransaction(ClientContext &caller, const Identifier &database)
+    : connection(Connection::CreateInternal(caller)) {
+	auto &context = GetContext();
+	ClientData::Get(context).default_database = ClientData::Get(caller).default_database;
+	CopySettings(caller, context, PlConnection::GetPath(caller));
+	context.transaction.SetAutoCommit(false);
+	auto &transaction = MetaTransaction::Get(context);
+	if (MetaTransaction::Get(caller).IsReadOnly()) {
+		transaction.SetReadOnly();
+	}
+	if (!database.empty()) {
+		auto target = DatabaseManager::Get(context).GetDatabase(context, database);
+		if (!target) {
+			throw BinderException("there is no database \"%s\"", database.GetIdentifierName());
+		}
+		if (target->IsReadOnly()) {
+			throw InvalidInputException("cannot write to the database \"%s\": it is read-only",
+			                            database.GetIdentifierName());
+		}
+		// a transaction of DuckDB writes to one database: this is the one
+		transaction.ModifyDatabase(*target, DatabaseModificationType());
+	}
+}
+
+void PlOwnTransaction::Commit() {
+	auto result = connection.Query("COMMIT");
+	if (result->HasError()) {
+		result->GetErrorObject().Throw();
+	}
 }
 
 } // namespace plducksql

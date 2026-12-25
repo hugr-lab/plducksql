@@ -31,6 +31,13 @@ unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
 	result->label = block.label;
 	// a block in a loop declares its variables anew at every turn, so NULL is assigned too
 	for (auto &variable : block.variables) {
+		if (variable.is_transaction) {
+			auto transaction = make_uniq<PlPlanNode>(PlPlanType::TRANSACTION, variable.location);
+			transaction->transaction = variable.name;
+			transaction->database = variable.database;
+			result->children.push_back(std::move(transaction));
+			continue;
+		}
 		if (variable.is_table) {
 			auto table = make_uniq<PlPlanNode>(PlPlanType::TABLE, variable.location);
 			table->targets.push_back(variable.name);
@@ -142,6 +149,19 @@ unique_ptr<PlPlanNode> BuildRows(PlReturnRows &rows) {
 	return result;
 }
 
+unique_ptr<PlPlanNode> BuildTransaction(PlTransaction &node) {
+	auto type = node.kind == PlTransactionKind::BEGIN    ? PlPlanType::BEGIN
+	            : node.kind == PlTransactionKind::AT     ? PlPlanType::AT
+	            : node.kind == PlTransactionKind::COMMIT ? PlPlanType::COMMIT
+	                                                     : PlPlanType::ROLLBACK;
+	auto result = make_uniq<PlPlanNode>(type, node.location);
+	result->transaction = node.name;
+	result->inputs = node.inputs;
+	result->targets = node.outputs;
+	BuildAll(node.statements, *result);
+	return result;
+}
+
 unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
 	switch (node.type) {
 	case PlNodeType::BLOCK:
@@ -162,6 +182,8 @@ unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
 		return BuildCall(node.Cast<PlCall>());
 	case PlNodeType::RETURN_ROWS:
 		return BuildRows(node.Cast<PlReturnRows>());
+	case PlNodeType::TRANSACTION:
+		return BuildTransaction(node.Cast<PlTransaction>());
 	}
 	throw InternalException("plducksql: unknown node of a body");
 }
@@ -174,9 +196,12 @@ string LabelToString(const PlPlanNode &node) {
 	return node.label.empty() ? "" : Quoted(node.label);
 }
 
+string NamesToString(const vector<Identifier> &names) {
+	return StringUtil::Join(names, names.size(), ", ", [](const Identifier &name) { return Quoted(name); });
+}
+
 string TargetsToString(const PlPlanNode &node, bool brackets) {
-	auto list = StringUtil::Join(node.targets, node.targets.size(), ", ",
-	                             [](const Identifier &target) { return Quoted(target); });
+	auto list = NamesToString(node.targets);
 	return brackets ? "(" + list + ")" : list;
 }
 
@@ -206,6 +231,16 @@ string PlPlanNode::TypeName() const {
 		return "TABLE";
 	case PlPlanType::TRY:
 		return "TRY";
+	case PlPlanType::TRANSACTION:
+		return "TRANSACTION";
+	case PlPlanType::BEGIN:
+		return "BEGIN";
+	case PlPlanType::AT:
+		return "AT";
+	case PlPlanType::COMMIT:
+		return "COMMIT";
+	case PlPlanType::ROLLBACK:
+		return "ROLLBACK";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }
@@ -284,6 +319,14 @@ string PlPlanNode::ToString() const {
 		                        }) +
 		       ")";
 	}
+	case PlPlanType::TRANSACTION:
+	case PlPlanType::BEGIN:
+	case PlPlanType::AT:
+	case PlPlanType::COMMIT:
+	case PlPlanType::ROLLBACK:
+		return Quoted(transaction) + (database.empty() ? "" : " ON " + Quoted(database)) +
+		       (inputs.empty() ? "" : " USING " + NamesToString(inputs)) +
+		       (targets.empty() ? "" : " INTO " + NamesToString(targets));
 	case PlPlanType::ROWS:
 		return StringUtil::Join(values, values.size(), ", ",
 		                        [](const unique_ptr<ParsedExpression> &value) { return value->ToString(); });

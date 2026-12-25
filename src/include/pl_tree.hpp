@@ -34,7 +34,7 @@ public:
 	}
 };
 
-enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE, CALL, RETURN_ROWS };
+enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE, CALL, RETURN_ROWS, TRANSACTION };
 
 //! A statement of a body. The leaves are DuckDB's own statements, expressions and types
 class PlNode {
@@ -76,6 +76,10 @@ struct PlVariable {
 	bool is_table = false;
 	//! SHARED: one table for the outermost call of a procedure and all its own calls below
 	bool is_shared = false;
+	//! t TRANSACTION [ON database]: neither a type nor a value
+	bool is_transaction = false;
+	//! The only one it may write to, may be empty
+	Identifier database;
 
 	Identifier name;
 	QueryLocation location;
@@ -269,6 +273,31 @@ public:
 	bool returns_rows = false;
 	//! In the place of an OUT or INOUT parameter stands the name of a variable
 	vector<FunctionArgument> arguments;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+enum class PlTransactionKind : uint8_t { BEGIN, AT, COMMIT, ROLLBACK };
+
+//! BEGIN t, AT t .., COMMIT t and ROLLBACK t. The statements of AT run in the transaction t and not in that of the
+//! caller
+class PlTransaction : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::TRANSACTION;
+
+	PlTransaction(QueryLocation location, PlTransactionKind kind) : PlNode(TYPE, location), kind(kind) {
+	}
+
+	PlTransactionKind kind;
+	//! The variable
+	Identifier name;
+	//! BEGIN, AT: USING, the variables that are visible inside
+	vector<Identifier> inputs;
+	//! AT: INTO, the variables that are set when it has succeeded
+	vector<Identifier> outputs;
+	pl_statements_t statements;
 
 public:
 	unique_ptr<PlNode> Copy() const override;

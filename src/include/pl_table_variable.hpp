@@ -15,6 +15,8 @@ struct PlTable {
 	vector<Identifier> columns;
 	vector<LogicalType> types;
 	bool is_shared = false;
+	//! It came into AT through USING: only read
+	bool is_input = false;
 };
 
 //! The query whose rows an INSERT INTO a table variable adds. The columns: for each column of the table that of the
