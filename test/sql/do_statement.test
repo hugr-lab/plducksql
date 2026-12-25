@@ -1,0 +1,340 @@
+# name: test/sql/do_statement.test
+# description: spec 002, step 1 - DO is read by the grammar; what is wrong with a block is said before it runs
+# group: [sql]
+
+require plducksql
+
+# reading is there, running is the next step
+statement error
+DO $$ BEGIN END $$;
+----
+<REGEX>:.*Not implemented Error.*the block is correct.*
+
+# the body is a literal of any kind that has no escapes of its own
+statement error
+DO 'BEGIN RAISE EXCEPTION ''x''; END;';
+----
+the block is correct
+
+statement error
+DO $tag$ BEGIN SELECT $$x$$; END $tag$;
+----
+the block is correct
+
+statement error
+DO e'BEGIN END';
+----
+DO takes a plain string
+
+statement error
+DO BEGIN END;
+----
+syntax error
+
+# in a batch, and in a connection of its own
+statement error
+SELECT 1; DO $$ BEGIN END $$; SELECT 2;
+----
+the block is correct
+
+statement error con2
+DO $$ BEGIN END $$;
+----
+the block is correct
+
+# the words of the language are plain names outside a body
+query III
+SELECT 1 AS loop, 2 AS begin, 3 AS exit;
+----
+1	2	3
+
+# --- the text of the body ----------------------------------------------------------------------------
+
+statement error
+DO $$ $$;
+----
+expected one block
+
+statement error
+DO $$ BEGIN END; BEGIN END $$;
+----
+expected one block
+
+statement error
+DO $$ SELECT 1 $$;
+----
+syntax error at or near "SELECT"
+
+# the line is that of the body
+statement error
+DO $$
+BEGIN
+  SELECT 1;
+  SELECT FROM WHERE;
+END $$;
+----
+<REGEX>:.*syntax error at or near "WHERE".*LINE 4:   SELECT FROM WHERE;.*
+
+statement error
+DO $$ BEGIN IF true THEN SELECT 1; END; END $$;
+----
+syntax error
+
+statement error
+DO $$ DECLARE n INT; BEGIN n = 1; END $$;
+----
+syntax error
+
+statement error
+DO $$ DECLARE n INT; BEGIN SELECT 1 INTO n; END $$;
+----
+syntax error
+
+statement error
+DO $$ BEGIN FOR i IN 1..3 LOOP END LOOP; END $$;
+----
+syntax error
+
+# --- parameters: a block has none --------------------------------------------------------------------
+
+foreach parameter ? $1 $name
+
+statement error
+DO $$ BEGIN SELECT {parameter}; END $$;
+----
+a block takes no parameters
+
+endloop
+
+# --- names -------------------------------------------------------------------------------------------
+
+statement error
+DO $$ BEGIN n := 1; END $$;
+----
+there is no variable "n"
+
+statement error
+DO $$ DECLARE a INT; BEGIN (a, b) := (SELECT 1, 2); END $$;
+----
+there is no variable "b"
+
+statement error
+DO $$ DECLARE a INT; BEGIN (a, A) := (SELECT 1, 2); END $$;
+----
+the variable "A" is assigned twice
+
+statement error
+DO $$ DECLARE a INT; A INT; BEGIN END $$;
+----
+the variable "A" is already declared
+
+statement error
+DO $$ DECLARE a INT; BEGIN DECLARE a INT; BEGIN END; END $$;
+----
+the variable "a" is already declared
+
+statement error
+DO $$ DECLARE i INT; BEGIN FOR i IN FROM range(3) LOOP END LOOP; END $$;
+----
+the variable "i" is already declared
+
+statement error
+DO $$ BEGIN FOR (a, a) IN SELECT 1, 2 LOOP END LOOP; END $$;
+----
+the variable "a" is already declared
+
+statement error
+DO $$ DECLARE found BOOL; BEGIN END $$;
+----
+"found" tells what the last statement did
+
+# gone after its block or loop
+statement error
+DO $$ BEGIN FOR i IN FROM range(3) LOOP i := 1; END LOOP; i := 1; END $$;
+----
+there is no variable "i"
+
+statement error
+DO $$ BEGIN DECLARE a INT; BEGIN a := 1; END; DECLARE a INT; BEGIN a := 1; END; END $$;
+----
+the block is correct
+
+# --- labels ------------------------------------------------------------------------------------------
+
+foreach word EXIT CONTINUE
+
+statement error
+DO $$ BEGIN {word}; END $$;
+----
+without a label is allowed only in a loop
+
+statement error
+DO $$ BEGIN LOOP {word} l; END LOOP; END $$;
+----
+there is no label "l" around this
+
+endloop
+
+statement error
+DO $$ <<b>> BEGIN LOOP CONTINUE b; END LOOP; END $$;
+----
+CONTINUE needs a loop, "b" is a block
+
+statement error
+DO $$ <<b>> BEGIN <<l>> LOOP EXIT b WHEN true; CONTINUE L; END LOOP; END $$;
+----
+the block is correct
+
+statement error
+DO $$ <<l>> BEGIN <<l>> LOOP END LOOP; END $$;
+----
+the label "l" is already used
+
+statement error
+DO $$ BEGIN <<l>> LOOP END LOOP; EXIT l; END $$;
+----
+there is no label "l"
+
+# --- statements a block refuses ----------------------------------------------------------------------
+
+foreach transaction BEGIN BEGIN<>TRANSACTION START<>TRANSACTION COMMIT ROLLBACK ABORT
+
+statement error
+SELECT * FROM plducksql_plan(replace('BEGIN {transaction}; END', '<>', ' '));
+----
+a block runs in the transaction of its caller
+
+endloop
+
+statement error
+DO $$ BEGIN SET threads = 1; END $$;
+----
+SET is not allowed in a block
+
+statement error
+DO $$ BEGIN RESET threads; END $$;
+----
+is not allowed in a block
+
+statement error
+DO $$ BEGIN USE memory; END $$;
+----
+is not allowed in a block
+
+statement error
+DO $$ BEGIN PRAGMA database_size; END $$;
+----
+PRAGMA is not allowed in a block
+
+statement error
+DO $$ BEGIN ATTACH 'x.db'; END $$;
+----
+ATTACH is not allowed in a block
+
+statement error
+DO $$ BEGIN DETACH x; END $$;
+----
+DETACH is not allowed in a block
+
+statement error
+DO $$ BEGIN LOAD json; END $$;
+----
+LOAD is not allowed in a block
+
+statement error
+DO $$ BEGIN INSTALL json; END $$;
+----
+LOAD is not allowed in a block
+
+statement error
+DO $$ BEGIN PREPARE p AS SELECT 1; END $$;
+----
+PREPARE is not allowed in a block
+
+statement error
+DO $$ BEGIN EXECUTE p; END $$;
+----
+EXECUTE is not allowed in a block
+
+statement error
+DO $$ BEGIN DEALLOCATE p; END $$;
+----
+DEALLOCATE is not allowed in a block
+
+statement error
+DO $$ BEGIN EXPLAIN SELECT 1; END $$;
+----
+EXPLAIN is not allowed in a block
+
+statement error
+DO $$ BEGIN CALL pragma_version(); END $$;
+----
+CALL is not allowed in a block
+
+statement error
+DO $$ BEGIN CHECKPOINT; END $$;
+----
+is not allowed in a block
+
+statement error
+DO $$ BEGIN DO 'BEGIN END'; END $$;
+----
+DO and statements of other extensions are not allowed in a block
+
+statement error
+DO $$ BEGIN PIVOT t ON a USING sum(b); END $$;
+----
+cannot be used in blocks
+
+# DO is no part of another statement
+statement error
+WITH a AS (DO $$ BEGIN END $$) SELECT 1;
+----
+A CTE body must be
+
+# --- the plan function -------------------------------------------------------------------------------
+
+statement error
+SELECT * FROM plducksql_plan(NULL);
+----
+the body cannot be NULL
+
+statement error
+SELECT * FROM plducksql_plan('BEGIN x := 1; END');
+----
+there is no variable "x"
+
+# quotes in the body are the body's
+query T
+SELECT text FROM plducksql_plan('BEGIN SELECT ''a''''b'', "c""d"; END') WHERE node = 'RUN';
+----
+SELECT 'a''b', "c""d"
+
+# nested statements stop at a limit, not at the end of the stack
+statement error
+SELECT * FROM plducksql_plan(repeat('BEGIN ', 100000) || repeat('END; ', 100000));
+----
+Max expression depth limit
+
+# --- the grammar can be switched off and on ----------------------------------------------------------
+
+statement ok
+RESET active_grammar_extensions;
+
+statement error
+DO $$ BEGIN END $$;
+----
+syntax error at or near "DO"
+
+statement error
+SELECT * FROM plducksql_plan('BEGIN END');
+----
+the grammar of plducksql is switched off
+
+statement ok
+CALL add_grammar_extension('plducksql');
+
+statement error
+DO $$ BEGIN END $$;
+----
+the block is correct

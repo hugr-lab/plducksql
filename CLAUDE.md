@@ -32,8 +32,9 @@ GEN=ninja make                      # release: duckdb CLI + unittest + plducksql
 GEN=ninja make debug
 
 build/release/test/unittest 'test/sql/*'    # the sqllogictest suite (what CI runs)
+build/release/extension/plducksql/plducksql_cpp_test    # what SQL cannot reach: the tree and its walk
 scripts/ci/smoke_load.sh                    # the loadable, out of tree
-find src \( -name '*.cpp' -o -name '*.hpp' \) | xargs clang-format -i   # pin: clang_format==11.0.1 (pip)
+find src test/cpp \( -name '*.cpp' -o -name '*.hpp' \) | xargs clang-format -i   # pin: clang_format==11.0.1 (pip)
 make format-check                           # duckdb's format.py over src + test
 make tidy-check                             # clang-tidy over src; what the distribution's code-quality job runs
 ```

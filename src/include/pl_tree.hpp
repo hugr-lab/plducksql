@@ -1,0 +1,204 @@
+#pragma once
+
+#include "duckdb/common/identifier.hpp"
+#include "duckdb/common/query_location.hpp"
+#include "duckdb/common/types.hpp"
+#include "duckdb/parser/parsed_expression.hpp"
+#include "duckdb/parser/sql_statement.hpp"
+
+namespace duckdb {
+
+class PlNode;
+
+//! Walks a tree in the order of its text. An override of VisitNode calls the base to go on to the children.
+//! What a callback gets may be replaced: the compiler reads nothing but the tree
+class PlVisitor {
+public:
+	virtual ~PlVisitor() = default;
+
+	virtual void VisitNode(PlNode &node);
+	virtual void VisitStatement(unique_ptr<SQLStatement> &statement) {
+	}
+	//! The expression may hold queries of its own, as in (SELECT ..) + 1
+	virtual void VisitExpression(unique_ptr<ParsedExpression> &expression) {
+	}
+	virtual void VisitType(LogicalType &type) {
+	}
+};
+
+enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE };
+
+//! A statement of a body. The leaves are DuckDB's own statements, expressions and types
+class PlNode {
+public:
+	PlNode(PlNodeType type, QueryLocation location) : type(type), location(location) {
+	}
+	virtual ~PlNode() = default;
+
+	PlNodeType type;
+	//! The place in the text of the body
+	QueryLocation location;
+
+public:
+	virtual unique_ptr<PlNode> Copy() const = 0;
+	virtual void VisitChildren(PlVisitor &visitor) = 0;
+
+	template <class TARGET>
+	TARGET &Cast() {
+		D_ASSERT(type == TARGET::TYPE);
+		return reinterpret_cast<TARGET &>(*this);
+	}
+	template <class TARGET>
+	const TARGET &Cast() const {
+		D_ASSERT(type == TARGET::TYPE);
+		return reinterpret_cast<const TARGET &>(*this);
+	}
+};
+
+using pl_statements_t = vector<unique_ptr<PlNode>>;
+
+struct PlVariable {
+	Identifier name;
+	QueryLocation location;
+	LogicalType type;
+	//! Not set: the variable starts as NULL
+	unique_ptr<ParsedExpression> value;
+};
+
+//! [<<label>>] [DECLARE ..] BEGIN .. END
+class PlBlock : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::BLOCK;
+
+	explicit PlBlock(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	//! Empty without a label
+	Identifier label;
+	vector<PlVariable> variables;
+	pl_statements_t statements;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	unique_ptr<PlBlock> CopyBlock() const;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+//! x := expression, x := query, (a, b) := query
+class PlAssign : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::ASSIGN;
+
+	explicit PlAssign(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	vector<Identifier> targets;
+	//! One of the two is set
+	unique_ptr<ParsedExpression> expression;
+	unique_ptr<SQLStatement> query;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+//! A query, DML or DDL
+class PlSql : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::SQL;
+
+	explicit PlSql(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	unique_ptr<SQLStatement> statement;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+struct PlBranch {
+	//! Not set for ELSE
+	unique_ptr<ParsedExpression> condition;
+	pl_statements_t statements;
+};
+
+//! IF .. ELSIF .. ELSE .. END IF
+class PlIf : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::IF;
+
+	explicit PlIf(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	vector<PlBranch> branches;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+//! LOOP, WHILE (a condition) and FOR (a query)
+class PlLoop : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::LOOP;
+
+	explicit PlLoop(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	//! Empty without a label
+	Identifier label;
+	unique_ptr<ParsedExpression> condition;
+	unique_ptr<SQLStatement> query;
+	//! The variables of a FOR
+	vector<Identifier> targets;
+	//! FOR (a, b): a variable per column. FOR x: the value of a single column, or a record
+	bool by_column = false;
+	pl_statements_t statements;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+enum class PlExitKind : uint8_t { EXIT, CONTINUE, RETURN };
+
+//! EXIT, CONTINUE, RETURN
+class PlExit : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::EXIT;
+
+	PlExit(QueryLocation location, PlExitKind kind) : PlNode(TYPE, location), kind(kind) {
+	}
+
+	PlExitKind kind;
+	//! Empty: the innermost loop
+	Identifier label;
+	//! WHEN, may be not set
+	unique_ptr<ParsedExpression> condition;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+//! RAISE EXCEPTION 'format %', value, ..
+class PlRaise : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::RAISE;
+
+	explicit PlRaise(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	string format;
+	vector<unique_ptr<ParsedExpression>> values;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+//! What can be said of a body before it runs: names of variables, labels, EXIT outside a loop
+void CheckPlTree(PlBlock &block);
+
+} // namespace duckdb

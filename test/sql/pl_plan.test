@@ -1,0 +1,151 @@
+# name: test/sql/pl_plan.test
+# description: spec 002, step 1 - every form of the language becomes nodes of the plan, and nothing runs
+# group: [sql]
+
+require plducksql
+
+# the example of the spec: its tables do not exist, as the plan does not look at them
+query ITT
+SELECT * FROM plducksql_plan($$
+DECLARE
+  day DATE := DATE '2026-01-01';
+  n   BIGINT;
+BEGIN
+  WHILE day < DATE '2026-02-01' LOOP
+    n := SELECT count(*) FROM staging WHERE d = day;
+    IF n > 0 THEN
+      DELETE FROM sales WHERE sale_day = day;
+      INSERT INTO sales SELECT * FROM staging WHERE d = day;
+    END IF;
+    day := day + 1;
+  END LOOP;
+END $$);
+----
+0	BLOCK	(empty)
+1	ASSIGN	"day" DATE := CAST('2026-01-01' AS DATE)
+1	ASSIGN	n BIGINT := NULL
+1	LOOP	WHILE ("day" < CAST('2026-02-01' AS DATE))
+2	ASSIGN	n
+3	RUN	SELECT count_star() FROM staging WHERE (d = "day")
+2	IF	(empty)
+3	BLOCK	WHEN (n > 0)
+4	RUN	DELETE FROM sales WHERE (sale_day = "day")
+4	RUN	INSERT INTO sales SELECT * FROM staging WHERE (d = "day")
+2	ASSIGN	"day" := ("day" + 1)
+
+# assignments: brackets around a query do not make it an expression, an operation on it does
+query ITT
+SELECT * FROM plducksql_plan($$
+DECLARE a INT; b DECIMAL(10, 2); s STRUCT(x INT);
+BEGIN
+  a := a + 1;
+  a := (SELECT 1);
+  a := (SELECT 1) + 1;
+  a := WITH c AS (SELECT 1 AS x) SELECT x FROM c;
+  a := FROM range(3) SELECT max(range);
+  a := (SELECT 1) UNION (SELECT 1);
+  a := CASE WHEN b > 1 THEN 1 ELSE 2 END;
+  s := {'x': 1};
+  (a, b) := (SELECT 1, 2);
+  (a, b) := SELECT 1, 2;
+  (a) := VALUES (1);
+END $$) WHERE depth > 0;
+----
+1	ASSIGN	a INTEGER := NULL
+1	ASSIGN	b DECIMAL(10, 2) := NULL
+1	ASSIGN	s STRUCT(x INTEGER) := NULL
+1	ASSIGN	a := (a + 1)
+1	ASSIGN	a
+2	RUN	SELECT 1
+1	ASSIGN	a := ((SELECT 1) + 1)
+1	ASSIGN	a
+2	RUN	WITH c AS (SELECT 1 AS x) SELECT x FROM c
+1	ASSIGN	a
+2	RUN	SELECT max("range") FROM "range"(3)
+1	ASSIGN	a
+2	RUN	(SELECT 1) UNION (SELECT 1)
+1	ASSIGN	a := CASE  WHEN ((b > 1)) THEN (1) ELSE 2 END
+1	ASSIGN	s := struct_pack(x := 1)
+1	ASSIGN	(a, b)
+2	RUN	SELECT 1, 2
+1	ASSIGN	(a, b)
+2	RUN	SELECT 1, 2
+1	ASSIGN	a
+2	RUN	SELECT * FROM (VALUES (1)) AS valueslist
+
+# blocks, branches, loops, leaving, errors
+query ITT
+SELECT * FROM plducksql_plan($$
+<<top>>
+BEGIN
+  IF 1 = 1 THEN SELECT 1; ELSIF 1 = 2 THEN ELSE RAISE EXCEPTION 'it''s %', 1 + 1, 'x'; END IF;
+  <<l>> FOR (a, b) IN SELECT 1, 2 LOOP EXIT l; CONTINUE WHEN a = 1; END LOOP;
+  FOR (a) IN SELECT 1 LOOP END LOOP;
+  FOR i IN FROM range(1, 4) LOOP BEGIN RETURN; END; END LOOP;
+  FOR x IN SELECT unnest([1, 2]) LOOP END LOOP;
+  <<w>> WHILE true LOOP EXIT top WHEN 1 = 2; END LOOP;
+  LOOP EXIT; END LOOP;
+  <<n>> LOOP EXIT n; END LOOP;
+  <<inner_block>> DECLARE "Odd name" INT := 1; BEGIN END;
+END $$);
+----
+0	BLOCK	top
+1	IF	(empty)
+2	BLOCK	WHEN (1 = 1)
+3	RUN	SELECT 1
+2	BLOCK	WHEN (1 = 2)
+2	BLOCK	ELSE
+3	RAISE	'it''s %', (1 + 1), 'x'
+1	LOOP	l FOR (a, b)
+2	RUN	SELECT 1, 2
+2	EXIT	EXIT l
+2	EXIT	CONTINUE WHEN (a = 1)
+1	LOOP	FOR (a)
+2	RUN	SELECT 1
+1	LOOP	FOR i
+2	RUN	SELECT * FROM "range"(1, 4)
+2	BLOCK	(empty)
+3	EXIT	RETURN
+1	LOOP	FOR x
+2	RUN	SELECT unnest(list_value(1, 2))
+1	LOOP	w WHILE true
+2	EXIT	EXIT top WHEN (1 = 2)
+1	LOOP	(empty)
+2	EXIT	EXIT
+1	LOOP	n
+2	EXIT	EXIT n
+1	BLOCK	inner_block
+2	ASSIGN	"Odd name" INTEGER := 1
+
+# DuckDB's own statements, the END of a CASE, and columns named as words that are reserved in a body
+query ITT
+SELECT * FROM plducksql_plan($$
+BEGIN
+  CREATE TABLE t AS SELECT CASE WHEN true THEN 1 END AS z;
+  ALTER TABLE t ADD COLUMN y INT;
+  UPDATE t SET y = 1;
+  MERGE INTO t USING s ON (t.z = s.z) WHEN MATCHED THEN DELETE;
+  COPY t TO 'x.csv';
+  TRUNCATE t;
+  SELECT t."loop", t."begin" FROM t;
+  WITH a AS (SELECT 1) SELECT * FROM a;
+  FROM t;
+  DROP TABLE t;
+END $$) WHERE depth > 0;
+----
+1	RUN	CREATE TABLE t AS SELECT CASE  WHEN (true) THEN (1) ELSE NULL END AS z
+1	RUN	ALTER TABLE t ADD COLUMN y INTEGER;
+1	RUN	UPDATE t SET y = 1
+1	RUN	MERGE INTO t USING s ON (t.z = s.z) WHEN MATCHED THEN DELETE
+1	RUN	COPY t TO  'x.csv';
+1	RUN	DELETE FROM t
+1	RUN	SELECT t.loop, t."begin" FROM t
+1	RUN	WITH a AS (SELECT 1) SELECT * FROM a
+1	RUN	SELECT * FROM t
+1	RUN	DROP TABLE t;
+
+# nothing of the above ran
+query I
+SELECT count(*) FROM duckdb_tables();
+----
+0

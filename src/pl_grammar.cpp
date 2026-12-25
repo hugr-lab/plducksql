@@ -1,0 +1,525 @@
+#include "pl_grammar.hpp"
+
+#include "pl_plan.hpp"
+
+#include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/exception/parser_exception.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_config.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/connection_manager.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/grammar_extension.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parser_extension.hpp"
+#include "duckdb/parser/peg/compiled_grammar.hpp"
+#include "duckdb/parser/peg/transformer/parse_result.hpp"
+#include "duckdb/parser/peg/transformer/peg_transformer.hpp"
+#include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/extension_statement.hpp"
+#include "duckdb/parser/statement/multi_statement.hpp"
+#include "duckdb/planner/extension_callback.hpp"
+
+namespace duckdb {
+
+namespace {
+
+constexpr const char *GRAMMAR = "plducksql";
+constexpr const char *BODY_GRAMMAR = "plducksql_body";
+
+//===--------------------------------------------------------------------===//
+// The statement
+//===--------------------------------------------------------------------===//
+struct BlockData : public ParserExtensionParseData {
+	//! As it was written: only to show, the compiler reads the tree
+	string body;
+	unique_ptr<PlBlock> block;
+
+	unique_ptr<ParserExtensionParseData> Copy() const override {
+		auto result = make_uniq<BlockData>();
+		result->body = body;
+		result->block = block->CopyBlock();
+		return std::move(result);
+	}
+	string ToString() const override {
+		return "DO " + SQLString::ToString(body);
+	}
+};
+
+ParserExtensionPlanResult PlanBlock(ParserExtensionInfo *, ClientContext &,
+                                    unique_ptr<ParserExtensionParseData> parse_data) {
+	auto &data = parse_data->Cast<BlockData>();
+	BuildPlPlan(std::move(data.block));
+	throw NotImplementedException("DO: the block is correct, but running it is not implemented yet");
+}
+
+unique_ptr<SQLStatement> MakeStatement(unique_ptr<BlockData> data) {
+	ParserExtension extension;
+	extension.plan_function = PlanBlock;
+	return make_uniq<ExtensionStatement>(std::move(extension), std::move(data));
+}
+
+optional_ptr<BlockData> GetBlockData(SQLStatement &statement) {
+	if (statement.type != StatementType::EXTENSION_STATEMENT) {
+		return nullptr;
+	}
+	auto &extension_statement = statement.Cast<ExtensionStatement>();
+	if (extension_statement.extension.plan_function != PlanBlock || !extension_statement.parse_data) {
+		return nullptr;
+	}
+	return extension_statement.parse_data->Cast<BlockData>();
+}
+
+//===--------------------------------------------------------------------===//
+// Parse results of the rules below -> the tree
+//===--------------------------------------------------------------------===//
+class TreeBuilder {
+public:
+	explicit TreeBuilder(PEGTransformer &transformer) : transformer(transformer) {
+	}
+
+	// PlBlock <- PlLabel? PlDeclare? 'BEGIN' PlStatement* 'END'
+	unique_ptr<PlBlock> Block(ParseResult &parse_result) {
+		auto &list = parse_result.Cast<ListParseResult>();
+		auto result = make_uniq<PlBlock>(parse_result.GetLocation());
+		result->label = Label(list.GetChild(0));
+		auto &declare = list.Child<OptionalParseResult>(1);
+		if (declare.HasResult()) {
+			// PlDeclare <- 'DECLARE' PlVariable+
+			auto &variables = declare.GetResult().Cast<ListParseResult>().Child<RepeatParseResult>(1);
+			for (auto &variable : variables.GetChildren()) {
+				result->variables.push_back(Variable(variable.get()));
+			}
+		}
+		result->statements = Statements(list.GetChild(3));
+		return result;
+	}
+
+private:
+	// PlLabel <- '<<' ColId '>>'
+	Identifier Label(ParseResult &parse_result) {
+		auto &label = parse_result.Cast<OptionalParseResult>();
+		return label.HasResult() ? Name(label.GetResult().Cast<ListParseResult>().GetChild(1)) : Identifier();
+	}
+
+	// PlVariable <- ColId Type PlValue? ';'
+	PlVariable Variable(ParseResult &parse_result) {
+		auto &list = parse_result.Cast<ListParseResult>();
+		PlVariable result;
+		result.name = Name(list.GetChild(0));
+		result.location = parse_result.GetLocation();
+		result.type = transformer.Transform<LogicalType>(list.GetChild(1));
+		auto &value = list.Child<OptionalParseResult>(2);
+		if (value.HasResult()) {
+			// PlValue <- ':=' Expression
+			result.value = Expression(value.GetResult().Cast<ListParseResult>().GetChild(1));
+		}
+		return result;
+	}
+
+	pl_statements_t Statements(ParseResult &parse_result) {
+		// a statement may hold statements: the limit is that of nested expressions
+		auto stack = transformer.StackCheck();
+		pl_statements_t result;
+		auto &statements = parse_result.Cast<OptionalParseResult>();
+		if (statements.HasResult()) {
+			for (auto &statement : statements.GetResult().Cast<RepeatParseResult>().GetChildren()) {
+				result.push_back(Statement(statement.get()));
+			}
+		}
+		return result;
+	}
+
+	unique_ptr<PlNode> Statement(ParseResult &choice) {
+		auto &parse_result = choice.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+		auto &list = parse_result.Cast<ListParseResult>();
+		auto location = parse_result.GetLocation();
+		auto rule = [&](const char *name) {
+			return StringUtil::CIEquals(parse_result.Name(), name);
+		};
+		if (rule("PlInnerBlock")) {
+			return Block(list.GetChild(0));
+		}
+		if (rule("PlTransaction")) {
+			throw ParserException(location,
+			                      "a block runs in the transaction of its caller, it cannot begin or end one");
+		}
+		if (rule("PlIf")) {
+			return If(list, location);
+		}
+		if (rule("PlLoop") || rule("PlWhile") || rule("PlFor") || rule("PlForRow")) {
+			return Loop(list, location);
+		}
+		if (rule("PlExit") || rule("PlContinue") || rule("PlReturn")) {
+			return Exit(list, location);
+		}
+		if (rule("PlRaise")) {
+			return Raise(list, location);
+		}
+		if (rule("PlAssignQuery") || rule("PlAssignRow") || rule("PlAssignExpression")) {
+			return Assign(list, location);
+		}
+		// PlSql <- Statement ';'
+		auto result = make_uniq<PlSql>(location);
+		result->statement = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(0));
+		transformer.PivotEntryCheck("block");
+		CheckAllowed(*result->statement, location);
+		return std::move(result);
+	}
+
+	// PlIf <- 'IF' Expression 'THEN' PlStatement* PlElsif* PlElse? 'END' 'IF' ';'
+	unique_ptr<PlNode> If(ListParseResult &list, QueryLocation location) {
+		auto result = make_uniq<PlIf>(location);
+		result->branches.push_back({Expression(list.GetChild(1)), Statements(list.GetChild(3))});
+		auto &elsifs = list.Child<OptionalParseResult>(4);
+		if (elsifs.HasResult()) {
+			for (auto &elsif : elsifs.GetResult().Cast<RepeatParseResult>().GetChildren()) {
+				// PlElsif <- 'ELSIF' Expression 'THEN' PlStatement*
+				auto &parts = elsif.get().Cast<ListParseResult>();
+				result->branches.push_back({Expression(parts.GetChild(1)), Statements(parts.GetChild(3))});
+			}
+		}
+		auto &otherwise = list.Child<OptionalParseResult>(5);
+		if (otherwise.HasResult()) {
+			// PlElse <- 'ELSE' PlStatement*
+			result->branches.push_back(
+			    {nullptr, Statements(otherwise.GetResult().Cast<ListParseResult>().GetChild(1))});
+		}
+		return std::move(result);
+	}
+
+	unique_ptr<PlNode> Loop(ListParseResult &list, QueryLocation location) {
+		auto result = make_uniq<PlLoop>(location);
+		result->label = Label(list.GetChild(0));
+		idx_t body = 2;
+		if (StringUtil::CIEquals(list.Name(), "PlWhile")) {
+			// PlWhile <- PlLabel? 'WHILE' Expression 'LOOP' PlStatement* 'END' 'LOOP' ';'
+			result->condition = Expression(list.GetChild(2));
+			body = 4;
+		} else if (!StringUtil::CIEquals(list.Name(), "PlLoop")) {
+			// PlFor <- PlLabel? 'FOR' ColId 'IN' SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'
+			result->by_column = StringUtil::CIEquals(list.Name(), "PlForRow");
+			result->targets = Names(list.GetChild(2), result->by_column);
+			result->query = Query(list.GetChild(4));
+			body = 6;
+		}
+		result->statements = Statements(list.GetChild(body));
+		return std::move(result);
+	}
+
+	unique_ptr<PlNode> Exit(ListParseResult &list, QueryLocation location) {
+		if (StringUtil::CIEquals(list.Name(), "PlReturn")) {
+			return make_uniq<PlExit>(location, PlExitKind::RETURN);
+		}
+		// PlExit <- 'EXIT' ColId? PlWhen? ';'
+		auto kind = StringUtil::CIEquals(list.Name(), "PlExit") ? PlExitKind::EXIT : PlExitKind::CONTINUE;
+		auto result = make_uniq<PlExit>(location, kind);
+		auto &label = list.Child<OptionalParseResult>(1);
+		if (label.HasResult()) {
+			result->label = Name(label.GetResult());
+		}
+		auto &when = list.Child<OptionalParseResult>(2);
+		if (when.HasResult()) {
+			// PlWhen <- 'WHEN' Expression
+			result->condition = Expression(when.GetResult().Cast<ListParseResult>().GetChild(1));
+		}
+		return std::move(result);
+	}
+
+	// PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'
+	unique_ptr<PlNode> Raise(ListParseResult &list, QueryLocation location) {
+		auto result = make_uniq<PlRaise>(location);
+		result->format = transformer.Transform<string>(list.GetChild(2));
+		auto &values = list.Child<OptionalParseResult>(3);
+		if (values.HasResult()) {
+			for (auto &value : values.GetResult().Cast<RepeatParseResult>().GetChildren()) {
+				// PlRaiseValue <- ',' Expression
+				result->values.push_back(Expression(value.get().Cast<ListParseResult>().GetChild(1)));
+			}
+		}
+		return std::move(result);
+	}
+
+	unique_ptr<PlNode> Assign(ListParseResult &list, QueryLocation location) {
+		auto result = make_uniq<PlAssign>(location);
+		result->targets = Names(list.GetChild(0), StringUtil::CIEquals(list.Name(), "PlAssignRow"));
+		if (StringUtil::CIEquals(list.Name(), "PlAssignExpression")) {
+			result->expression = Expression(list.GetChild(2));
+		} else {
+			result->query = Query(list.GetChild(2));
+		}
+		return std::move(result);
+	}
+
+	Identifier Name(ParseResult &parse_result) {
+		return transformer.Transform<Identifier>(parse_result);
+	}
+
+	vector<Identifier> Names(ParseResult &parse_result, bool brackets) {
+		vector<Identifier> result;
+		if (!brackets) {
+			result.push_back(Name(parse_result));
+			return result;
+		}
+		auto &names = PEGTransformerFactory::ExtractResultFromParens(parse_result);
+		for (auto &name : PEGTransformerFactory::ExtractParseResultsFromList(names)) {
+			result.push_back(Name(name.get()));
+		}
+		return result;
+	}
+
+	unique_ptr<ParsedExpression> Expression(ParseResult &parse_result) {
+		auto result = transformer.Transform<unique_ptr<ParsedExpression>>(parse_result);
+		transformer.PivotEntryCheck("block");
+		return result;
+	}
+
+	unique_ptr<SQLStatement> Query(ParseResult &parse_result) {
+		auto result = transformer.Transform<unique_ptr<SQLStatement>>(parse_result);
+		transformer.PivotEntryCheck("block");
+		return result;
+	}
+
+	//! Lists what is allowed: a kind of statement DuckDB adds later is refused until someone looks at it
+	static void CheckAllowed(const SQLStatement &statement, QueryLocation location) {
+		switch (statement.type) {
+		case StatementType::SELECT_STATEMENT:
+		case StatementType::INSERT_STATEMENT:
+		case StatementType::UPDATE_STATEMENT:
+		case StatementType::DELETE_STATEMENT:
+		case StatementType::MERGE_INTO_STATEMENT:
+		case StatementType::COPY_STATEMENT:
+		case StatementType::CREATE_STATEMENT:
+		case StatementType::ALTER_STATEMENT:
+			return;
+		case StatementType::DROP_STATEMENT:
+			if (statement.Cast<DropStatement>().info->type == CatalogType::PREPARED_STATEMENT) {
+				throw ParserException(location, "DEALLOCATE is not allowed in a block");
+			}
+			return;
+		case StatementType::MULTI_STATEMENT:
+			// DuckDB splits some statements, as ALTER TABLE .. ADD COLUMN with a computed default
+			for (auto &part : statement.Cast<MultiStatement>().statements) {
+				CheckAllowed(*part, location);
+			}
+			return;
+		case StatementType::EXTENSION_STATEMENT:
+			throw ParserException(location, "DO and statements of other extensions are not allowed in a block");
+		default: {
+			auto name = StringUtil::Replace(StatementTypeToString(statement.type), "_STATEMENT", "");
+			throw ParserException(location, "%s is not allowed in a block", StringUtil::Replace(name, "_", " "));
+		}
+		}
+	}
+
+	PEGTransformer &transformer;
+};
+
+arena_ptr<TransformResultValue> FinalizeBlock(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto data = make_uniq<BlockData>();
+	data->block = TreeBuilder(transformer).Block(parse_result);
+	if (!transformer.named_parameter_map.empty()) {
+		throw ParserException("a block takes no parameters: declare a variable instead of $%s",
+		                      transformer.named_parameter_map.begin()->first.GetIdentifierName());
+	}
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(MakeStatement(std::move(data)));
+}
+
+arena_ptr<TransformProcess> StartBlock(PEGTransformer &transformer, ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeBlock);
+}
+
+//! Reads the text of a body: DuckDB's parser with the rules of the language on top. An error names the line of the body
+unique_ptr<PlBlock> ParsePlBody(ClientContext &context, const ParserOptions &options, const string &body) {
+	auto body_options = options;
+	// other parser extensions get whole statements, never a body
+	body_options.extensions = nullptr;
+	body_options.context = context;
+	// the grammars of the connection hold in the body too; DuckDB compiles each list of names once
+	auto names = ClientConfig::GetConfig(context).active_grammar_extensions;
+	names.push_back(BODY_GRAMMAR);
+	body_options.compiled_grammar = CompiledGrammar::Create(context, names);
+	try {
+		Parser parser(body_options);
+		parser.ParseQuery(body);
+		if (parser.statements.size() != 1) {
+			throw ParserException("expected one block: [DECLARE ..] BEGIN .. END");
+		}
+		auto data = GetBlockData(*parser.statements[0]);
+		if (!data) {
+			throw InternalException("plducksql: the body is not a block");
+		}
+		CheckPlTree(*data->block);
+		return std::move(data->block);
+	} catch (std::exception &ex) {
+		// the place is in the text of the body, not in that of the statement around it
+		ErrorData error(ex);
+		error.AddErrorLocation(body);
+		error.Throw();
+	}
+}
+
+// PlDo <- 'DO' StringLiteral
+arena_ptr<TransformResultValue> FinalizeDo(PEGTransformer &transformer, ParseResult &parse_result) {
+	if (!transformer.options.context) {
+		throw ParserException("DO is read only on a connection");
+	}
+	auto &literal = parse_result.Cast<ListParseResult>().GetChild(1);
+	if (literal.Cast<StringLiteralParseResult>().string_type != SpecialStringCharacter::STANDARD) {
+		throw ParserException("DO takes a plain string: $$ .. $$ or ' .. '");
+	}
+	auto data = make_uniq<BlockData>();
+	data->body = transformer.Transform<string>(literal);
+	data->block = ParsePlBody(*transformer.options.context, transformer.options, data->body);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(MakeStatement(std::move(data)));
+}
+
+arena_ptr<TransformProcess> StartDo(PEGTransformer &transformer, ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeDo);
+}
+
+//===--------------------------------------------------------------------===//
+// The grammars
+//===--------------------------------------------------------------------===//
+class DoGrammar : public GrammarExtension {
+public:
+	DoGrammar() : GrammarExtension(GRAMMAR, "DO $$ .. $$: a block of statements") {
+	}
+
+	vector<GrammarChange> GetChanges() const override {
+		return {GrammarChange::AddRule("PlDo <- 'DO' StringLiteral", StartDo),
+		        GrammarChange::PrependChoice("Statement", "PlDo")};
+	}
+};
+
+//! The end of each statement is in its rule: a rule that stops halfway gives way to the next one
+constexpr const char *STATEMENT_RULE =
+    "PlStatement <- PlTransaction / PlInnerBlock / PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
+    "PlReturn / PlRaise / PlAssignQuery / PlAssignRow / PlAssignExpression / PlSql";
+
+//! The rules of the language. Names, types, expressions, queries and statements are DuckDB's own rules
+constexpr const char *BODY_RULES[] = {
+    "PlLabel <- '<<' ColId '>>'",
+    "PlDeclare <- 'DECLARE' PlVariable+",
+    "PlVariable <- ColId Type PlValue? ';'",
+    "PlValue <- ':=' Expression",
+    "PlInnerBlock <- PlBlock ';'",
+    "PlTransaction <- PlTransactionWords ';'",
+    "PlTransactionWords <- BeginTransaction / RollbackTransaction / PlCommit",
+    "PlCommit <- 'COMMIT' Transaction?",
+    "PlIf <- 'IF' Expression 'THEN' PlStatement* PlElsif* PlElse? 'END' 'IF' ';'",
+    "PlElsif <- 'ELSIF' Expression 'THEN' PlStatement*",
+    "PlElse <- 'ELSE' PlStatement*",
+    "PlLoop <- PlLabel? 'LOOP' PlStatement* 'END' 'LOOP' ';'",
+    "PlWhile <- PlLabel? 'WHILE' Expression 'LOOP' PlStatement* 'END' 'LOOP' ';'",
+    "PlFor <- PlLabel? 'FOR' ColId 'IN' SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'",
+    "PlForRow <- PlLabel? 'FOR' Parens(List(ColId)) 'IN' SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'",
+    "PlExit <- 'EXIT' ColId? PlWhen? ';'",
+    "PlContinue <- 'CONTINUE' ColId? PlWhen? ';'",
+    "PlWhen <- 'WHEN' Expression",
+    "PlReturn <- 'RETURN' ';'",
+    "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'",
+    "PlRaiseValue <- ',' Expression",
+    "PlAssignQuery <- ColId ':=' SelectStatement ';'",
+    "PlAssignRow <- Parens(List(ColId)) ':=' SelectStatement ';'",
+    "PlAssignExpression <- ColId ':=' Expression ';'",
+    "PlSql <- Statement ';'",
+};
+
+class BodyGrammar : public GrammarExtension {
+public:
+	BodyGrammar() : GrammarExtension(BODY_GRAMMAR, "The body of a block. Internal: not for a connection") {
+	}
+
+	vector<GrammarChange> GetChanges() const override {
+		vector<GrammarChange> changes;
+		changes.push_back(GrammarChange::AddRule(STATEMENT_RULE));
+		for (auto &rule : BODY_RULES) {
+			changes.push_back(GrammarChange::AddRule(rule));
+		}
+		changes.push_back(
+		    GrammarChange::AddRule("PlBlock <- PlLabel? PlDeclare? 'BEGIN' PlStatement* 'END'", StartBlock));
+		changes.push_back(GrammarChange::ReplaceRule("TopLevelStatement <- PlBlock? (';'+ / EndOfInput)"));
+		// END closes a block here, DuckDB reads it as COMMIT
+		changes.push_back(GrammarChange::RemoveChoice("Statement", [](const PEGExpression &choice) {
+			return choice.type == PEGExpression::Type::REFERENCE && choice.text == "TransactionStatement";
+		}));
+		// a column or an alias of these names would swallow the word that follows a query or an expression
+		for (auto &keyword_list : {"UnreservedKeyword", "BareLabelKeyword"}) {
+			changes.push_back(GrammarChange::RemoveChoice(keyword_list, [](const PEGExpression &choice) {
+				return choice.type == PEGExpression::Type::LITERAL &&
+				       StringUtil::CIEquals(choice.text.GetString(), "BEGIN");
+			}));
+		}
+		changes.push_back(GrammarChange::AddChoice("ReservedKeyword", "'BEGIN'"));
+		changes.push_back(GrammarChange::AddChoice("ReservedKeyword", "'LOOP'"));
+		return changes;
+	}
+};
+
+bool IsGrammarActive(ClientContext &context) {
+	for (auto &name : ClientConfig::GetConfig(context).active_grammar_extensions) {
+		if (StringUtil::CIEquals(name, GRAMMAR)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! DuckDB keeps the list of grammars in use for each connection. Those of others stay
+void ActivateGrammar(ClientContext &context) {
+	if (IsGrammarActive(context)) {
+		return;
+	}
+	auto &config = ClientConfig::GetConfig(context);
+	auto names = config.active_grammar_extensions;
+	names.push_back(GRAMMAR);
+	config.cached_grammar = CompiledGrammar::Create(context, names);
+	config.active_grammar_extensions = std::move(names);
+}
+
+class GrammarCallback : public ExtensionCallback {
+public:
+	void OnConnectionOpened(ClientContext &context) override {
+		ActivateGrammar(context);
+	}
+};
+
+} // namespace
+
+optional_ptr<PlBlock> GetPlBlock(SQLStatement &statement) {
+	auto data = GetBlockData(statement);
+	return data ? data->block.get() : nullptr;
+}
+
+unique_ptr<PlBlock> ParsePlBlock(ClientContext &context, const string &body) {
+	if (!IsGrammarActive(context)) {
+		throw BinderException("the grammar of plducksql is switched off on this connection: CALL "
+		                      "add_grammar_extension('%s')",
+		                      GRAMMAR);
+	}
+	// the parser takes the settings and the grammars of the connection
+	Parser parser(context);
+	parser.ParseQuery("DO " + SQLString::ToString(body));
+	auto data = parser.statements.size() == 1 ? GetBlockData(*parser.statements[0]) : nullptr;
+	if (!data) {
+		throw InternalException("plducksql: DO did not give a block");
+	}
+	return std::move(data->block);
+}
+
+void RegisterPlGrammar(ExtensionLoader &loader) {
+	auto &db = loader.GetDatabaseInstance();
+	GrammarExtension::Register(db, make_shared_ptr<DoGrammar>());
+	GrammarExtension::Register(db, make_shared_ptr<BodyGrammar>());
+	ExtensionCallback::Register(DBConfig::GetConfig(db), make_shared_ptr<GrammarCallback>());
+	// a connection that parses on another thread at this very moment is not guarded: DuckDB has no lock for its
+	// settings that an extension can take
+	for (auto &context : ConnectionManager::Get(db).GetConnectionList()) {
+		ActivateGrammar(*context);
+	}
+}
+
+} // namespace duckdb

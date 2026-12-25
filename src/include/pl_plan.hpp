@@ -1,0 +1,44 @@
+#pragma once
+
+#include "pl_tree.hpp"
+
+namespace duckdb {
+
+enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE };
+
+//! A step of the procedure plan: control flow is ours, a RUN holds a query for DuckDB to plan
+struct PlPlanNode {
+	explicit PlPlanNode(PlPlanType type) : type(type) {
+	}
+
+	PlPlanType type;
+	//! BLOCK, LOOP: their own label; EXIT: where to
+	Identifier label;
+	PlExitKind exit_kind = PlExitKind::EXIT;
+	//! ASSIGN, LOOP over a query: the variables
+	vector<Identifier> targets;
+	bool by_column = false;
+	//! ASSIGN of a declaration: the type of the variable
+	optional<LogicalType> declared_type;
+	//! BLOCK in an IF: the last branch, without a condition
+	bool is_else = false;
+	//! ASSIGN: the value, without it the child RUN gives it; BLOCK in an IF, LOOP, EXIT: the condition
+	unique_ptr<ParsedExpression> expression;
+	//! RAISE
+	string format;
+	vector<unique_ptr<ParsedExpression>> values;
+	//! RUN
+	unique_ptr<SQLStatement> statement;
+	//! IF: a BLOCK for each branch. LOOP over a query: its RUN, then the body
+	vector<unique_ptr<PlPlanNode>> children;
+
+public:
+	string TypeName() const;
+	//! What the node does, without its children
+	string ToString() const;
+};
+
+//! Takes the leaves out of the tree
+unique_ptr<PlPlanNode> BuildPlPlan(unique_ptr<PlBlock> block);
+
+} // namespace duckdb

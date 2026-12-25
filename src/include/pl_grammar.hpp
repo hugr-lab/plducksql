@@ -1,0 +1,19 @@
+#pragma once
+
+#include "pl_tree.hpp"
+
+namespace duckdb {
+
+class ExtensionLoader;
+class ClientContext;
+
+//! The tree of a body, read as DO would read it on this connection
+unique_ptr<PlBlock> ParsePlBlock(ClientContext &context, const string &body);
+
+//! The tree of a parsed DO, or nullptr for any other statement
+optional_ptr<PlBlock> GetPlBlock(SQLStatement &statement);
+
+//! Makes DO a statement of every connection, open or to come
+void RegisterPlGrammar(ExtensionLoader &loader);
+
+} // namespace duckdb
