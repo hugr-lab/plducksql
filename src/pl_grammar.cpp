@@ -1,6 +1,7 @@
 #include "pl_grammar.hpp"
 
 #include "pl_connection.hpp"
+#include "pl_error.hpp"
 #include "pl_executor.hpp"
 #include "pl_function.hpp"
 #include "pl_plan.hpp"
@@ -207,7 +208,7 @@ public:
 	explicit TreeBuilder(PEGTransformer &transformer) : transformer(transformer) {
 	}
 
-	// PlBlock <- PlLabel? PlDeclare? 'BEGIN' PlStatement* 'END'
+	// PlBlock <- PlLabel? PlDeclare? 'BEGIN' PlStatement* PlException? 'END'
 	unique_ptr<PlBlock> Block(ParseResult &parse_result) {
 		auto &list = parse_result.Cast<ListParseResult>();
 		auto result = make_uniq<PlBlock>(parse_result.GetLocation());
@@ -221,6 +222,14 @@ public:
 			}
 		}
 		result->statements = Statements(list.GetChild(3));
+		auto &exception = list.Child<OptionalParseResult>(4);
+		if (exception.HasResult()) {
+			// PlException <- 'EXCEPTION' PlHandler+
+			auto &handlers = exception.GetResult().Cast<ListParseResult>().Child<RepeatParseResult>(1);
+			for (auto &handler : handlers.GetChildren()) {
+				result->handlers.push_back(Handler(handler.get()));
+			}
+		}
 		return result;
 	}
 
@@ -229,6 +238,47 @@ private:
 	Identifier Label(ParseResult &parse_result) {
 		auto &label = parse_result.Cast<OptionalParseResult>();
 		return label.HasResult() ? Name(label.GetResult().Cast<ListParseResult>().GetChild(1)) : Identifier();
+	}
+
+	// PlHandler <- 'WHEN' PlCondition PlOrCondition* 'THEN' PlStatement*
+	PlHandler Handler(ParseResult &parse_result) {
+		auto &list = parse_result.Cast<ListParseResult>();
+		PlHandler result;
+		result.location = parse_result.GetLocation();
+		result.conditions.push_back(Condition(list.GetChild(1)));
+		auto &others = list.Child<OptionalParseResult>(2);
+		if (others.HasResult()) {
+			for (auto &other : others.GetResult().Cast<RepeatParseResult>().GetChildren()) {
+				// PlOrCondition <- 'OR' PlCondition
+				result.conditions.push_back(Condition(other.get().Cast<ListParseResult>().GetChild(1)));
+			}
+		}
+		result.statements = Statements(list.GetChild(4));
+		return result;
+	}
+
+	// PlCondition <- PlStateCondition / ColId
+	string Condition(ParseResult &choice) {
+		auto &condition = choice.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+		string name;
+		if (StringUtil::CIEquals(condition.Name(), "PlStateCondition")) {
+			// PlStateCondition <- 'SQLSTATE' StringLiteral
+			name = transformer.Transform<string>(condition.Cast<ListParseResult>().GetChild(1));
+			if (name.size() != 5) {
+				throw ParserException(condition.GetLocation(),
+				                      "a SQLSTATE has five digits or capital letters, not '%s'", name);
+			}
+		} else {
+			name = Name(condition).GetIdentifierName();
+			if (StringUtil::CIEquals(name, PL_OTHERS)) {
+				return PL_OTHERS;
+			}
+		}
+		auto state = FindSqlState(name);
+		if (state.empty()) {
+			throw ParserException(condition.GetLocation(), "there is no kind of error \"%s\"", name);
+		}
+		return state;
 	}
 
 	// PlVariable <- PlSharedVariable / PlTableVariable / PlValueVariable
@@ -325,6 +375,12 @@ private:
 			auto call = Call(statement->Cast<CallStatement>(), location);
 			call->Cast<PlCall>().returns_rows = true;
 			return call;
+		}
+		if (rule("PlRaiseAgain")) {
+			// PlRaiseAgain <- 'RAISE' ';'
+			auto result = make_uniq<PlRaise>(location);
+			result->is_again = true;
+			return std::move(result);
 		}
 		if (rule("PlRaise")) {
 			return Raise(list, location);
@@ -431,7 +487,7 @@ private:
 		return std::move(result);
 	}
 
-	// PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'
+	// PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* PlRaiseCode? ';'
 	unique_ptr<PlNode> Raise(ListParseResult &list, QueryLocation location) {
 		auto result = make_uniq<PlRaise>(location);
 		result->format = transformer.Transform<string>(list.GetChild(2));
@@ -441,6 +497,11 @@ private:
 				// PlRaiseValue <- ',' Expression
 				result->values.push_back(Expression(value.get().Cast<ListParseResult>().GetChild(1)));
 			}
+		}
+		auto &code = list.Child<OptionalParseResult>(4);
+		if (code.HasResult()) {
+			// PlRaiseCode <- 'USING' 'ERRCODE' '=' Expression
+			result->code = Expression(code.GetResult().Cast<ListParseResult>().GetChild(3));
 		}
 		return std::move(result);
 	}
@@ -796,7 +857,8 @@ public:
 //! The end of each statement is in its rule: a rule that stops halfway gives way to the next one
 constexpr const char *STATEMENT_RULE =
     "PlStatement <- PlTransaction / PlInnerBlock / PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
-    "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaise / PlAssignCall / PlAssignQuery / PlAssignRow / "
+    "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaiseAgain / PlRaise / PlAssignCall / PlAssignQuery / "
+    "PlAssignRow / "
     "PlAssignExpression / PlSql";
 
 //! The rules of the language. Names, types, expressions, queries and statements are DuckDB's own rules
@@ -813,6 +875,11 @@ constexpr const char *BODY_RULES[] = {
     "PlRecord <- 'RECORD'",
     "PlValue <- ':=' Expression",
     "PlInnerBlock <- PlBlock ';'",
+    "PlException <- 'EXCEPTION' PlHandler+",
+    "PlHandler <- 'WHEN' PlCondition PlOrCondition* 'THEN' PlStatement*",
+    "PlOrCondition <- 'OR' PlCondition",
+    "PlCondition <- PlStateCondition / ColId",
+    "PlStateCondition <- 'SQLSTATE' StringLiteral",
     "PlTransaction <- PlTransactionWords ';'",
     "PlTransactionWords <- BeginTransaction / RollbackTransaction / PlCommit",
     "PlCommit <- 'COMMIT' Transaction?",
@@ -833,7 +900,9 @@ constexpr const char *BODY_RULES[] = {
     "PlReturnQuery <- 'RETURN' 'QUERY' SelectStatement ';'",
     "PlReturnCall <- 'RETURN' 'QUERY' CallStatement ';'",
     "PlAssignCall <- ColId ':=' CallStatement ';'",
-    "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'",
+    "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* PlRaiseCode? ';'",
+    "PlRaiseCode <- 'USING' 'ERRCODE' '=' Expression",
+    "PlRaiseAgain <- 'RAISE' ';'",
     "PlRaiseValue <- ',' Expression",
     "PlAssignQuery <- ColId ':=' SelectStatement ';'",
     "PlAssignRow <- Parens(List(ColId)) ':=' SelectStatement ';'",
@@ -852,8 +921,8 @@ public:
 		for (auto &rule : BODY_RULES) {
 			changes.push_back(GrammarChange::AddRule(rule));
 		}
-		changes.push_back(
-		    GrammarChange::AddRule("PlBlock <- PlLabel? PlDeclare? 'BEGIN' PlStatement* 'END'", StartBlock));
+		changes.push_back(GrammarChange::AddRule(
+		    "PlBlock <- PlLabel? PlDeclare? 'BEGIN' PlStatement* PlException? 'END'", StartBlock));
 		changes.push_back(GrammarChange::ReplaceRule("TopLevelStatement <- PlBlock? (';'+ / EndOfInput)"));
 		// END closes a block here, DuckDB reads it as COMMIT
 		changes.push_back(GrammarChange::RemoveChoice("Statement", [](const PEGExpression &choice) {

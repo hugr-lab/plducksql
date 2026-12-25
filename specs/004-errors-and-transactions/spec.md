@@ -70,6 +70,7 @@ END;
 | --- | --- |
 | an expression, a condition, a cast, `RAISE` | runs |
 | a query that only reads, a call of a function | runs |
+| `COPY .. TO`: a file is no part of the transaction, half of it may stay | runs |
 | a write before it started: no such table or column, no right to it | runs |
 | a write that had started | **does not run**: the error leaves the transaction, and all of it is undone |
 | `CALL` | as for the step that failed inside |
@@ -87,6 +88,9 @@ END;
 - Names and `SQLSTATE` codes are PostgreSQL's; a code that ends in `000` stands for its class. A name that does not exist
   is an error of `CREATE`.
 - `sqlstate` and `sqlerrm` are variables of the handler, in queries too. A handler inside another has its own.
+- No variable may be called `sqlstate` or `sqlerrm`.
+- A table function whose `RETURN QUERY` fails under a handler gives none of the rows of that query. To know this, it
+  keeps them until the query has ended; without a handler they leave while it runs.
 - `RAISE;` in a handler throws the same error again. Anywhere else it is an error of `CREATE`.
 - `RAISE EXCEPTION 'no %', x USING ERRCODE = '50001'` gives a code; without one it is `P0001`. The code travels with the
   error through calls and through SQL.
@@ -140,7 +144,12 @@ the business of a driver above that connection, not of named transactions.
   that raises no error does no work for it.
 - **A batch.** One step serves up to 2048 calls, and one of them may fail. A step that fails under a handler is run again
   call by call, and each failed call goes to its own handler. Functions only read, so this is safe; `random()` is
-  computed again.
+  computed again. A query that fails for a batch runs call by call from then on: 20,000 calls of a function with one
+  query took 0.01 s without an error and 3.6 s when one call in 100 failed (one thread, Apple silicon).
+- The other prices, measured the same way: 5 million calls of a small body use 0.27 s of a processor without and 0.31 s
+  with a handler that never runs; an error that is raised and caught in a loop takes 12 µs.
+- **Whether a write had started** DuckDB does not say. After such an error the statement is planned once more, without
+  running it: the same error again means that nothing was written.
 - The step's error takes the called procedures off the stack with their open queries, and the mark "aborted" off the
   transaction, as is done today when a query cannot run for a batch.
 - `t` is an internal connection with a transaction of its own. It gets the caller's settings, cancellation and time
@@ -149,8 +158,9 @@ the business of a driver above that connection, not of named transactions.
 
 ### Steps
 
-1. `EXCEPTION WHEN`, `sqlstate`, `sqlerrm`, `RAISE;`, `USING ERRCODE`.
-2. `DECLARE t TRANSACTION`, `BEGIN`, `AT`, `COMMIT`, `ROLLBACK`, `USING`, `INTO`.
+1. **done** `EXCEPTION WHEN`, `sqlstate`, `sqlerrm`, `RAISE;`, `USING ERRCODE`.
+2. `DECLARE t TRANSACTION`, `BEGIN`, `AT`, `COMMIT`, `ROLLBACK`, `USING`, `INTO`. The error of a write that
+   no handler took names them as the way out.
 3. `TRANSACTION .. END TRANSACTION`, `RETRY`.
 
 ## Enforcement & security

@@ -1,0 +1,712 @@
+# name: test/sql/exception.test
+# description: spec 004, step 1 - EXCEPTION WHEN, SQLSTATE, SQLERRM and RAISE
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+require parquet
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE log (state VARCHAR, message VARCHAR);
+
+statement ok
+CREATE TABLE keys (i INT PRIMARY KEY, v INT NOT NULL CHECK (v < 100));
+
+statement ok
+CREATE TABLE src AS SELECT i, i % 7 AS k FROM range(20000) r(i);
+
+# --- the kinds of errors: each row of the table in pl_error.cpp that a statement can reach -------------------
+
+statement ok
+CREATE FUNCTION state_of(which INT) RETURNS VARCHAR AS $$
+DECLARE x INT; d DECIMAL(4, 1); t DATE;
+BEGIN
+  IF which = 0 THEN x := 1 // 0;
+  ELSIF which = 1 THEN x := 1 % 0;
+  ELSIF which = 2 THEN x := 'abc'::INT;
+  ELSIF which = 3 THEN x := 2147483647::INT + which;
+  ELSIF which = 4 THEN x := 3000000000;
+  ELSIF which = 5 THEN t := '2020-13-01'::DATE;
+  ELSIF which = 6 THEN x := SELECT i FROM nowhere;
+  ELSIF which = 7 THEN x := SELECT nothing FROM src;
+  ELSIF which = 8 THEN x := SELECT no_function(i) FROM src;
+  ELSIF which = 9 THEN x := SELECT i FROM src;
+  ELSIF which = 10 THEN x := 0 + (SELECT i FROM src);
+  ELSIF which = 11 THEN x := SELECT count(*) FROM read_parquet('/nowhere/a.parquet');
+  ELSIF which = 12 THEN RAISE EXCEPTION 'own';
+  ELSIF which = 13 THEN x := error('any');
+  END IF;
+  RETURN 'none';
+EXCEPTION WHEN OTHERS THEN RETURN sqlstate;
+END $$;
+
+foreach batch 0 2
+
+statement ok
+SET plducksql_batch_rows = ${batch};
+
+query II
+SELECT i, state_of(i::INT) FROM range(15) r(i) ORDER BY i;
+----
+0	22012
+1	22012
+2	22P02
+3	22003
+4	22003
+5	22003
+6	42P01
+7	42703
+8	42883
+9	P0003
+10	21000
+11	58030
+12	P0001
+13	22023
+14	none
+
+endloop
+
+statement ok
+RESET plducksql_batch_rows;
+
+# what writes: caught when the statement did not start
+statement ok
+DO $$ BEGIN INSERT INTO nowhere VALUES (1); EXCEPTION WHEN undefined_table THEN INSERT INTO log VALUES (sqlstate, 'insert'); END $$;
+
+statement ok
+DO $$ BEGIN UPDATE keys SET nothing = 1; EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES (left(sqlstate, 2), 'update'); END $$;
+
+statement ok
+DO $$ BEGIN INSERT INTO keys SELECT 1; EXCEPTION WHEN syntax_error_or_access_rule_violation THEN INSERT INTO log VALUES (left(sqlstate, 2), 'columns'); END $$;
+
+# a file is no part of the transaction
+statement ok
+DO $$ BEGIN COPY (SELECT 1) TO '/nowhere/x.csv'; EXCEPTION WHEN system_error THEN INSERT INTO log VALUES (sqlstate, 'copy'); END $$;
+
+query II
+FROM log ORDER BY message;
+----
+42	columns
+58030	copy
+42P01	insert
+42	update
+
+statement ok
+TRUNCATE log;
+
+# --- which handler -------------------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION which(code VARCHAR) RETURNS VARCHAR AS $$
+BEGIN
+  RAISE EXCEPTION 'code %, 100%%', code USING ERRCODE = code;
+EXCEPTION
+  WHEN unique_violation OR SQLSTATE '50001' THEN RETURN 'first: ' || sqlerrm;
+  WHEN integrity_constraint_violation THEN RETURN 'class: ' || sqlstate;
+  WHEN Others THEN RETURN 'others: ' || sqlstate;
+  WHEN division_by_zero THEN RETURN 'never';
+END $$;
+
+query I
+SELECT which(c) FROM (VALUES (1, '23505'), (2, '50001'), (3, '23502'), (4, 'check_violation'), (5, '23000'), (6, '22012')) t(i, c) ORDER BY i;
+----
+first: code 23505, 100%
+first: code 50001, 100%
+class: 23502
+class: 23514
+class: 23000
+others: 22012
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = 'zz'; END $$;
+----
+ERRCODE needs a SQLSTATE or the name of one, not 'zz'
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = NULL; END $$;
+----
+ERRCODE needs a SQLSTATE or the name of one, not ''
+
+# none fits
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'mine'; EXCEPTION WHEN division_by_zero THEN INSERT INTO log VALUES ('never', ''); END $$;
+----
+<REGEX>:.*Invalid Input Error: mine.*LINE 1.*
+
+# an error of DECLARE and one of a handler go to the block around
+statement ok
+DO $$ BEGIN
+  DECLARE x INT := 1 // 0; BEGIN EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES ('never', ''); END;
+EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES (sqlstate, 'declare'); END $$;
+
+statement ok
+DO $$ BEGIN
+  BEGIN RAISE EXCEPTION 'a'; EXCEPTION WHEN OTHERS THEN RAISE EXCEPTION 'b after %', sqlerrm USING ERRCODE = '50002'; END;
+EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES (sqlstate, sqlerrm); END $$;
+
+# a handler in a handler has its own error, and leaves the outer one alone
+statement error
+DO $$ BEGIN
+  RAISE EXCEPTION 'one';
+EXCEPTION WHEN OTHERS THEN
+  BEGIN RAISE EXCEPTION 'two'; EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES ('inner', sqlerrm); END;
+  INSERT INTO log VALUES ('outer', sqlerrm);
+  RAISE;
+END $$;
+----
+Invalid Input Error: one
+
+query II
+FROM log ORDER BY ALL;
+----
+22012	declare
+50002	b after a
+
+statement ok
+DO $$ BEGIN
+  BEGIN
+    RAISE EXCEPTION 'one' USING ERRCODE = '50003';
+  EXCEPTION WHEN OTHERS THEN
+    BEGIN RAISE EXCEPTION 'two'; EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES ('inner', sqlerrm); END;
+    INSERT INTO log VALUES ('outer', sqlerrm);
+    RAISE;
+  END;
+EXCEPTION WHEN SQLSTATE '50003' THEN INSERT INTO log VALUES (sqlstate, sqlerrm); END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+22012	declare
+50002	b after a
+50003	one
+inner	two
+outer	one
+
+statement ok
+TRUNCATE log;
+
+# --- what stays ----------------------------------------------------------------------------------------------
+
+# a complete write and the variables stay, the step that failed changed nothing
+statement ok
+DO $$ DECLARE x INT := 1; t TABLE (i BIGINT); n BIGINT; BEGIN
+  t := SELECT 5;
+  BEGIN
+    INSERT INTO keys VALUES (1, 1);
+    x := 2;
+    t := SELECT CASE WHEN i = 5000 THEN error('stop')::INT ELSE i END FROM range(6000) r(i);
+    x := 3;
+  EXCEPTION WHEN OTHERS THEN
+    n := SELECT sum(i) FROM t;
+    INSERT INTO log VALUES (x, n);
+  END;
+END $$;
+
+query II
+FROM log;
+----
+2	5
+
+query I
+SELECT count(*) FROM keys;
+----
+1
+
+statement ok
+TRUNCATE log;
+
+# a failed read in a transaction of the client: what was written before is committed
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO keys VALUES (2, 2);
+
+statement ok
+DO $$ DECLARE x INT; BEGIN x := SELECT error('read') FROM src; EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES ('r', sqlerrm); END $$;
+
+query I
+SELECT count(*) FROM keys;
+----
+2
+
+statement ok
+COMMIT;
+
+query III
+SELECT (SELECT count(*) FROM keys), * FROM log;
+----
+2	r	read
+
+statement ok
+TRUNCATE log;
+
+# --- a write that failed while it ran ------------------------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE fails_to_write(which INT) AS $$ BEGIN
+  IF which = 0 THEN INSERT INTO keys VALUES (3, 1), (2, 1);
+  ELSIF which = 1 THEN INSERT INTO keys VALUES (3, 200);
+  ELSIF which = 2 THEN INSERT INTO keys SELECT i + 10, CASE WHEN i = 299999 THEN error('stop')::INT ELSE 1 END FROM range(300000) r(i);
+  ELSIF which = 3 THEN UPDATE keys SET v = 50 // (i - 2);
+  ELSIF which = 4 THEN DELETE FROM keys WHERE 1 // (i - 2) = 0;
+  ELSIF which = 5 THEN CREATE TABLE made AS SELECT 1 // (i - 5000) AS i FROM range(6000) r(i);
+  ELSIF which = 6 THEN CREATE TABLE keys (i INT);
+  END IF;
+EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES ('never', ''); END $$;
+
+foreach which 0 1 2 3 4 5 6
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO log VALUES ('before', '');
+
+statement error
+CALL fails_to_write(${which});
+----
+The EXCEPTION around it did not run: a write that fails halfway
+
+statement error
+SELECT 1;
+----
+Current transaction is aborted
+
+# DuckDB makes a rollback of it
+statement ok
+COMMIT;
+
+query III
+SELECT (SELECT count(*) FROM keys), (SELECT sum(v) FROM keys), (SELECT count(*) FROM log);
+----
+2	3	0
+
+endloop
+
+# told once, through all handlers around it
+statement ok
+CREATE PROCEDURE writes() AS $$ BEGIN INSERT INTO keys VALUES (4, 4); INSERT INTO keys VALUES (1, 1); EXCEPTION WHEN OTHERS THEN RAISE; END $$;
+
+statement ok
+CREATE PROCEDURE around() AS $$ BEGIN CALL writes(); EXCEPTION WHEN OTHERS THEN INSERT INTO log VALUES ('never', ''); END $$;
+
+statement error
+CALL around();
+----
+<!REGEX>:.*did not run.*did not run.*
+
+# without a handler that fits the error is as it was
+statement error
+DO $$ BEGIN INSERT INTO keys VALUES (1, 1); EXCEPTION WHEN division_by_zero THEN END $$;
+----
+<!REGEX>:.*did not run.*
+
+query II
+SELECT (SELECT count(*) FROM keys), (SELECT count(*) FROM log);
+----
+2	0
+
+# --- loops ---------------------------------------------------------------------------------------------------
+
+# a query over a table runs along with the loop, and goes on after each error
+statement ok
+DO $$ DECLARE bad BIGINT := 0; good BIGINT := 0; x BIGINT; BEGIN
+  FOR (i, k) IN SELECT i, k FROM src ORDER BY i LOOP
+    EXIT WHEN i = 5000;
+    BEGIN
+      x := 10 // k;
+      good := good + 1;
+    EXCEPTION WHEN division_by_zero THEN
+      bad := bad + 1;
+      IF bad % 100 = 0 THEN INSERT INTO log VALUES ('bad', i); END IF;
+    END;
+  END LOOP;
+  INSERT INTO log VALUES (good, bad);
+END $$;
+
+query II
+SELECT count(*) FILTER (state = 'bad'), max(state || ' ' || message) FILTER (state <> 'bad') FROM log;
+----
+7	4285 715
+
+statement ok
+TRUNCATE log;
+
+# an error leaves two loops with open queries, many times
+statement ok
+DO $$ DECLARE n BIGINT := 0; BEGIN
+  FOR a IN FROM range(300) LOOP
+    BEGIN
+      FOR b IN SELECT i FROM src LOOP
+        FOR c IN SELECT i FROM src LOOP
+          n := n + 1;
+          IF c = 2 THEN RAISE EXCEPTION 'out'; END IF;
+        END LOOP;
+      END LOOP;
+    EXCEPTION WHEN raise_exception THEN n := n + 1000; END;
+  END LOOP;
+  INSERT INTO log VALUES ('n', n);
+END $$;
+
+query II
+FROM log;
+----
+n	300900
+
+statement ok
+TRUNCATE log;
+
+# EXIT, CONTINUE and RETURN leave a handler
+statement ok
+CREATE FUNCTION tries(x INT) RETURNS INT AS $$ DECLARE c INT := 0; BEGIN
+  LOOP
+    BEGIN
+      c := c + 1;
+      IF c < x THEN RAISE EXCEPTION 'again'; END IF;
+      EXIT;
+    EXCEPTION WHEN OTHERS THEN
+      IF c > 4 THEN RETURN -c; END IF;
+      CONTINUE;
+    END;
+  END LOOP;
+  RETURN c;
+END $$;
+
+query I
+SELECT list(tries(i::INT) ORDER BY i) FROM range(9) r(i);
+----
+[1, 1, 2, 3, 4, 5, -5, -5, -5]
+
+# one bad file does not stop the others
+statement ok
+COPY (SELECT 1 AS a UNION ALL SELECT 2) TO '{TEST_DIR}/exception_good.csv';
+
+statement ok
+COPY (SELECT '1' AS a UNION ALL SELECT 'x') TO '{TEST_DIR}/exception_bad.csv';
+
+statement ok
+DO $$ DECLARE x TABLE (a INT); n BIGINT; BEGIN
+  FOR f IN SELECT unnest(['good', 'bad', 'none', 'good']) LOOP
+    BEGIN
+      x := SELECT a::INT FROM read_csv('{TEST_DIR}/exception_' || f || '.csv', all_varchar := true);
+      n := (SELECT count(*) FROM x);
+      INSERT INTO log VALUES (f, n);
+    EXCEPTION WHEN invalid_text_representation OR io_error THEN
+      INSERT INTO log VALUES (f, sqlstate);
+    END;
+  END LOOP;
+END $$;
+
+query II
+FROM log ORDER BY ALL;
+----
+bad	22P02
+good	2
+good	2
+none	58030
+
+statement ok
+TRUNCATE log;
+
+# --- a batch: each call has its own error ---------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION divides(x BIGINT) RETURNS VARCHAR AS $$ DECLARE y BIGINT := 7; BEGIN
+  y := 100 // (x % 5);
+  IF x % 5 = 1 THEN RAISE EXCEPTION 'raised %', x; END IF;
+  RETURN 'ok ' || y;
+EXCEPTION
+  WHEN division_by_zero THEN RETURN 'zero ' || y;
+  WHEN OTHERS THEN RETURN sqlerrm || ' ' || y;
+END $$;
+
+statement ok
+CREATE FUNCTION looks(x BIGINT) RETURNS BIGINT AS $$ DECLARE y BIGINT; BEGIN
+  y := SELECT CASE WHEN k = 3 THEN error('three ' || i)::BIGINT ELSE k END FROM src WHERE i = x;
+  RETURN y;
+EXCEPTION WHEN OTHERS THEN
+  IF sqlerrm <> 'three ' || x THEN RAISE; END IF;
+  RETURN -1;
+END $$;
+
+statement ok
+CREATE FUNCTION in_record(x BIGINT) RETURNS BIGINT AS $$ DECLARE r RECORD; BEGIN
+  r := SELECT k, 10 // k AS q FROM src WHERE i = x;
+  RETURN r.q;
+EXCEPTION WHEN division_by_zero THEN RETURN -1; END $$;
+
+# the query of the loop fails for some calls, at its start or while the loop turns
+statement ok
+CREATE FUNCTION in_loop(x BIGINT) RETURNS BIGINT AS $$ DECLARE s BIGINT := 0; BEGIN
+  FOR v IN SELECT 10 // (i - x) FROM src WHERE i BETWEEN 3 AND 5 LOOP s := s + v; END LOOP;
+  FOR v IN SELECT 10 // (i - x) FROM range(7, 10) r(i) LOOP s := s + v; END LOOP;
+  RETURN s;
+EXCEPTION WHEN division_by_zero THEN RETURN -1; END $$;
+
+statement ok
+CREATE FUNCTION in_table(x BIGINT) RETURNS BIGINT AS $$ DECLARE t TABLE (v BIGINT); s BIGINT; BEGIN
+  INSERT INTO t VALUES (x);
+  INSERT INTO t SELECT 10 // k FROM src WHERE i = x;
+  s := SELECT sum(v) FROM t;
+  RETURN s;
+EXCEPTION WHEN OTHERS THEN
+  s := SELECT count(*) FROM t;
+  RETURN -s;
+END $$;
+
+foreach batch 0 2
+
+statement ok
+SET plducksql_batch_rows = ${batch};
+
+query II
+SELECT divides(i) AS d, count(*) FROM range(5000) r(i) WHERE i % 5 <> 1 GROUP BY d ORDER BY d;
+----
+ok 25	1000
+ok 33	1000
+ok 50	1000
+zero 7	1000
+
+query I
+SELECT count(*) FROM range(3000) r(i) WHERE i % 5 = 1 AND divides(i) = 'raised ' || i || ' 100';
+----
+600
+
+query I
+SELECT list(in_record(i) ORDER BY i) FROM range(9) r(i);
+----
+[-1, 10, 5, 3, 2, 2, 1, -1, 10]
+
+query I
+SELECT list(in_loop(i) ORDER BY i) FROM range(12) r(i);
+----
+[10, 13, 22, -1, -1, -1, 0, -1, -1, -1, -22, -13]
+
+query I
+SELECT list(in_table(i) ORDER BY i) FROM range(1, 15) r(i);
+----
+[11, 7, 6, 6, 7, 7, -1, 18, 14, 13, 13, 14, 14, -1]
+
+endloop
+
+statement ok
+RESET plducksql_batch_rows;
+
+# on many threads: an error of one call is not taken for that of another
+statement ok
+SET threads = 8;
+
+query II
+SELECT count(*), sum(looks(i)) = sum(CASE WHEN k = 3 THEN -1 ELSE k END) FROM src;
+----
+20000	true
+
+statement ok
+RESET threads;
+
+# --- rows ----------------------------------------------------------------------------------------------------
+
+# a query that fails gives none of its rows, whoever reads the function
+statement ok
+CREATE FUNCTION some_rows(x INT) RETURNS TABLE (v INT) AS $$ BEGIN
+  RETURN NEXT 1;
+  BEGIN
+    RETURN QUERY SELECT CASE WHEN i = 5000 THEN error('q')::INT ELSE i END FROM range(6000) r(i);
+  EXCEPTION WHEN OTHERS THEN RETURN NEXT -x; END;
+  RETURN QUERY SELECT 2;
+END $$;
+
+query I
+FROM some_rows(7);
+----
+1
+-7
+2
+
+query II
+SELECT x, list(v ORDER BY v) FROM range(3) r(x), some_rows(x::INT + 1) GROUP BY x ORDER BY x;
+----
+0	[-1, 1, 2]
+1	[-2, 1, 2]
+2	[-3, 1, 2]
+
+# --- calls ---------------------------------------------------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE fails(x INT, OUT y INT) AS $$ BEGIN
+  y := 5;
+  INSERT INTO keys VALUES (x, 9);
+  FOR r IN FROM src LOOP RAISE EXCEPTION 'p %', x USING ERRCODE = '50009'; END LOOP;
+END $$;
+
+# what the procedure wrote stays, its results do not come back
+statement ok
+DO $$ DECLARE y INT := 1; BEGIN CALL fails(100, y); EXCEPTION WHEN SQLSTATE '50009' THEN INSERT INTO log VALUES (y, sqlerrm); END $$;
+
+query III
+SELECT (SELECT count(*) FROM keys WHERE i = 100), * FROM log;
+----
+1	1	p 100
+
+statement ok
+TRUNCATE log;
+
+# the result does not fit the variable: an error of the call
+statement ok
+CREATE PROCEDURE gives(OUT y VARCHAR) AS $$ BEGIN y := 'text'; END $$;
+
+statement ok
+DO $$ DECLARE y INT := 1; BEGIN CALL gives(y); EXCEPTION WHEN data_exception THEN INSERT INTO log VALUES (y, sqlstate); END $$;
+
+query II
+FROM log;
+----
+1	22P02
+
+statement ok
+TRUNCATE log;
+
+# deep: 3000 handlers throw it again
+statement ok
+CREATE PROCEDURE deep(x INT) AS $$ BEGIN
+  IF x = 0 THEN RAISE EXCEPTION 'bottom'; END IF;
+  CALL deep(x - 1);
+EXCEPTION WHEN OTHERS THEN
+  IF x < 3000 THEN RAISE; END IF;
+  INSERT INTO log VALUES (x, sqlerrm);
+END $$;
+
+statement ok
+CALL deep(3500);
+
+query II
+FROM log;
+----
+3000	bottom
+
+statement ok
+TRUNCATE log;
+
+statement ok
+CREATE FUNCTION bottom(x INT) RETURNS INT AS $$ DECLARE y INT; BEGIN
+  IF x = 0 THEN RAISE EXCEPTION 'bottom' USING ERRCODE = '50010'; END IF;
+  y := bottom(x - 1);
+  RETURN y;
+EXCEPTION WHEN SQLSTATE '50010' THEN IF x < 5 THEN RAISE; END IF; RETURN x; END $$;
+
+query I
+SELECT bottom(20);
+----
+5
+
+# the code goes through SQL
+statement ok
+DO $$ DECLARE x INT; BEGIN x := SELECT max(bottom(i::INT)) FROM range(3) r(i); EXCEPTION WHEN SQLSTATE '50010' THEN INSERT INTO log VALUES (sqlstate, sqlerrm); END $$;
+
+query II
+FROM log;
+----
+50010	bottom
+
+# the procedure and the line go with it
+statement ok
+CREATE PROCEDURE placed() AS $$
+BEGIN
+  SELECT 1;
+  RAISE EXCEPTION 'here';
+END $$;
+
+statement ok
+SET errors_as_json = true;
+
+statement error
+CALL placed();
+----
+<REGEX>:.*"plducksql_line":"4".*
+
+statement error
+CALL placed();
+----
+<REGEX>:.*"plducksql_procedure":"placed".*
+
+statement ok
+SET errors_as_json = false;
+
+# --- what CREATE and DO refuse -------------------------------------------------------------------------------
+
+statement error
+CREATE FUNCTION wrong() RETURNS INT AS $$ BEGIN RETURN 1; EXCEPTION WHEN oops THEN RETURN 2; END $$;
+----
+there is no kind of error "oops"
+
+statement error
+DO $$ BEGIN EXCEPTION WHEN SQLSTATE 'unique_violation' THEN END $$;
+----
+a SQLSTATE has five digits or capital letters
+
+statement error
+DO $$ BEGIN RAISE; END $$;
+----
+RAISE without an error of its own is allowed only in an EXCEPTION
+
+statement error
+DO $$ BEGIN SELECT sqlerrm; END $$;
+----
+sqlerrm
+
+statement error
+DO $$ DECLARE sqlstate INT; BEGIN END $$;
+----
+"sqlstate" tells about the error in an EXCEPTION, a variable needs another name
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN sqlerrm := 'y'; END $$;
+----
+there is no variable "sqlerrm"
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN CALL gives(sqlerrm); END $$;
+----
+"sqlerrm" tells about an error, it takes no result
+
+statement error
+DO $$ BEGIN SELECT 1; EXCEPTION END $$;
+----
+syntax error
+
+# a column of the same name is an error, as for any variable
+statement ok
+CREATE TABLE has_state (sqlstate INT);
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'x'; EXCEPTION WHEN OTHERS THEN INSERT INTO log SELECT sqlstate, '' FROM has_state; END $$;
+----
+sqlstate
+
+# never inlined: a macro has no handler
+statement ok
+CREATE FUNCTION one_return(x INT) RETURNS INT AS $$ BEGIN RETURN 1 // x; EXCEPTION WHEN OTHERS THEN RETURN -1; END $$;
+
+query II
+SELECT one_return(0), one_return(1);
+----
+-1	1
+
+query III
+FROM plducksql_plan('DECLARE a INT; BEGIN a := 1; EXCEPTION WHEN OTHERS THEN RAISE; WHEN unique_violation OR SQLSTATE ''50001'' THEN RAISE EXCEPTION ''x'' USING ERRCODE = ''22012''; END');
+----
+0	BLOCK	(empty)
+1	ASSIGN	a INTEGER := NULL
+1	TRY	(empty)
+2	BLOCK	(empty)
+3	ASSIGN	a := 1
+2	BLOCK	EXCEPTION WHEN OTHERS
+3	RAISE	(empty)
+2	BLOCK	EXCEPTION WHEN SQLSTATE '23505' OR SQLSTATE '50001'
+3	RAISE	'x' USING ERRCODE = '22012'

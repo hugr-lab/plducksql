@@ -212,6 +212,7 @@ private:
 		default:
 			// INSERT and the like. A kind of node DuckDB adds later counts too
 			result.writes = true;
+			result.has_inner_write = true;
 		}
 		switch (node.type) {
 		case QueryNodeType::SELECT_NODE: {

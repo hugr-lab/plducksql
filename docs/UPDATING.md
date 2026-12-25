@@ -15,6 +15,8 @@ as follows:
   `TransactionContext`, `ValidChecker` and `ClientContext` of the new version, run the tests with the sanitizers, then
   change `CHECKED_SOURCE_ID`. Until then `DO`, `CREATE FUNCTION`, `CREATE PROCEDURE` and the
   calls of both are errors
+- `src/pl_error.cpp` reads the kind of an error from the text of DuckDB's message: `test/sql/exception.test` and
+  `TestSqlStates` in `test/cpp/test_executor.cpp` run into them
 - Update the pin table in `CLAUDE.md` in the same commit: everything moves together.
 
 # API changes

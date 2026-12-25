@@ -1,5 +1,6 @@
 // The executor on many rows at once, as functions will run it, and its cancellation
 #include "pl_connection.hpp"
+#include "pl_error.hpp"
 #include "pl_executor.hpp"
 #include "pl_grammar.hpp"
 #include "pl_variables.hpp"
@@ -159,6 +160,42 @@ END)";
 }
 
 //! The rows of range are read while the body writes in the same transaction
+//! The errors of writes, which no handler sees yet: names in the text must not lead to another kind
+static void TestSqlStates(DuckDB &db) {
+	Connection con(db);
+	Connection other(db);
+	auto state_of = [](Connection &connection, const string &query) {
+		auto result = connection.Query(query);
+		return result->HasError() ? GetSqlState(result->GetErrorObject()) : string("no error");
+	};
+	for (string query :
+	     {"CREATE TABLE \"check duplicate key\" (\"foreign key\" INT PRIMARY KEY)",
+	      "INSERT INTO \"check duplicate key\" VALUES (1)",
+	      "CREATE TABLE \"duplicate key\" (\"check\" INT NOT NULL, c INT CHECK (c > 0), u VARCHAR UNIQUE, "
+	      "r INT REFERENCES \"check duplicate key\" (\"foreign key\"))",
+	      "INSERT INTO \"duplicate key\" VALUES (1, 1, 'not null check foreign key', 1)"}) {
+		CheckEqual(state_of(con, query), "no error", query);
+	}
+	const string insert = "INSERT INTO \"duplicate key\" VALUES ";
+	CheckEqual(state_of(con, "INSERT INTO \"check duplicate key\" VALUES (1)"), "23505", "a primary key");
+	CheckEqual(state_of(con, "INSERT INTO \"check duplicate key\" VALUES (2), (2)"), "23505", "a key in one insert");
+	CheckEqual(state_of(con, insert + "(1, 1, 'not null check foreign key', 1)"), "23505", "a unique column");
+	CheckEqual(state_of(con, insert + "(NULL, 1, 'a', 1)"), "23502", "not null");
+	CheckEqual(state_of(con, insert + "(1, -1, 'a', 1)"), "23514", "a check");
+	CheckEqual(state_of(con, insert + "(1, 1, 'a', 5)"), "23503", "a foreign key");
+	CheckEqual(state_of(con, "DELETE FROM \"check duplicate key\""), "23503", "a key that is referenced");
+	CheckEqual(state_of(con, "CREATE TABLE \"duplicate key\" (i INT)"), "42P07", "a table that exists");
+	CheckEqual(state_of(con, "CREATE SCHEMA main"), "42710", "a schema that exists");
+	con.Query("CREATE TABLE conflict AS SELECT 1 AS i");
+	con.BeginTransaction();
+	other.BeginTransaction();
+	CheckEqual(state_of(con, "UPDATE conflict SET i = 2"), "no error", "the first update");
+	CheckEqual(state_of(other, "UPDATE conflict SET i = 3"), "40001", "a conflict");
+	con.Rollback();
+	other.Rollback();
+	con.Query("DROP TABLE conflict");
+}
+
 static void TestCounterBesideWrites(Connection &con) {
 	con.Query("CREATE TABLE written(i BIGINT)");
 	auto block = con.Query("DO $$ BEGIN FOR i IN SELECT i FROM range(3000000) r(i) LOOP EXIT WHEN i = 400000; "
@@ -468,6 +505,7 @@ void TestExecutor() {
 	TestQueryCount(con, "SELECT 1", 100);
 	con.Query("RESET plducksql_batch_rows");
 	TestLoopOfManyRows(con);
+	TestSqlStates(db);
 	TestCounterBesideWrites(con);
 	TestReplacedQueries(con);
 	TestInsertedValues(con);
@@ -475,6 +513,11 @@ void TestExecutor() {
 	TestCancel(con, "DO $$ DECLARE i BIGINT := 0; BEGIN LOOP i := i + 1; END LOOP; END $$");
 	TestCancel(con, "DO $$ BEGIN SELECT sum(sin(i)) FROM range(100000000000) r(i); END $$");
 	TestCancel(con, "DO $$ DECLARE n INT; BEGIN LOOP n := SELECT 1; END LOOP; END $$");
+	// no handler takes a cancellation
+	TestCancel(con, "DO $$ DECLARE i BIGINT := 0; BEGIN LOOP BEGIN i := i + 1; RAISE EXCEPTION 'x'; "
+	                "EXCEPTION WHEN OTHERS THEN END; END LOOP; END $$");
+	TestCancel(con, "DO $$ BEGIN LOOP BEGIN SELECT sum(sin(i)) FROM range(100000000000) r(i); "
+	                "EXCEPTION WHEN OTHERS THEN END; END LOOP; END $$");
 	con.Query("CREATE FUNCTION forever(n BIGINT) RETURNS BIGINT AS $$ BEGIN LOOP n := n + 1; END LOOP; END $$");
 	con.Query("CREATE FUNCTION long(n BIGINT) RETURNS DOUBLE AS "
 	          "$$ BEGIN RETURN (SELECT sum(sin(i + n)) FROM range(100000000000) r(i)); END $$");
