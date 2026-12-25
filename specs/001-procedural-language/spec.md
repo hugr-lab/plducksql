@@ -23,9 +23,10 @@ One language: PL/pgSQL plus extensions (parallel branches, asynchronous steps, n
 `LANGUAGE` clause. Another dialect is a front end in its own extension that produces the same tree; T-SQL's belongs to
 `tsql`. When in doubt, the language does what PL/pgSQL does, and leaves out what nobody needs yet.
 
-- **Loops** are PL/pgSQL's: `LOOP`, `WHILE`, `FOR i IN [REVERSE] a..b [BY n]`, `FOR .. IN <query>`, `FOREACH`, labels,
-  `EXIT` and `CONTINUE` with a label and `WHEN`, cursors with `OPEN`, `FETCH` and `CLOSE`. The variable of an integer
-  `FOR` belongs to the loop. T-SQL's `WHILE`, `BREAK`, `CONTINUE` and cursors translate to these.
+- **Loops** follow PL/pgSQL: `LOOP`, `WHILE`, `FOR .. IN <query>`, labels, `EXIT` and `CONTINUE` with a label and
+  `WHEN`, cursors with `OPEN`, `FETCH` and `CLOSE`. T-SQL's `WHILE`, `BREAK`, `CONTINUE` and cursors translate to these.
+- **`FOR` has one form, over a query.** Numbers come from `FOR i IN FROM range(1, 4)`, a list from `unnest`. There is no
+  `FOR i IN 1..3`, `REVERSE`, `BY` or `FOREACH`: a known difference from PL/pgSQL.
 - **`FOUND` and `ROW_COUNT`** tell what the last statement did. T-SQL's `@@ROWCOUNT` and `@@FETCH_STATUS` need them
   too.
 - **Assignment** is how a query fills variables: `x := SELECT ..`, and `(a, b) := (SELECT ..)` for several, as in
@@ -77,8 +78,7 @@ The parser gives a typed tree, and it is the contract between front ends, the co
 
 **Text is read by DuckDB's PEG parser only.** The language is a set of rules on top of DuckDB's grammar. Queries,
 expressions, types and names are DuckDB's own rules and transformers, unchanged but for the two reserved words. No code
-of ours scans, splits or rewrites the text. The one lexical addition is the operator `..`, made in DuckDB's tokenizer
-class: its own lexer reads `1..3` as a single number.
+of ours scans, splits or rewrites the text, and DuckDB's tokenizer is used as it is.
 
 A platform walks the tree recursively before anything runs: it checks rights to tables and functions and replaces a
 query with its own version. A query that follows a change of the catalog or of the rights in the same block may be
