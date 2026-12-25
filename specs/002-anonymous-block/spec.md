@@ -125,22 +125,30 @@ ended the prototype's process in 1 run of 15, and in none of 15 outside a block.
 
 One pull request each:
 
-1. The grammar, the tree and its walk; the plan of nodes and `plducksql_plan`.
+1. The grammar, the tree and its walk; the plan of nodes and `plducksql_plan`. **done**
 2. Variables, `ASSIGN`, `IF`, `LOOP` and `WHILE`, `RAISE`.
 3. `RUN` in the caller's transaction, assignment from a query, `FOUND` and `ROW_COUNT`, the conflict of names,
    cancellation.
 4. `FOR` over a query.
 
-Step 1 also settles what is not proven yet: that the rule for `DO` works in the connection that ran `LOAD` and in those
-opened before it, and that the body keeps the rules of the connection's other grammar extensions. If it does not, the
-question comes back to this spec: reading `DO` by hand is not the way out.
+Step 1 settled what was not proven, on v2.0.1:
+
+- DuckDB keeps the grammars in use per connection. The extension switches its own on in every connection, open or to
+  come, and leaves those of others. `RESET active_grammar_extensions` switches it off for a connection,
+  `CALL add_grammar_extension('plducksql')` on again. DuckDB gives no lock for this: a connection that parses on another
+  thread at the very moment of `LOAD` is not guarded.
+- The body keeps the rules of the connection's other grammar extensions.
+- duckdb-acl refuses `DO` under a role, with its prefix and on a bound connection, whichever of the two is loaded first.
+- `PREPARE` does not take a `DO`: DuckDB prepares no statement of an extension.
+
+Until step 3 a correct `DO` ends with a "not implemented" error. Names inside an expression are checked from step 2 on.
 
 ## Enforcement & security
 
 - The block has the caller's names and rights; there is nothing to gain by wrapping a statement in `DO`.
 - The compiler takes queries from the tree only. A test replaces every query in a walk and checks that no original ran.
 - Until the contract with a platform exists, a platform that does not know the statement must refuse it, as it does any
-  unknown statement. Checking that duckdb-acl does is part of step 1.
+  unknown statement. duckdb-acl does.
 - The access to DuckDB's private fields is in one file and compares DuckDB's source id at load: with another version
   `DO` is an error, and the rest of the extension loads.
 

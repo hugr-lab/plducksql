@@ -1,0 +1,273 @@
+#include "pl_tree.hpp"
+
+#include "duckdb/common/exception/binder_exception.hpp"
+
+namespace duckdb {
+
+namespace {
+
+unique_ptr<ParsedExpression> CopyOf(const unique_ptr<ParsedExpression> &expression) {
+	return expression ? expression->Copy() : nullptr;
+}
+
+unique_ptr<SQLStatement> CopyOf(const unique_ptr<SQLStatement> &statement) {
+	return statement ? statement->Copy() : nullptr;
+}
+
+pl_statements_t CopyOf(const pl_statements_t &statements) {
+	pl_statements_t result;
+	for (auto &statement : statements) {
+		result.push_back(statement->Copy());
+	}
+	return result;
+}
+
+void VisitAll(PlVisitor &visitor, pl_statements_t &statements) {
+	for (auto &statement : statements) {
+		visitor.VisitNode(*statement);
+	}
+}
+
+void VisitOptional(PlVisitor &visitor, unique_ptr<ParsedExpression> &expression) {
+	if (expression) {
+		visitor.VisitExpression(expression);
+	}
+}
+
+} // namespace
+
+void PlVisitor::VisitNode(PlNode &node) {
+	node.VisitChildren(*this);
+}
+
+unique_ptr<PlNode> PlBlock::Copy() const {
+	return CopyBlock();
+}
+
+unique_ptr<PlBlock> PlBlock::CopyBlock() const {
+	auto result = make_uniq<PlBlock>(location);
+	result->label = label;
+	for (auto &variable : variables) {
+		result->variables.push_back({variable.name, variable.location, variable.type, CopyOf(variable.value)});
+	}
+	result->statements = CopyOf(statements);
+	return result;
+}
+
+void PlBlock::VisitChildren(PlVisitor &visitor) {
+	for (auto &variable : variables) {
+		visitor.VisitType(variable.type);
+		VisitOptional(visitor, variable.value);
+	}
+	VisitAll(visitor, statements);
+}
+
+unique_ptr<PlNode> PlAssign::Copy() const {
+	auto result = make_uniq<PlAssign>(location);
+	result->targets = targets;
+	result->expression = CopyOf(expression);
+	result->query = CopyOf(query);
+	return std::move(result);
+}
+
+void PlAssign::VisitChildren(PlVisitor &visitor) {
+	VisitOptional(visitor, expression);
+	if (query) {
+		visitor.VisitStatement(query);
+	}
+}
+
+unique_ptr<PlNode> PlSql::Copy() const {
+	auto result = make_uniq<PlSql>(location);
+	result->statement = CopyOf(statement);
+	return std::move(result);
+}
+
+void PlSql::VisitChildren(PlVisitor &visitor) {
+	visitor.VisitStatement(statement);
+}
+
+unique_ptr<PlNode> PlIf::Copy() const {
+	auto result = make_uniq<PlIf>(location);
+	for (auto &branch : branches) {
+		result->branches.push_back({CopyOf(branch.condition), CopyOf(branch.statements)});
+	}
+	return std::move(result);
+}
+
+void PlIf::VisitChildren(PlVisitor &visitor) {
+	for (auto &branch : branches) {
+		VisitOptional(visitor, branch.condition);
+		VisitAll(visitor, branch.statements);
+	}
+}
+
+unique_ptr<PlNode> PlLoop::Copy() const {
+	auto result = make_uniq<PlLoop>(location);
+	result->label = label;
+	result->condition = CopyOf(condition);
+	result->query = CopyOf(query);
+	result->targets = targets;
+	result->by_column = by_column;
+	result->statements = CopyOf(statements);
+	return std::move(result);
+}
+
+void PlLoop::VisitChildren(PlVisitor &visitor) {
+	VisitOptional(visitor, condition);
+	if (query) {
+		visitor.VisitStatement(query);
+	}
+	VisitAll(visitor, statements);
+}
+
+unique_ptr<PlNode> PlExit::Copy() const {
+	auto result = make_uniq<PlExit>(location, kind);
+	result->label = label;
+	result->condition = CopyOf(condition);
+	return std::move(result);
+}
+
+void PlExit::VisitChildren(PlVisitor &visitor) {
+	VisitOptional(visitor, condition);
+}
+
+unique_ptr<PlNode> PlRaise::Copy() const {
+	auto result = make_uniq<PlRaise>(location);
+	result->format = format;
+	for (auto &value : values) {
+		result->values.push_back(value->Copy());
+	}
+	return std::move(result);
+}
+
+void PlRaise::VisitChildren(PlVisitor &visitor) {
+	for (auto &value : values) {
+		visitor.VisitExpression(value);
+	}
+}
+
+namespace {
+
+class TreeCheck : public PlVisitor {
+public:
+	void VisitNode(PlNode &node) override {
+		// what a block or a loop declares is gone after it
+		auto variable_count = variables.size();
+		auto scope_count = scopes.size();
+		switch (node.type) {
+		case PlNodeType::BLOCK: {
+			auto &block = node.Cast<PlBlock>();
+			Enter(block.label, false, node.location);
+			for (auto &variable : block.variables) {
+				Declare(variable.name, variable.location);
+			}
+			break;
+		}
+		case PlNodeType::LOOP: {
+			auto &loop = node.Cast<PlLoop>();
+			Enter(loop.label, true, node.location);
+			for (auto &target : loop.targets) {
+				Declare(target, node.location);
+			}
+			break;
+		}
+		case PlNodeType::ASSIGN:
+			CheckTargets(node.Cast<PlAssign>());
+			break;
+		case PlNodeType::EXIT:
+			CheckExit(node.Cast<PlExit>());
+			break;
+		default:
+			break;
+		}
+		PlVisitor::VisitNode(node);
+		variables.resize(variable_count);
+		scopes.resize(scope_count);
+	}
+
+private:
+	struct Scope {
+		Identifier label;
+		bool is_loop;
+	};
+
+	void Enter(const Identifier &label, bool is_loop, QueryLocation location) {
+		if (!label.empty()) {
+			for (auto &scope : scopes) {
+				if (scope.label == label) {
+					throw BinderException(location, "the label \"%s\" is already used around this place",
+					                      label.GetIdentifierName());
+				}
+			}
+		}
+		scopes.push_back({label, is_loop});
+	}
+
+	bool IsVariable(const Identifier &name) const {
+		return std::find(variables.begin(), variables.end(), name) != variables.end();
+	}
+
+	void Declare(const Identifier &name, QueryLocation location) {
+		if (name == Identifier("found") || name == Identifier("row_count")) {
+			throw BinderException(location, "\"%s\" tells what the last statement did, a variable needs another name",
+			                      name.GetIdentifierName());
+		}
+		if (IsVariable(name)) {
+			throw BinderException(location, "the variable \"%s\" is already declared", name.GetIdentifierName());
+		}
+		variables.push_back(name);
+	}
+
+	void CheckTargets(const PlAssign &assign) const {
+		for (idx_t i = 0; i < assign.targets.size(); i++) {
+			auto &target = assign.targets[i];
+			if (!IsVariable(target)) {
+				throw BinderException(assign.location, "there is no variable \"%s\"", target.GetIdentifierName());
+			}
+			for (idx_t j = 0; j < i; j++) {
+				if (assign.targets[j] == target) {
+					throw BinderException(assign.location, "the variable \"%s\" is assigned twice",
+					                      target.GetIdentifierName());
+				}
+			}
+		}
+	}
+
+	void CheckExit(const PlExit &exit) const {
+		if (exit.kind == PlExitKind::RETURN) {
+			return;
+		}
+		string word = exit.kind == PlExitKind::EXIT ? "EXIT" : "CONTINUE";
+		for (auto &scope : scopes) {
+			if (exit.label.empty()) {
+				if (scope.is_loop) {
+					return;
+				}
+			} else if (scope.label == exit.label) {
+				if (scope.is_loop || exit.kind == PlExitKind::EXIT) {
+					return;
+				}
+				throw BinderException(exit.location, "CONTINUE needs a loop, \"%s\" is a block",
+				                      exit.label.GetIdentifierName());
+			}
+		}
+		if (exit.label.empty()) {
+			throw BinderException(exit.location, "%s without a label is allowed only in a loop", word);
+		}
+		throw BinderException(exit.location, "there is no label \"%s\" around this %s", exit.label.GetIdentifierName(),
+		                      word);
+	}
+
+	vector<Identifier> variables;
+	vector<Scope> scopes;
+};
+
+} // namespace
+
+void CheckPlTree(PlBlock &block) {
+	TreeCheck check;
+	check.VisitNode(block);
+}
+
+} // namespace duckdb

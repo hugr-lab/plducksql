@@ -1,0 +1,204 @@
+#include "pl_plan.hpp"
+
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+
+namespace duckdb {
+
+namespace {
+
+unique_ptr<PlPlanNode> BuildNode(PlNode &node);
+
+void BuildAll(pl_statements_t &statements, PlPlanNode &parent) {
+	for (auto &statement : statements) {
+		parent.children.push_back(BuildNode(*statement));
+	}
+}
+
+unique_ptr<PlPlanNode> BuildRun(unique_ptr<SQLStatement> statement) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::RUN);
+	result->statement = std::move(statement);
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::BLOCK);
+	result->label = block.label;
+	// a block in a loop declares its variables anew at every turn, so NULL is assigned too
+	for (auto &variable : block.variables) {
+		auto assign = make_uniq<PlPlanNode>(PlPlanType::ASSIGN);
+		assign->targets.push_back(variable.name);
+		assign->declared_type = variable.type;
+		assign->expression = std::move(variable.value);
+		if (!assign->expression) {
+			assign->expression = ConstantExpression::Null();
+		}
+		result->children.push_back(std::move(assign));
+	}
+	BuildAll(block.statements, *result);
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildAssign(PlAssign &assign) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::ASSIGN);
+	result->targets = assign.targets;
+	result->expression = std::move(assign.expression);
+	if (assign.query) {
+		result->children.push_back(BuildRun(std::move(assign.query)));
+	}
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildIf(PlIf &node) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::IF);
+	for (auto &branch : node.branches) {
+		auto block = make_uniq<PlPlanNode>(PlPlanType::BLOCK);
+		block->is_else = !branch.condition;
+		block->expression = std::move(branch.condition);
+		BuildAll(branch.statements, *block);
+		result->children.push_back(std::move(block));
+	}
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildLoop(PlLoop &loop) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::LOOP);
+	result->label = loop.label;
+	result->expression = std::move(loop.condition);
+	result->targets = loop.targets;
+	result->by_column = loop.by_column;
+	if (loop.query) {
+		result->children.push_back(BuildRun(std::move(loop.query)));
+	}
+	BuildAll(loop.statements, *result);
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildExit(PlExit &exit) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::EXIT);
+	result->exit_kind = exit.kind;
+	result->label = exit.label;
+	result->expression = std::move(exit.condition);
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildRaise(PlRaise &raise) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::RAISE);
+	result->format = raise.format;
+	result->values = std::move(raise.values);
+	return result;
+}
+
+unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
+	switch (node.type) {
+	case PlNodeType::BLOCK:
+		return BuildBlock(node.Cast<PlBlock>());
+	case PlNodeType::ASSIGN:
+		return BuildAssign(node.Cast<PlAssign>());
+	case PlNodeType::SQL:
+		return BuildRun(std::move(node.Cast<PlSql>().statement));
+	case PlNodeType::IF:
+		return BuildIf(node.Cast<PlIf>());
+	case PlNodeType::LOOP:
+		return BuildLoop(node.Cast<PlLoop>());
+	case PlNodeType::EXIT:
+		return BuildExit(node.Cast<PlExit>());
+	case PlNodeType::RAISE:
+		return BuildRaise(node.Cast<PlRaise>());
+	}
+	throw InternalException("plducksql: unknown node of a body");
+}
+
+string Quoted(const Identifier &name) {
+	return SQLIdentifier::ToString(name);
+}
+
+string LabelToString(const PlPlanNode &node) {
+	return node.label.empty() ? "" : Quoted(node.label);
+}
+
+string TargetsToString(const PlPlanNode &node, bool brackets) {
+	auto list = StringUtil::Join(node.targets, node.targets.size(), ", ",
+	                             [](const Identifier &target) { return Quoted(target); });
+	return brackets ? "(" + list + ")" : list;
+}
+
+} // namespace
+
+string PlPlanNode::TypeName() const {
+	switch (type) {
+	case PlPlanType::BLOCK:
+		return "BLOCK";
+	case PlPlanType::ASSIGN:
+		return "ASSIGN";
+	case PlPlanType::RUN:
+		return "RUN";
+	case PlPlanType::IF:
+		return "IF";
+	case PlPlanType::LOOP:
+		return "LOOP";
+	case PlPlanType::EXIT:
+		return "EXIT";
+	case PlPlanType::RAISE:
+		return "RAISE";
+	}
+	throw InternalException("plducksql: unknown node of a plan");
+}
+
+string PlPlanNode::ToString() const {
+	switch (type) {
+	case PlPlanType::BLOCK:
+		if (is_else) {
+			return "ELSE";
+		}
+		return expression ? "WHEN " + expression->ToString() : LabelToString(*this);
+	case PlPlanType::ASSIGN: {
+		auto result = TargetsToString(*this, targets.size() > 1);
+		if (declared_type) {
+			result += " " + declared_type->ToString();
+		}
+		return expression ? result + " := " + expression->ToString() : result;
+	}
+	case PlPlanType::RUN:
+		return statement->ToString();
+	case PlPlanType::IF:
+		return "";
+	case PlPlanType::LOOP: {
+		auto result = LabelToString(*this);
+		string head;
+		if (expression) {
+			head = "WHILE " + expression->ToString();
+		} else if (!targets.empty()) {
+			head = "FOR " + TargetsToString(*this, by_column);
+		}
+		return result.empty() || head.empty() ? result + head : result + " " + head;
+	}
+	case PlPlanType::EXIT: {
+		string result = "RETURN";
+		if (exit_kind != PlExitKind::RETURN) {
+			result = exit_kind == PlExitKind::EXIT ? "EXIT" : "CONTINUE";
+		}
+		if (!label.empty()) {
+			result += " " + Quoted(label);
+		}
+		return expression ? result + " WHEN " + expression->ToString() : result;
+	}
+	case PlPlanType::RAISE: {
+		auto result = SQLString::ToString(format);
+		for (auto &value : values) {
+			result += ", " + value->ToString();
+		}
+		return result;
+	}
+	}
+	throw InternalException("plducksql: unknown node of a plan");
+}
+
+unique_ptr<PlPlanNode> BuildPlPlan(unique_ptr<PlBlock> block) {
+	return BuildBlock(*block);
+}
+
+} // namespace duckdb

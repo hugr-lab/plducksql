@@ -31,7 +31,7 @@ jobs:
           /tmp/cf/bin/clang-format --version
       - name: clang-format check
         run: |
-          find src \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
+          find src test/cpp \( -name '*.cpp' -o -name '*.hpp' \) -print0 \
             | xargs -0 /tmp/cf/bin/clang-format --dry-run --Werror
       - name: yamllint
         run: |
@@ -93,7 +93,10 @@ jobs:
       - name: Unit suites
         run: |
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 1 2
+          scripts/ci/assert_ran.sh suite.log 3 280
+
+      - name: C++ tests
+        run: build/release/extension/plducksql/plducksql_cpp_test
 
       - name: Upload extension artifact
         if: github.event_name != 'pull_request'
@@ -149,7 +152,10 @@ jobs:
       - name: Unit suites
         run: |
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 1 2
+          scripts/ci/assert_ran.sh suite.log 3 280
+
+      - name: C++ tests
+        run: build/release/extension/plducksql/plducksql_cpp_test
 
       - name: Upload extension artifact
         uses: actions/upload-artifact@v7
