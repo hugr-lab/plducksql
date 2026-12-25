@@ -9,7 +9,7 @@
 //! Everything of the language. Only the class of the extension is in duckdb, where its loader looks for it
 namespace plducksql {
 
-using namespace duckdb;
+using namespace duckdb; // NOLINT: the language is written in DuckDB's terms
 
 class PlNode;
 

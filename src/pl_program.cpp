@@ -1,8 +1,13 @@
 #include "pl_program.hpp"
 
+#include "pl_variables.hpp"
+
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/emptytableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -31,8 +36,6 @@ public:
 protected:
 	BindResult BindExpression(unique_ptr<ParsedExpression> &expr, idx_t depth, bool root_expression) override {
 		switch (expr->GetExpressionClass()) {
-		case ExpressionClass::SUBQUERY:
-			throw NotImplementedException("DO: a query inside an expression is not implemented yet");
 		case ExpressionClass::COLUMN_REF: {
 			// binding takes the expression apart
 			auto name = expr->Cast<ColumnRefExpression>().ColumnNames()[0];
@@ -40,9 +43,6 @@ protected:
 			auto result = ExpressionBinder::BindExpression(expr, depth, root_expression);
 			if (!result.HasError() || IsVariable(name)) {
 				return result;
-			}
-			if (name == Identifier("found") || name == Identifier("row_count")) {
-				throw NotImplementedException("DO: FOUND and ROW_COUNT are not implemented yet");
 			}
 			return BindResult(BinderException(location, "there is no variable \"%s\"", name.GetIdentifierName()));
 		}
@@ -83,6 +83,8 @@ public:
 		for (auto &parameter : parameters) {
 			Declare(parameter.name, parameter.type);
 		}
+		program.found_slot = AddSlot(LogicalType::BOOLEAN);
+		program.row_count_slot = AddSlot(LogicalType::BIGINT);
 		Node(plan);
 	}
 
@@ -115,7 +117,7 @@ private:
 		case PlPlanType::RAISE:
 			return Raise(node);
 		case PlPlanType::RUN:
-			throw NotImplementedException("DO: a query in a block is not implemented yet");
+			return Run(std::move(node.statement), node.location, {}, true);
 		}
 		throw InternalException("plducksql: unknown node of a plan");
 	}
@@ -136,7 +138,11 @@ private:
 
 	void Assign(PlPlanNode &node) {
 		if (!node.expression) {
-			throw NotImplementedException("DO: assignment from a query is not implemented yet");
+			vector<idx_t> targets;
+			for (auto &target : node.targets) {
+				targets.push_back(FindSlot(target));
+			}
+			return Run(std::move(node.children[0]->statement), node.location, std::move(targets), true);
 		}
 		auto &name = node.targets[0];
 		PlStep step(PlStepType::ASSIGN, node.location);
@@ -151,6 +157,26 @@ private:
 			step.expressions.push_back(Bind(std::move(node.expression), program.slots[step.slot]));
 		}
 		program.steps.push_back(std::move(step));
+	}
+
+	void Run(unique_ptr<SQLStatement> statement, QueryLocation location, vector<idx_t> targets, bool sets_state) {
+		PlStep step(PlStepType::RUN, location);
+		AddParameters(step, MarkVariables(*statement, QueryVariables()));
+		step.statement = std::move(statement);
+		step.targets = std::move(targets);
+		step.sets_state = sets_state;
+		program.steps.push_back(std::move(step));
+	}
+
+	void AddParameters(PlStep &step, const vector<Identifier> &names) {
+		auto visible = VisibleVariables();
+		for (auto &name : names) {
+			for (auto &variable : visible) {
+				if (variable.name == name) {
+					step.parameters.push_back({VariableParameter(name), variable.slot});
+				}
+			}
+		}
 	}
 
 	void If(PlPlanNode &node) {
@@ -246,9 +272,29 @@ private:
 	}
 
 	idx_t Declare(const Identifier &name, const LogicalType &type) {
-		program.slots.push_back(type);
-		variables.push_back({name, program.slots.size() - 1});
+		variables.push_back({name, AddSlot(type)});
 		return variables.back().slot;
+	}
+
+	idx_t AddSlot(const LogicalType &type) {
+		program.slots.push_back(type);
+		return program.slots.size() - 1;
+	}
+
+	//! With FOUND and ROW_COUNT, whose names no variable takes: CheckPlTree refuses it
+	vector<VisibleVariable> VisibleVariables() const {
+		auto result = variables;
+		result.push_back({Identifier("found"), program.found_slot});
+		result.push_back({Identifier("row_count"), program.row_count_slot});
+		return result;
+	}
+
+	vector<PlQueryVariable> QueryVariables() const {
+		vector<PlQueryVariable> result;
+		for (auto &variable : VisibleVariables()) {
+			result.push_back({variable.name, program.slots[variable.slot], result.size() < variables.size()});
+		}
+		return result;
 	}
 
 	idx_t FindSlot(const Identifier &name) const {
@@ -260,35 +306,55 @@ private:
 		throw InternalException("plducksql: assignment to an unknown variable");
 	}
 
+	//! An expression with a query inside is run as SELECT <expression> just before the step that needs it
+	unique_ptr<Expression> BindQuery(unique_ptr<ParsedExpression> expression, const LogicalType &type) {
+		auto select = make_uniq<SelectStatement>();
+		PlStep step(PlStepType::RUN, expression->GetQueryLocation());
+		AddParameters(step, MarkVariables(*select, expression, QueryVariables()));
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(std::move(expression));
+		node->from_table = make_uniq<EmptyTableRef>();
+		select->node = std::move(node);
+		step.statement = std::move(select);
+		step.targets.push_back(AddSlot(type));
+		auto slot = step.targets[0];
+		program.steps.push_back(std::move(step));
+		return make_uniq<BoundReferenceExpression>(type, slot);
+	}
+
 	unique_ptr<Expression> Bind(unique_ptr<ParsedExpression> expression, const LogicalType &type) {
+		if (expression->HasSubquery()) {
+			return BindQuery(std::move(expression), type);
+		}
+		auto visible = VisibleVariables();
 		auto binder = Binder::CreateBinder(context);
 		auto table_index = binder->GenerateTableIndex();
 		vector<Identifier> names;
 		vector<LogicalType> types;
-		for (auto &variable : variables) {
+		for (auto &variable : visible) {
 			names.push_back(variable.name);
 			types.push_back(program.slots[variable.slot]);
 		}
 		binder->bind_context.AddGenericBinding(table_index, Identifier(VARIABLES), names, types);
-		VariableBinder expression_binder(*binder, context, variables);
+		VariableBinder expression_binder(*binder, context, visible);
 		expression_binder.target_type = type;
 		auto result = expression_binder.Bind(expression);
-		ColumnsToSlots(result);
+		ColumnsToSlots(result, visible);
 		for (auto &entry : binder->GetStatementProperties().modified_databases) {
 			program.properties.modified_databases.insert(entry);
 		}
 		return result;
 	}
 
-	void ColumnsToSlots(unique_ptr<Expression> &expression) const {
+	static void ColumnsToSlots(unique_ptr<Expression> &expression, const vector<VisibleVariable> &visible) {
 		if (expression->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
 			auto &column = expression->Cast<BoundColumnRefExpression>();
-			auto slot = variables[column.Binding().column_index].slot;
+			auto slot = visible[column.Binding().column_index].slot;
 			expression = make_uniq<BoundReferenceExpression>(column.GetAlias(), column.GetReturnType(), slot);
 			return;
 		}
 		ExpressionIterator::EnumerateChildren(*expression,
-		                                      [&](unique_ptr<Expression> &child) { ColumnsToSlots(child); });
+		                                      [&](unique_ptr<Expression> &child) { ColumnsToSlots(child, visible); });
 	}
 
 	ClientContext &context;

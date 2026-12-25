@@ -2,6 +2,7 @@
 
 #include "pl_grammar.hpp"
 #include "pl_plan_function.hpp"
+#include "pl_variables.hpp"
 
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -17,6 +18,7 @@ void VersionFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("plducksql_version", {}, LogicalType::VARCHAR, VersionFunction));
 	RegisterPlPlanFunction(loader);
+	RegisterPlVariables(loader);
 	RegisterPlGrammar(loader);
 }
 

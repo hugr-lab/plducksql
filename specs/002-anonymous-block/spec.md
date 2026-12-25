@@ -62,12 +62,19 @@ END $$;
   row gives `NULL` to all of them, more than one row is an error; who wants the first writes `ORDER BY` and `LIMIT 1`.
   There is no `SELECT INTO`.
 - **`FOUND` and `ROW_COUNT`** are set by a query, by DML and by the end of a `FOR` over a query: the number of rows, and
-  whether there was one. Other statements leave them alone. They are read in assignments, conditions and `RAISE`, not
+  whether there was one. For DML that is the number of changed rows, or of returned ones with `RETURNING`; `COPY` and
+  `CREATE TABLE .. AS` count too. Other statements and a query inside an expression leave them alone. A block starts
+  with false and 0. They are read in assignments, conditions and `RAISE`, not
   inside a query: `row_count` is too common a name of a column. Copy the value to a variable first.
   PL/pgSQL allows `FOUND` in a query: a known difference.
 - **Names**: a variable and a column of the same name in one statement are an error when the statement is bound,
   columns of outer queries included. `ORDER BY x` and `GROUP BY x` always mean a column, `LIMIT x` a variable. A
-  nested `DECLARE` cannot reuse a visible name. `RETURNING` cannot use variables: DuckDB passes no parameters there.
+  nested `DECLARE` cannot reuse a visible name. The name of a table in the query (`x` in `FROM sales x`) and that of a
+  result in the same `SELECT` (`count(*) AS x .. HAVING x > 3`) conflict too. `x.y` is a field when the variable is a
+  `STRUCT`, and otherwise always a column. A view or a macro made in a block does not see variables. `RETURNING`
+  cannot use variables: DuckDB passes no parameters there.
+- **A query inside an expression**, as in `(SELECT ..) + 1` or `IF EXISTS (..)`, is allowed wherever an expression is.
+  The whole expression then runs as a query.
 - **Before anything runs**: syntax, unknown and repeated variables, labels, `EXIT` outside a loop, the types of
   variables, expressions without a query. **When control reaches the statement**: the tables, columns and types of a
   query, as an earlier statement may have created them.
@@ -100,8 +107,11 @@ ended the prototype's process in 1 run of 15, and in none of 15 outside a block.
 - **No text is handled by hand**: nothing of ours scans, cuts or rewrites the body, before the parser or after it, and
   DuckDB's tokenizer is used as it is. A probe on v2.0.1 read the three assignments and `FOR` this way.
 - A node has a kind, its place in the text and its children. A walk visits every node in order and may replace a query,
-  an expression or a type. A variable inside a query is a named parameter that no user can write, so a walk tells it
-  from a column.
+  an expression or a type. In a walk a variable inside a query is still a plain name; the contract for platforms has
+  to say how they tell it from a column.
+- Names become parameters when the plan is compiled, after a walk: `x` in a query is marked, and DuckDB's binder asks
+  the extension for the marked names as it does for `current_date`. All names in scope are known there, so the
+  conflict is found by DuckDB's own rules.
 - The walk is C++ inside this extension. The contract with other extensions is a spec of its own.
 
 ### The plan and the executor
@@ -132,7 +142,7 @@ One pull request each:
 1. The grammar, the tree and its walk; the plan of nodes and `plducksql_plan`. **done**
 2. Variables, `ASSIGN`, `IF`, `LOOP` and `WHILE`, `RAISE`. **done**
 3. `RUN` in the caller's transaction, assignment from a query, `FOUND` and `ROW_COUNT`, the conflict of names,
-   cancellation.
+   cancellation. **done**
 4. `FOR` over a query.
 
 Step 1 settled what was not proven, on v2.0.1:
@@ -145,8 +155,10 @@ Step 1 settled what was not proven, on v2.0.1:
 - duckdb-acl refuses `DO` under a role, with its prefix and on a bound connection, whichever of the two is loaded first.
 - `PREPARE` does not take a `DO`: DuckDB prepares no statement of an extension.
 
-Until steps 3 and 4 a block with a query, `FOUND`, `ROW_COUNT` or `FOR` is refused with a "not implemented" error before
-anything of it runs.
+Step 3 measured, on an Apple M4 Max: a `RUN` costs what the statement costs alone. `SELECT 1` 54 µs and 54
+in a block, an `INSERT` of a row 92 and 85, a count over 100,000 rows 118 and 107.
+
+Until step 4 a block with `FOR` is refused with a "not implemented" error before anything of it runs.
 
 ## Enforcement & security
 

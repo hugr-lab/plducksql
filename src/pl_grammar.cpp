@@ -1,5 +1,6 @@
 #include "pl_grammar.hpp"
 
+#include "pl_connection.hpp"
 #include "pl_executor.hpp"
 #include "pl_plan.hpp"
 #include "pl_program.hpp"
@@ -12,6 +13,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection_manager.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -76,6 +78,7 @@ void RunBlock(ClientContext &context, TableFunctionInput &input, DataChunk &) {
 
 ParserExtensionPlanResult PlanBlock(ParserExtensionInfo *, ClientContext &context,
                                     unique_ptr<ParserExtensionParseData> parse_data) {
+	CheckDuckDBSource(DuckDB::SourceID());
 	auto &data = parse_data->Cast<BlockData>();
 	auto info = make_shared_ptr<DoInfo>();
 	info->program = CompilePlPlan(context, BuildPlPlan(std::move(data.block)), data.body);

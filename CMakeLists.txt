@@ -8,12 +8,14 @@ include_directories(src/include)
 
 build_extension_library(
   plducksql
+  src/pl_connection.cpp
   src/pl_executor.cpp
   src/pl_grammar.cpp
   src/pl_plan.cpp
   src/pl_plan_function.cpp
   src/pl_program.cpp
   src/pl_tree.cpp
+  src/pl_variables.cpp
   src/plducksql_extension.cpp)
 
 install(
