@@ -45,4 +45,4 @@ A fix or a small change needs no spec of its own: it updates the spec whose beha
 
 | Spec | Title | Status |
 | --- | --- | --- |
-| [001](001-procedural-language/spec.md) | the procedural language: procedures, functions and blocks as steps of DuckDB plans | draft |
+| [001](001-procedural-language/spec.md) | the procedural language: procedures, functions and blocks as steps of DuckDB plans | accepted |
