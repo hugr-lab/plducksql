@@ -8,7 +8,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
-namespace duckdb {
+namespace plducksql {
 
 namespace {
 
@@ -68,4 +68,4 @@ void RegisterPlPlanFunction(ExtensionLoader &loader) {
 	loader.RegisterFunction(TableFunction("plducksql_plan", {LogicalType::VARCHAR}, PlanFunction, PlanBind, PlanInit));
 }
 
-} // namespace duckdb
+} // namespace plducksql

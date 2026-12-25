@@ -1,6 +1,8 @@
 #include "pl_grammar.hpp"
 
+#include "pl_executor.hpp"
 #include "pl_plan.hpp"
+#include "pl_program.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/exception/parser_exception.hpp"
@@ -22,7 +24,7 @@
 #include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 
-namespace duckdb {
+namespace plducksql {
 
 namespace {
 
@@ -48,11 +50,41 @@ struct BlockData : public ParserExtensionParseData {
 	}
 };
 
-ParserExtensionPlanResult PlanBlock(ParserExtensionInfo *, ClientContext &,
+struct DoInfo : public TableFunctionInfo {
+	unique_ptr<PlProgram> program;
+};
+
+struct DoBindData : public TableFunctionData {
+	explicit DoBindData(shared_ptr<TableFunctionInfo> info) : info(std::move(info)) {
+	}
+	shared_ptr<TableFunctionInfo> info;
+};
+
+unique_ptr<FunctionData> BindBlock(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                   vector<Identifier> &names) {
+	// a statement has a column even when it returns nothing
+	names = {Identifier("Success")};
+	return_types = {LogicalType::BOOLEAN};
+	return make_uniq<DoBindData>(input.table_function.function_info);
+}
+
+//! The whole block in one call, on one thread. No rows
+void RunBlock(ClientContext &context, TableFunctionInput &input, DataChunk &) {
+	auto &info = input.bind_data->Cast<DoBindData>().info->Cast<DoInfo>();
+	PlExecutor(context, *info.program, 1).Run();
+}
+
+ParserExtensionPlanResult PlanBlock(ParserExtensionInfo *, ClientContext &context,
                                     unique_ptr<ParserExtensionParseData> parse_data) {
 	auto &data = parse_data->Cast<BlockData>();
-	BuildPlPlan(std::move(data.block));
-	throw NotImplementedException("DO: the block is correct, but running it is not implemented yet");
+	auto info = make_shared_ptr<DoInfo>();
+	info->program = CompilePlPlan(context, BuildPlPlan(std::move(data.block)), data.body);
+
+	ParserExtensionPlanResult result;
+	result.function = TableFunction("plducksql_do", {}, RunBlock, BindBlock);
+	result.modified_databases = info->program->properties.modified_databases;
+	result.function.function_info = std::move(info);
+	return result;
 }
 
 unique_ptr<SQLStatement> MakeStatement(unique_ptr<BlockData> data) {
@@ -522,4 +554,4 @@ void RegisterPlGrammar(ExtensionLoader &loader) {
 	}
 }
 
-} // namespace duckdb
+} // namespace plducksql

@@ -6,7 +6,10 @@
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
-namespace duckdb {
+//! Everything of the language. Only the class of the extension is in duckdb, where its loader looks for it
+namespace plducksql {
+
+using namespace duckdb;
 
 class PlNode;
 
@@ -198,7 +201,10 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
+//! The text of a RAISE around its values: % stands for a value, %% for a percent sign
+vector<string> SplitRaiseFormat(const string &format);
+
 //! What can be said of a body before it runs: names of variables, labels, EXIT outside a loop
 void CheckPlTree(PlBlock &block);
 
-} // namespace duckdb
+} // namespace plducksql

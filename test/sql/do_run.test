@@ -1,0 +1,257 @@
+# name: test/sql/do_run.test
+# description: spec 002, step 2 - variables, IF, LOOP, WHILE, EXIT, RAISE. A block returns nothing: RAISE shows its state
+# group: [sql]
+
+require plducksql
+
+statement ok
+SET memory_limit = '4GB';
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads};
+
+# --- variables ---------------------------------------------------------------------------------------
+
+# a value may use the variables before it, no value is NULL
+statement error
+DO $$ DECLARE a INT := 1; b INT := a + 1; c VARCHAR; BEGIN RAISE EXCEPTION '[%, %, %]', a, b, c; END $$;
+----
+Invalid Input Error: [1, 2, <NULL>]
+
+# cast to the type of the variable
+statement error
+DO $$ DECLARE a DECIMAL(5, 2) := 1; b DATE := '2026-01-31'; c VARCHAR; BEGIN
+  c := 42; a := a / 3; b := b + 1; RAISE EXCEPTION '[%, %, %]', a, b, c || '!'; END $$;
+----
+[0.33, 2026-02-01, 42!]
+
+statement error
+DO $$ DECLARE a TINYINT; BEGIN
+  a := 1;
+  a := 1000; END $$;
+----
+<REGEX>:.*Conversion Error.*out of range.*LINE 3:.*
+
+statement error
+DO $$ DECLARE a INT; BEGIN a := DATE '2026-01-01'; END $$;
+----
+<REGEX>:.*(DATE|INTEGER).*LINE 1:.*
+
+# strings, nested types, NULL and back
+statement error
+DO $$ DECLARE s VARCHAR := 'long enough to live outside of a string_t'; l INT[] := [1]; r STRUCT(x INT, y VARCHAR[]);
+  m MAP(VARCHAR, INT) := MAP {'k': 1}; t VARCHAR; BEGIN
+  t := s; s := s || '+'; l := l || [2, NULL]; r := {x: l[2], y: [s, NULL]}; l := NULL; l := [7];
+  r := {x: r.x + 1, y: r.y}; RAISE EXCEPTION '% # % # % # % # %', t, l, r.x, len(r.y[1]), m['k']; END $$;
+----
+long enough to live outside of a string_t # [7] # 3 # 42 # 1
+
+# what was made of a variable does not follow it
+statement error
+DO $$ DECLARE a INT := 1; l INT[]; r STRUCT(x INT); BEGIN
+  l := [a]; r := {x: a}; a := 2; RAISE EXCEPTION '[% % %]', a, l, r; END $$;
+----
+[2 [1] {'x': 1}]
+
+# a variable in a lambda; the parameter of a lambda hides it
+statement error
+DO $$ DECLARE a INT := 10; l INT[] := [1, 2]; k INT[]; BEGIN
+  k := list_transform(l, lambda x: x + a); l := list_transform(l, lambda a: a * 2); RAISE EXCEPTION '% %', k, l; END $$;
+----
+[11, 12] [2, 4]
+
+statement ok
+CREATE OR REPLACE TYPE mood AS ENUM ('sad', 'ok');
+
+statement error
+DO $$ DECLARE m mood := 'ok'; BEGIN m := 'nope'; END $$;
+----
+Could not convert string 'nope'
+
+statement ok
+CREATE OR REPLACE MACRO twice(x) AS x * 2;
+
+statement error
+DO $$ DECLARE x INT := 1; a INT := 21; BEGIN RAISE EXCEPTION '[%]', twice(a); END $$;
+----
+[42]
+
+# a function runs at every turn
+statement ok
+CREATE OR REPLACE SEQUENCE seq;
+
+statement ok
+DO $$ DECLARE a BIGINT; BEGIN WHILE a IS NULL OR a < 5 LOOP a := nextval('seq'); END LOOP; END $$;
+
+query I
+SELECT nextval('seq');
+----
+6
+
+# the names of functions without brackets
+statement ok
+DO $$ BEGIN IF current_user = 'nobody' THEN RAISE EXCEPTION 'x'; END IF; END $$;
+
+statement error
+DO $$ DECLARE a INT := sum(1); BEGIN END $$;
+----
+an aggregate needs a query
+
+statement error
+DO $$ DECLARE a INT := row_number() OVER (); BEGIN END $$;
+----
+a window function needs a query
+
+statement error
+DO $$ DECLARE a INT := unnest([1]); BEGIN END $$;
+----
+UNNEST needs a query
+
+# --- IF ----------------------------------------------------------------------------------------------
+
+foreach pair 1:one 2:two 3:other NULL:other
+
+statement error
+DO $$ DECLARE p VARCHAR[] := string_split('{pair}', ':'); a INT := nullif(p[1], 'NULL'); r VARCHAR; BEGIN
+  IF a = 1 THEN r := 'one'; ELSIF a = 2 THEN r := 'two'; ELSE r := 'other'; END IF;
+  IF r = p[2] THEN RAISE EXCEPTION 'as expected'; END IF; RAISE EXCEPTION 'got %', r; END $$;
+----
+as expected
+
+endloop
+
+statement ok
+DO $$ BEGIN IF NULL THEN RAISE EXCEPTION 'x'; END IF; IF false THEN RAISE EXCEPTION 'x'; ELSIF NULL THEN
+  RAISE EXCEPTION 'x'; END IF; IF true THEN ELSE RAISE EXCEPTION 'x'; END IF; END $$;
+
+# a condition behind the one that is true is not computed
+statement ok
+DO $$ BEGIN IF true THEN ELSIF error('computed')::BOOL THEN END IF; END $$;
+
+# --- loops -------------------------------------------------------------------------------------------
+
+statement error
+DO $$ DECLARE i INT := 0; r VARCHAR := ''; BEGIN
+  <<outer_loop>> LOOP
+    i := i + 1;
+    CONTINUE WHEN i = 2;
+    EXIT WHEN i = 6;
+    DECLARE j INT := 0; k INT; BEGIN
+      WHILE true LOOP
+        j := j + 1; k := coalesce(k, 0) + 1;
+        CONTINUE outer_loop WHEN i = 4;
+        IF j = 3 THEN EXIT; END IF;
+      END LOOP;
+      r := r || i || ':' || k || ' ';
+    END;
+  END LOOP;
+  RAISE EXCEPTION '[%]', r; END $$;
+----
+[1:3 3:3 5:3 ]
+
+statement ok
+DO $$ BEGIN WHILE NULL LOOP RAISE EXCEPTION 'x'; END LOOP; WHILE false LOOP RAISE EXCEPTION 'x'; END LOOP; END $$;
+
+# EXIT leaves a block by its label, RETURN everything
+statement error
+DO $$ BEGIN <<b>> BEGIN LOOP EXIT b; END LOOP; RAISE EXCEPTION 'x'; END; RAISE EXCEPTION 'after b'; END $$;
+----
+after b
+
+statement ok
+DO $$ BEGIN LOOP BEGIN RETURN; END; END LOOP; RAISE EXCEPTION 'x'; END $$;
+
+# --- RAISE -------------------------------------------------------------------------------------------
+
+statement error
+DO $$ BEGIN
+  RAISE EXCEPTION '100%% of % and %%%', 1 + 1, NULL; END $$;
+----
+<REGEX>:.*Invalid Input Error: 100% of 2 and %<NULL>.*LINE 2:.*
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION '{} %s'; END $$;
+----
+the format of RAISE takes 1 values, there are 0
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'x', 1; END $$;
+----
+the format of RAISE takes 0 values, there are 1
+
+# --- transactions ------------------------------------------------------------------------------------
+
+statement ok
+BEGIN;
+
+statement ok
+DO $$ BEGIN END $$;
+
+statement error
+DO $$ BEGIN RAISE EXCEPTION 'stop'; END $$;
+----
+stop
+
+statement error
+DO $$ BEGIN END $$;
+----
+Current transaction is aborted
+
+statement ok
+ROLLBACK;
+
+# a sequence is written to
+statement ok
+BEGIN READ ONLY;
+
+statement error
+DO $$ DECLARE a BIGINT := nextval('seq'); BEGIN END $$;
+----
+read-only
+
+statement ok
+ROLLBACK;
+
+# --- limits ------------------------------------------------------------------------------------------
+
+statement ok
+SET max_execution_time = 200;
+
+statement error
+DO $$ BEGIN LOOP END LOOP; END $$;
+----
+<REGEX>:.*INTERRUPT.*
+
+statement ok
+RESET max_execution_time;
+
+endloop
+
+# --- not yet -----------------------------------------------------------------------------------------
+
+statement error
+DO $$ BEGIN SELECT 1; END $$;
+----
+<REGEX>:.*Not implemented Error.*a query in a block.*
+
+statement error
+DO $$ DECLARE a INT; BEGIN a := SELECT 1; END $$;
+----
+assignment from a query is not implemented yet
+
+statement error
+DO $$ DECLARE a INT; BEGIN a := (SELECT 1) + 1; END $$;
+----
+a query inside an expression is not implemented yet
+
+statement error
+DO $$ BEGIN FOR i IN FROM range(3) LOOP END LOOP; END $$;
+----
+FOR is not implemented yet
+
+statement error
+DO $$ BEGIN IF found THEN END IF; END $$;
+----
+FOUND and ROW_COUNT are not implemented yet

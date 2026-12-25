@@ -1,25 +1,23 @@
 # name: test/sql/do_statement.test
-# description: spec 002, step 1 - DO is read by the grammar; what is wrong with a block is said before it runs
+# description: spec 002 - DO is read by the grammar; what is wrong with a block is said before it runs
 # group: [sql]
 
 require plducksql
 
-# reading is there, running is the next step
-statement error
+# the smallest block
+statement ok
 DO $$ BEGIN END $$;
-----
-<REGEX>:.*Not implemented Error.*the block is correct.*
 
 # the body is a literal of any kind that has no escapes of its own
 statement error
 DO 'BEGIN RAISE EXCEPTION ''x''; END;';
 ----
-the block is correct
+Invalid Input Error: x
 
 statement error
 DO $tag$ BEGIN SELECT $$x$$; END $tag$;
 ----
-the block is correct
+a query in a block is not implemented yet
 
 statement error
 DO e'BEGIN END';
@@ -32,15 +30,11 @@ DO BEGIN END;
 syntax error
 
 # in a batch, and in a connection of its own
-statement error
+statement ok
 SELECT 1; DO $$ BEGIN END $$; SELECT 2;
-----
-the block is correct
 
-statement error con2
+statement ok con2
 DO $$ BEGIN END $$;
-----
-the block is correct
 
 # the words of the language are plain names outside a body
 query III
@@ -154,10 +148,30 @@ DO $$ BEGIN FOR i IN FROM range(3) LOOP i := 1; END LOOP; i := 1; END $$;
 ----
 there is no variable "i"
 
-statement error
+statement ok
 DO $$ BEGIN DECLARE a INT; BEGIN a := 1; END; DECLARE a INT; BEGIN a := 1; END; END $$;
+
+# a name inside an expression, whether control gets there or not
+statement error
+DO $$ DECLARE a INT := 1; BEGIN
+  IF false THEN a := nope + 1; END IF; END $$;
 ----
-the block is correct
+<REGEX>:.*there is no variable "nope".*LINE 2:.*
+
+statement error
+DO $$ DECLARE a INT := a; BEGIN END $$;
+----
+there is no variable "a"
+
+statement error
+DO $$ BEGIN DECLARE a INT; BEGIN END; RAISE EXCEPTION '%', a; END $$;
+----
+there is no variable "a"
+
+statement error
+DO $$ DECLARE r STRUCT(x INT); BEGIN r := {x: r.y}; END $$;
+----
+Could not find key "y" in struct
 
 # --- labels ------------------------------------------------------------------------------------------
 
@@ -180,10 +194,8 @@ DO $$ <<b>> BEGIN LOOP CONTINUE b; END LOOP; END $$;
 ----
 CONTINUE needs a loop, "b" is a block
 
-statement error
+statement ok
 DO $$ <<b>> BEGIN <<l>> LOOP EXIT b WHEN true; CONTINUE L; END LOOP; END $$;
-----
-the block is correct
 
 statement error
 DO $$ <<l>> BEGIN <<l>> LOOP END LOOP; END $$;
@@ -334,7 +346,5 @@ the grammar of plducksql is switched off
 statement ok
 CALL add_grammar_extension('plducksql');
 
-statement error
+statement ok
 DO $$ BEGIN END $$;
-----
-the block is correct

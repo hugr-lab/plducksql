@@ -7,8 +7,14 @@ set_extension_version_sources(plducksql src/plducksql_extension.cpp)
 include_directories(src/include)
 
 build_extension_library(
-  plducksql src/pl_grammar.cpp src/pl_plan.cpp src/pl_plan_function.cpp
-  src/pl_tree.cpp src/plducksql_extension.cpp)
+  plducksql
+  src/pl_executor.cpp
+  src/pl_grammar.cpp
+  src/pl_plan.cpp
+  src/pl_plan_function.cpp
+  src/pl_program.cpp
+  src/pl_tree.cpp
+  src/plducksql_extension.cpp)
 
 install(
   TARGETS plducksql_extension
@@ -20,6 +26,12 @@ install(
 if(BUILD_UNITTESTS
    AND NOT EXTENSION_TESTS_ONLY
    AND NOT EMSCRIPTEN)
-  add_executable(plducksql_cpp_test test/cpp/test_tree.cpp)
-  target_link_libraries(plducksql_cpp_test plducksql_extension duckdb_static)
+  add_executable(
+    plducksql_cpp_test test/cpp/main.cpp test/cpp/test_executor.cpp
+                       test/cpp/test_tree.cpp)
+  target_include_directories(
+    plducksql_cpp_test
+    PRIVATE ${CMAKE_SOURCE_DIR}/extension/core_functions/include)
+  target_link_libraries(plducksql_cpp_test plducksql_extension
+                        core_functions_extension duckdb_static)
 endif()

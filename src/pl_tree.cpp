@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace duckdb {
+namespace plducksql {
 
 namespace {
 
@@ -180,6 +180,9 @@ public:
 		case PlNodeType::EXIT:
 			CheckExit(node.Cast<PlExit>());
 			break;
+		case PlNodeType::RAISE:
+			CheckRaise(node.Cast<PlRaise>());
+			break;
 		default:
 			break;
 		}
@@ -261,15 +264,37 @@ private:
 		                      word);
 	}
 
+	void CheckRaise(const PlRaise &raise) const {
+		auto expected = SplitRaiseFormat(raise.format).size() - 1;
+		if (raise.values.size() != expected) {
+			throw BinderException(raise.location, "the format of RAISE takes %llu values, there are %llu", expected,
+			                      raise.values.size());
+		}
+	}
+
 	vector<Identifier> variables;
 	vector<Scope> scopes;
 };
 
 } // namespace
 
+vector<string> SplitRaiseFormat(const string &format) {
+	vector<string> result(1);
+	for (idx_t i = 0; i < format.size(); i++) {
+		if (format[i] != '%') {
+			result.back() += format[i];
+		} else if (i + 1 < format.size() && format[i + 1] == '%') {
+			result.back() += format[i++];
+		} else {
+			result.emplace_back();
+		}
+	}
+	return result;
+}
+
 void CheckPlTree(PlBlock &block) {
 	TreeCheck check;
 	check.VisitNode(block);
 }
 
-} // namespace duckdb
+} // namespace plducksql

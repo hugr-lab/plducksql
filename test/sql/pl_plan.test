@@ -78,7 +78,7 @@ query ITT
 SELECT * FROM plducksql_plan($$
 <<top>>
 BEGIN
-  IF 1 = 1 THEN SELECT 1; ELSIF 1 = 2 THEN ELSE RAISE EXCEPTION 'it''s %', 1 + 1, 'x'; END IF;
+  IF 1 = 1 THEN SELECT 1; ELSIF 1 = 2 THEN ELSE RAISE EXCEPTION 'it''s % %', 1 + 1, 'x'; END IF;
   <<l>> FOR (a, b) IN SELECT 1, 2 LOOP EXIT l; CONTINUE WHEN a = 1; END LOOP;
   FOR (a) IN SELECT 1 LOOP END LOOP;
   FOR i IN FROM range(1, 4) LOOP BEGIN RETURN; END; END LOOP;
@@ -95,7 +95,7 @@ END $$);
 3	RUN	SELECT 1
 2	BLOCK	WHEN (1 = 2)
 2	BLOCK	ELSE
-3	RAISE	'it''s %', (1 + 1), 'x'
+3	RAISE	'it''s % %', (1 + 1), 'x'
 1	LOOP	l FOR (a, b)
 2	RUN	SELECT 1, 2
 2	EXIT	EXIT l
