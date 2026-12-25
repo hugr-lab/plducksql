@@ -218,6 +218,9 @@ shared_ptr<PlRows> PlExecutor::GetSharedTable(idx_t index) {
 }
 
 void PlExecutor::Run() {
+	// what the expressions write, as nextval() does. DuckDB takes a COMMIT of a write that it was not told about for a
+	// broken database, and closes it
+	StartWrites(program.properties);
 	reference<PlExecutor> top(*this);
 	optional<ErrorData> error;
 	while (true) {
@@ -1596,7 +1599,6 @@ void PlExecutor::RunAt(const PlStep &step) {
 				inner.SetValue(crossing.inside, frame.data[crossing.outside].GetValue(0));
 			}
 		}
-		inner.StartWrites(step.inner->properties);
 		inner.Run();
 		// what may fail comes first: the variables change all or not at all
 		vector<unique_ptr<PlRows>> copies;
@@ -1685,6 +1687,7 @@ void PlExecutor::Call(const PlStep &step) {
 	auto &state = GetCallState(step);
 	CheckCalledRows(step, *state.callee);
 	auto callee = make_uniq<PlExecutor>(*state.callee, *stack);
+	callee->StartWrites(callee->program.properties);
 	if (!state.inputs.empty()) {
 		state.result.Reset();
 		state.executor->Execute(GetInput(), state.result);
