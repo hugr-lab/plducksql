@@ -78,6 +78,7 @@ struct PlStep {
 	//! CALL. What the arguments are is known when the procedure is found
 	QualifiedName procedure;
 	bool takes_code = false;
+	bool returns_rows = false;
 	vector<FunctionArgument> arguments;
 };
 

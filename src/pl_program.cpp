@@ -289,6 +289,7 @@ private:
 		FindPlProcedure(context, node.procedure);
 		PlStep step(PlStepType::CALL, node.location);
 		step.procedure = node.procedure;
+		step.returns_rows = node.returns_rows;
 		vector<PlVisibleVariable> results;
 		for (auto &argument : node.arguments) {
 			auto &expression = argument.GetExpressionMutable();

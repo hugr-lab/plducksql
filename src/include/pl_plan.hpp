@@ -35,6 +35,7 @@ struct PlPlanNode {
 	//! CALL
 	QualifiedName procedure;
 	vector<FunctionArgument> arguments;
+	bool returns_rows = false;
 	//! IF: a BLOCK for each branch. LOOP over a query: its RUN, then the body
 	vector<unique_ptr<PlPlanNode>> children;
 

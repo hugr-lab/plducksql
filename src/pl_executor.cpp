@@ -765,7 +765,7 @@ void PlExecutor::ReturnQuery(const PlStep &step) {
 			for (idx_t i = 0; i < row_count; i++) {
 				auto row = rows.get_index(i);
 				auto stream = StartQuery(step, row);
-				CheckColumns(*stream);
+				CheckColumns(stream->ColumnCount(), "the query");
 				counts.push_back(0);
 				while (auto chunk = PlConnection::Fetch(*stream)) {
 					counts.back() += NumericCast<int64_t>(chunk->size());
@@ -778,9 +778,9 @@ void PlExecutor::ReturnQuery(const PlStep &step) {
 	Advance();
 }
 
-void PlExecutor::CheckColumns(QueryResultStream<> &stream) const {
-	if (stream.ColumnCount() != program.columns.size()) {
-		throw BinderException("the query gives %d columns, RETURNS TABLE has %d", stream.ColumnCount(),
+void PlExecutor::CheckColumns(idx_t column_count, const char *source) const {
+	if (column_count != program.columns.size()) {
+		throw BinderException("%s gives %llu columns, RETURNS TABLE has %llu", source, column_count,
 		                      program.columns.size());
 	}
 }
@@ -789,7 +789,7 @@ bool PlExecutor::ReturnChunk(const PlStep &step) {
 	auto &state = GetQueryState(step);
 	if (!state.stream) {
 		state.stream = StartQuery(step, 0);
-		CheckColumns(*state.stream);
+		CheckColumns(state.stream->ColumnCount(), "the query");
 		state.connection = std::move(home.connections.back());
 		home.connections.pop_back();
 		state.rows_given = 0;
@@ -1175,10 +1175,7 @@ void PlExecutor::Call(const PlStep &step) {
 		throw InvalidInputException("the calls are nested too deep: %llu procedures", PL_MAX_CALLS);
 	}
 	auto &state = GetCallState(step);
-	if (state.procedure->signature.returns_rows) {
-		throw NotImplementedException("the procedure %s returns rows, a CALL in a body has no place for them",
-		                              step.procedure.ToString());
-	}
+	CheckCalledRows(step, *state.procedure);
 	auto callee = make_uniq<PlExecutor>(*state.procedure, *stack);
 	if (!state.inputs.empty()) {
 		state.result.Reset();
@@ -1292,6 +1289,21 @@ idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argumen
 	                      parameter.GetIdentifierName(), argument.ToString());
 }
 
+void PlExecutor::CheckCalledRows(const PlStep &step, const PlProcedure &procedure) const {
+	auto has_rows = procedure.signature.returns_rows.has_value();
+	if (step.returns_rows && !has_rows) {
+		throw BinderException("the procedure %s returns no rows: use CALL without RETURN QUERY",
+		                      step.procedure.ToString());
+	}
+	if (!step.returns_rows && has_rows) {
+		throw BinderException("the procedure %s returns rows: use RETURN QUERY CALL to pass them on",
+		                      step.procedure.ToString());
+	}
+	if (has_rows) {
+		CheckColumns(procedure.program->columns.size(), "the procedure");
+	}
+}
+
 void PlExecutor::EndCall(PlExecutor &callee) {
 	auto &step = program.steps[current];
 	try {
@@ -1312,6 +1324,16 @@ void PlExecutor::EndCall(PlExecutor &callee) {
 		if (step.takes_code) {
 			// the last one, as in SQL Server: it may be the variable of a result too
 			Store(step.slot, values.back());
+		}
+		if (step.returns_rows) {
+			auto given = callee.TakeRows();
+			DataChunk chunk;
+			chunk.Initialize(context, callee.program.columns);
+			for (given->Scan(chunk); chunk.size() > 0; given->Scan(chunk)) {
+				AppendRows(chunk, 0);
+				chunk.Reset();
+			}
+			StoreCounts({NumericCast<int64_t>(given->Count())});
 		}
 	} catch (std::exception &ex) {
 		ThrowAtPlace(ex, step.location, program.body);

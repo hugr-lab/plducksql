@@ -145,7 +145,7 @@ private:
 	void ReturnQuery(const PlStep &step);
 	//! A chunk of the query. False: that was all
 	bool ReturnChunk(const PlStep &step);
-	void CheckColumns(QueryResultStream<> &stream) const;
+	void CheckColumns(idx_t column_count, const char *source) const;
 	void AppendRows(DataChunk &chunk, idx_t row);
 	bool CanBatch(const PlStep &step);
 	//! The variables of a row that the query of the step uses
@@ -185,6 +185,8 @@ private:
 	void BindArguments(const PlStep &step, StepState &state);
 	//! The slot of the variable that stands in the place of an OUT or INOUT parameter
 	idx_t FindOutput(const PlStep &step, const ParsedExpression &argument, const Identifier &parameter) const;
+	//! Before it runs: whether its rows have a place
+	void CheckCalledRows(const PlStep &step, const PlProcedure &procedure) const;
 	//! The procedure has ended
 	void EndCall(PlExecutor &callee);
 	//! What DuckDB does for a statement before it starts

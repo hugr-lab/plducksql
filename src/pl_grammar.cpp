@@ -279,6 +279,14 @@ private:
 			call->Cast<PlCall>().target = Name(list.GetChild(0));
 			return call;
 		}
+		if (rule("PlReturnCall")) {
+			// PlReturnCall <- 'RETURN' 'QUERY' CallStatement ';'
+			auto statement = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(2));
+			transformer.PivotEntryCheck("block");
+			auto call = Call(statement->Cast<CallStatement>(), location);
+			call->Cast<PlCall>().returns_rows = true;
+			return call;
+		}
 		if (rule("PlRaise")) {
 			return Raise(list, location);
 		}
@@ -731,7 +739,7 @@ public:
 //! The end of each statement is in its rule: a rule that stops halfway gives way to the next one
 constexpr const char *STATEMENT_RULE =
     "PlStatement <- PlTransaction / PlInnerBlock / PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
-    "PlReturnNext / PlReturnQuery / PlReturn / PlRaise / PlAssignCall / PlAssignQuery / PlAssignRow / "
+    "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaise / PlAssignCall / PlAssignQuery / PlAssignRow / "
     "PlAssignExpression / PlSql";
 
 //! The rules of the language. Names, types, expressions, queries and statements are DuckDB's own rules
@@ -761,6 +769,7 @@ constexpr const char *BODY_RULES[] = {
     "PlReturn <- 'RETURN' Expression? ';'",
     "PlReturnNext <- 'RETURN' 'NEXT' List(Expression) ';'",
     "PlReturnQuery <- 'RETURN' 'QUERY' SelectStatement ';'",
+    "PlReturnCall <- 'RETURN' 'QUERY' CallStatement ';'",
     "PlAssignCall <- ColId ':=' CallStatement ';'",
     "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'",
     "PlRaiseValue <- ',' Expression",

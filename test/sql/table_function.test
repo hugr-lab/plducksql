@@ -498,7 +498,7 @@ FROM p(1);
 statement error
 DO $$ BEGIN CALL p(1); END $$;
 ----
-returns rows, a CALL in a body has no place for them
+returns rows: use RETURN QUERY CALL to pass them on
 
 query I
 SELECT count(*) FROM log;
@@ -517,6 +517,108 @@ statement error
 CALL rows_and_out();
 ----
 gives both rows and OUT parameters
+
+# RETURN QUERY CALL passes the rows on, cast to the columns of the caller, and sets FOUND and ROW_COUNT
+statement ok
+CREATE TABLE seen (n INT);
+
+statement ok
+CREATE PROCEDURE items(n INT, OUT twice INT) RETURNS TABLE (i BIGINT, s VARCHAR) AS $$ BEGIN
+  INSERT INTO seen VALUES (n);
+  twice := n * 2;
+  RETURN QUERY SELECT i, 'row ' || i FROM range(n) r(i);
+END $$;
+
+statement ok
+CREATE PROCEDURE outer_items(n INT) RETURNS TABLE (a VARCHAR, b VARCHAR) AS $$ DECLARE t INT; BEGIN
+  RETURN NEXT 'first', NULL;
+  RETURN QUERY CALL items(n, t);
+  RETURN NEXT 'count ' || row_count, 'twice ' || t || ' ' || found;
+  RETURN QUERY CALL items(twice => t, n => 0);
+  RETURN NEXT 'count ' || row_count, 'twice ' || t || ' ' || found;
+END $$;
+
+query II
+CALL outer_items(2);
+----
+first	NULL
+0	row 0
+1	row 1
+count 2	twice 4 true
+count 0	twice 0 false
+
+# many rows, through several calls
+statement ok
+CREATE PROCEDURE descend(n INT) RETURNS TABLE (d INT, i INT) AS $$ BEGIN
+  IF n > 0 THEN RETURN QUERY CALL descend(n - 1); END IF;
+  RETURN QUERY SELECT n, i FROM range(5000) r(i);
+END $$;
+
+statement ok
+CREATE PROCEDURE count_items() RETURNS TABLE (d INT, i INT) AS $$ DECLARE c INT; BEGIN
+  RETURN QUERY CALL descend(20);
+  c := row_count;
+  INSERT INTO seen VALUES (c);
+END $$;
+
+statement ok
+CALL count_items();
+
+query I
+SELECT max(n) FROM seen;
+----
+105000
+
+statement ok
+DELETE FROM seen;
+
+# what does not fit is seen before the procedure runs
+statement ok
+CREATE PROCEDURE one_column() RETURNS TABLE (a INT) AS $$ DECLARE t INT; BEGIN RETURN QUERY CALL items(1, t); END $$;
+
+statement error
+CALL one_column();
+----
+the procedure gives 2 columns, RETURNS TABLE has 1
+
+statement ok
+CREATE PROCEDURE silent() AS $$ BEGIN INSERT INTO seen VALUES (7); END $$;
+
+statement ok
+CREATE PROCEDURE from_silent() RETURNS TABLE (a INT) AS $$ BEGIN RETURN QUERY CALL silent(); END $$;
+
+statement error
+CALL from_silent();
+----
+returns no rows: use CALL without RETURN QUERY
+
+query I
+SELECT count(*) FROM seen;
+----
+0
+
+statement ok
+CREATE PROCEDURE bad_cast() RETURNS TABLE (a INT, b INT) AS $$ DECLARE t INT; BEGIN RETURN QUERY CALL items(1, t); END $$;
+
+statement error
+CALL bad_cast();
+----
+Could not convert string 'row 0' to INT32
+
+query I
+SELECT count(*) FROM seen;
+----
+0
+
+statement error
+DO $$ BEGIN RETURN QUERY CALL silent(); END $$;
+----
+RETURN QUERY needs RETURNS TABLE
+
+statement error
+CREATE FUNCTION calls() RETURNS TABLE (a INT) AS $$ BEGIN RETURN QUERY CALL silent(); END $$;
+----
+a function only reads: CALL needs a procedure or a block
 
 # EXPORT writes what IMPORT reads
 statement ok

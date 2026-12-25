@@ -232,7 +232,8 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! CALL p(a, n => x), code := CALL p(..): a procedure of the language, looked up when it is reached
+//! CALL p(a, n => x), code := CALL p(..), RETURN QUERY CALL p(..): a procedure of the language, looked up when it is
+//! reached
 class PlCall : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::CALL;
@@ -243,6 +244,8 @@ public:
 	QualifiedName name;
 	//! The variable that takes the return code, may be empty
 	Identifier target;
+	//! Its rows become rows of the result
+	bool returns_rows = false;
 	//! In the place of an OUT or INOUT parameter stands the name of a variable
 	vector<FunctionArgument> arguments;
 

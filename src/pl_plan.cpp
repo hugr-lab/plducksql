@@ -100,6 +100,7 @@ unique_ptr<PlPlanNode> BuildRaise(PlRaise &raise) {
 unique_ptr<PlPlanNode> BuildCall(PlCall &call) {
 	auto result = make_uniq<PlPlanNode>(PlPlanType::CALL, call.location);
 	result->procedure = call.name;
+	result->returns_rows = call.returns_rows;
 	if (!call.target.empty()) {
 		result->targets.push_back(call.target);
 	}
@@ -232,7 +233,8 @@ string PlPlanNode::ToString() const {
 		return StringUtil::Join(values, values.size(), ", ",
 		                        [](const unique_ptr<ParsedExpression> &value) { return value->ToString(); });
 	case PlPlanType::CALL:
-		return (targets.empty() ? "" : Quoted(targets[0]) + " := ") + procedure.ToString() + "(" +
+		return (returns_rows ? "RETURN QUERY " : "") + (targets.empty() ? "" : Quoted(targets[0]) + " := ") +
+		       procedure.ToString() + "(" +
 		       StringUtil::Join(arguments, arguments.size(), ", ",
 		                        [](const FunctionArgument &argument) {
 			                        auto name = argument.HasName() ? Quoted(argument.GetName()) + " => " : "";

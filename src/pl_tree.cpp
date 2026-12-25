@@ -181,6 +181,7 @@ unique_ptr<PlNode> PlCall::Copy() const {
 	auto result = make_uniq<PlCall>(location);
 	result->name = name;
 	result->target = target;
+	result->returns_rows = returns_rows;
 	for (auto &argument : arguments) {
 		result->arguments.push_back(argument.Copy());
 	}
@@ -234,6 +235,9 @@ public:
 			break;
 		case PlNodeType::CALL: {
 			auto &call = node.Cast<PlCall>();
+			if (call.returns_rows) {
+				CheckRows("RETURN QUERY", node.location);
+			}
 			if (!call.target.empty()) {
 				CheckTargets({call.target}, node.location);
 				if (IsRecord(call.target)) {
@@ -244,12 +248,7 @@ public:
 			break;
 		}
 		case PlNodeType::RETURN_ROWS:
-			if (!has_rows) {
-				throw BinderException(node.location,
-				                      "%s needs RETURNS TABLE (..) in the header of its function or "
-				                      "procedure",
-				                      node.Cast<PlReturnRows>().query ? "RETURN QUERY" : "RETURN NEXT");
-			}
+			CheckRows(node.Cast<PlReturnRows>().query ? "RETURN QUERY" : "RETURN NEXT", node.location);
 			break;
 		case PlNodeType::EXIT:
 			CheckExit(node.Cast<PlExit>());
@@ -329,6 +328,13 @@ private:
 					                      target.GetIdentifierName());
 				}
 			}
+		}
+	}
+
+	void CheckRows(const char *words, QueryLocation location) const {
+		if (!has_rows) {
+			throw BinderException(location, "%s needs RETURNS TABLE (..) in the header of its function or procedure",
+			                      words);
 		}
 	}
 

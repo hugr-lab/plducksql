@@ -44,7 +44,7 @@ SELECT id, path_cost(id) FROM tree;
 | table function | the same with `RETURNS TABLE (a type, ..)` |
 | procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] AS $$ .. $$` |
 | call | `f(x)` in an expression, `FROM f(x)` and `FROM t, f(t.x)`, `CALL p(..)`; arguments by place or by name |
-| call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter; `rc := CALL p(a, x);` takes the return code |
+| call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter; `rc := CALL p(a, x);` takes the return code, `RETURN QUERY CALL p(a, x);` the rows |
 | result | `RETURN value;` in a function, `RETURN QUERY <query>;` and `RETURN NEXT value, ..;` for rows, `RETURN n;` in a procedure |
 | table variable | `t TABLE (key BIGINT, v BIGINT);` in `DECLARE`, `SHARED t TABLE (..)`; `t := <query>;`, `INSERT INTO t ..`, `FROM t` |
 | removal | `DROP FUNCTION [IF EXISTS] f`, `DROP PROCEDURE [IF EXISTS] p` |
@@ -173,8 +173,10 @@ A function that returns a query gets its speed from the batch.
   same words in a query, a macro or the body of a function are an error and nothing is written. `EXPLAIN CALL` does not
   run the procedure.
 - A procedure with `RETURNS TABLE` runs to its end before its first row leaves, even if nobody reads them all.
-- `CALL` refuses one that has rows and `OUT` parameters: it has one result to give. In a body a `CALL` of a procedure
-  with rows is an error for now, as there is no place for them.
+- `CALL` refuses one that has rows and `OUT` parameters: it has one result to give. In a body
+  `RETURN QUERY CALL p(..)` passes the rows of `p` on as rows of the caller, with the rules of `RETURN QUERY`; `OUT`
+  parameters are set too. A plain `CALL` of a procedure with rows is an error, so that they are not lost unseen, and the
+  number of columns is checked before `p` runs.
 - An argument of a client's `CALL` cannot hold a query, and SQL's `PREPARE` does not take a `CALL`: both are rules of
   DuckDB. In a body an argument may hold a query, and a client's API may prepare a `CALL`.
 - A name that is something else than a procedure is an error of `CREATE`; one that does not exist yet is looked up when
@@ -234,7 +236,7 @@ One pull request each:
 3. **done** `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code;
    `plducksql_functions()`.
 4. **done** The table function; rows from a procedure; `rc := CALL p(..)`.
-5. Table variables, local, then `SHARED`.
+5. `RETURN QUERY CALL p(..)`; table variables, local, then `SHARED`.
 6. `ANY` and `VARIADIC`.
 
 ## Enforcement & security
