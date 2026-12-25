@@ -34,9 +34,11 @@ struct PlMarkedStatement {
 //! Whether a column has the same name is seen when DuckDB binds the statement: that is an error then.
 //! With is_expression the statement is SELECT <expression>, where the names outside of the inner queries see all
 //! variables.
-//! With values, one for each variable, the used ones are put in their place. No conflict of names is found then
+//! With values, one for each variable, the used ones are put in their place. With a table they become its columns, with
+//! the name of the parameter. No conflict of names is found in either case
 PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression,
-                                optional_ptr<const vector<Value>> values = nullptr);
+                                optional_ptr<const vector<Value>> values = nullptr,
+                                const Identifier &table = Identifier());
 
 //! Finds the variable that the names of a column, as in label.name.field, mean. Returns how many of them are its name:
 //! 2 with the label, 0 when they are no variable. Throws for a field of a record that has no row yet. A field of a

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pl_batch.hpp"
 #include "pl_connection.hpp"
 #include "pl_program.hpp"
 #include "pl_variables.hpp"
@@ -9,6 +10,11 @@
 #include "duckdb/execution/expression_executor.hpp"
 
 namespace plducksql {
+
+//! From how many rows on a query runs once for all of them, 0: never. The answers are the same. Below the default a
+//! query for each row is faster
+constexpr const char *PL_BATCH_SETTING = "plducksql_batch_rows";
+constexpr const idx_t PL_BATCH_ROWS = 8;
 
 //! The rows of a FOR that are still to come
 struct PlCursor {
@@ -39,6 +45,8 @@ public:
 
 	//! The variables, a column for each slot. The parameters are set here before the run
 	DataChunk frame;
+	//! How many queries were run
+	idx_t query_count = 0;
 
 public:
 	void Run();
@@ -55,6 +63,10 @@ private:
 		bool writes = false;
 		//! Whether DuckDB has found no conflict of names, for a statement that gets values in place of variables
 		bool is_checked = false;
+		//! RUN: whether the query may serve all taken rows at once. Not set: nobody has looked
+		optional<bool> can_batch;
+		//! .. and what it gives then
+		PlQueryLook look;
 		DataChunk result;
 	};
 
@@ -73,10 +85,22 @@ private:
 	void Advance();
 	//! Runs the query of the step for each of the taken rows
 	void RunQuery(const PlStep &step);
+	//! Runs it once for all of them. The columns get the values of the only row that each has, or NULL. False: it has
+	//! to run row by row, which gives the same answer or the right error
+	bool RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts);
+	void FillFromBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts);
+	bool CanBatch(const PlStep &step);
+	//! The variables of a row that the query of the step uses
+	identifier_map_t<BoundParameterData> GetParameters(const PlStep &step, idx_t row);
+	PlConnection &GetConnection();
 	//! Runs it for one row: the values of the targets go to the result. Returns ROW_COUNT, nothing for DDL
 	optional_idx RunQueryForRow(const PlStep &step, idx_t row, DataChunk &result, idx_t position);
 	//! The same for a query that gives a RECORD its row
 	void RunQueryForRecord(const PlStep &step);
+	//! The row as a value. Its number of rows is added to the counts
+	Value RunQueryForRecordOfRow(const PlStep &step, idx_t row, vector<int64_t> &counts);
+	//! Sets FOUND and ROW_COUNT of the taken rows
+	void StoreCounts(const vector<int64_t> &counts);
 	//! Starts it on the first of the idle connections
 	unique_ptr<QueryResultStream<>> StartQuery(const PlStep &step, idx_t row);
 	//! The statement with the values in place of the variables, so that a rewriter can send all of it to an attached
@@ -100,6 +124,7 @@ private:
 	ClientContext &context;
 	const PlProgram &program;
 	const idx_t count;
+	idx_t batch_rows = PL_BATCH_ROWS;
 	//! The types of the slots, with those of the FOR loops that ran
 	vector<LogicalType> types;
 	//! The next step of each row

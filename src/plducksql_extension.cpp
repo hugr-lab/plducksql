@@ -1,11 +1,13 @@
 #include "plducksql_extension.hpp"
 
+#include "pl_executor.hpp"
 #include "pl_function.hpp"
 #include "pl_grammar.hpp"
 #include "pl_plan_function.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
 namespace plducksql {
@@ -22,6 +24,10 @@ void LoadInternal(ExtensionLoader &loader) {
 	RegisterPlVariables(loader);
 	RegisterPlFunctions(loader);
 	RegisterPlGrammar(loader);
+	DBConfig::GetConfig(loader.GetDatabaseInstance())
+	    .AddExtensionOption(Identifier(PL_BATCH_SETTING),
+	                        "From how many calls of a plducksql function on its queries run once for all, 0: never",
+	                        LogicalType::UBIGINT, Value::UBIGINT(PL_BATCH_ROWS));
 }
 
 } // namespace

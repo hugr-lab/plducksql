@@ -79,9 +79,15 @@ DuckDB hands a function up to 2048 calls at once. They go through the body toget
 
   where `batch` holds the variables the query uses. DuckDB removes the correlation. A row without a hit gets `NULL`, a
   second hit is the error of an assignment, and the number of hits gives `FOUND` and `ROW_COUNT`.
-- **Row by row** is the other path, with the same answer. It is taken for a batch of one, for a query DuckDB cannot
-  decorrelate, such as `LIMIT x` with a variable, and for a query with a volatile function: a query without variables
-  would give `random()` once for the whole batch.
+- **Row by row** is the other path, with the same answer. The plan of the query is looked at first, with the variables of
+  one row; that finds conflicts of names too. This path is taken for
+  - fewer than 8 rows, where it is faster. `SET plducksql_batch_rows` changes the number, 0 switches batches off;
+  - a volatile function or a sample: each call has its own `random()`;
+  - a remote database, which gets the whole query with the values of a call;
+  - a query that failed on the batch. DuckDB cannot decorrelate `LIMIT x` with a variable, and a batch may compute a value
+    that no single call looks at. Nothing was written, so the rows run again one by one and give the answer or the error.
+- The query of a `FOR` still runs for each row: a batch would not keep the order of its rows.
+- Where the query leaves the order open, as `list(x)` without `ORDER BY`, the two paths may differ.
 - The order in which calls reach a step is not defined. Nothing depends on it, as a function does not write.
 - An error in one call ends the query, as in any function of DuckDB.
 
@@ -96,7 +102,10 @@ calls:
 | the walk up a tree | 98,304 | - | 174 ms | 15 ms |
 
 20 of 22 bodies gave the same answer or the same error on both paths. The two others are `LIMIT x` and `OFFSET x`;
-`random()` differed in a check of its own. The probe did not look at conflicts of names in a batch.
+`random()` differed in a check of its own.
+
+Step 2 as built, one thread, the same machine, 2048 calls: one lookup 262 ms row by row and 8 ms on a batch, the walk up
+the tree 1089 ms and 6 ms.
 
 What remains against SQL by hand is the query repeated for every 2048 calls. Larger batches are not in this spec.
 
@@ -172,7 +181,7 @@ A function that returns a query gets its speed from the batch.
 One pull request each:
 
 1. **done** `CREATE`, `DROP` and storage; the scalar function, row by row for queries; the inlined function.
-2. Queries on a batch, with the two paths compared by every test of functions.
+2. **done** Queries on a batch, with the two paths compared by every test of functions.
 3. `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code;
    `plducksql_functions()`.
 4. The table function; rows from a procedure.
@@ -207,6 +216,6 @@ One pull request each:
 
 ## Follow-ups
 
-Turns of a loop on a batch, and other rules that rewrite the procedure plan; larger batches; `EXCEPTION` and
-transactions; `UPDATE`, `DELETE` and lazy filling of table variables; other `SHARED` variables; code shared between
-connections; the contract with a platform.
+The query of a `FOR` and turns of a loop on a batch, and other rules that rewrite the procedure plan; larger batches;
+`EXCEPTION` and transactions; `UPDATE`, `DELETE` and lazy filling of table variables; other `SHARED` variables; code
+shared between connections; the contract with a platform.

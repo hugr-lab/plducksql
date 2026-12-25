@@ -32,7 +32,7 @@ public:
 	//! Lets the transaction go on after an error of a query. Only when nothing was written: nothing is undone
 	static void ForgetError(ClientContext &context);
 
-	ClientContext &GetContext() {
+	ClientContext &GetContext() const {
 		return *connection.context;
 	}
 	//! Plans the statement and starts it. The rows are read from the stream; an error is thrown
