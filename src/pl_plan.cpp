@@ -6,7 +6,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 
-namespace duckdb {
+namespace plducksql {
 
 namespace {
 
@@ -201,4 +201,4 @@ unique_ptr<PlPlanNode> BuildPlPlan(unique_ptr<PlBlock> block) {
 	return BuildBlock(*block);
 }
 
-} // namespace duckdb
+} // namespace plducksql

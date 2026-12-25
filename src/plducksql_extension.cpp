@@ -6,24 +6,28 @@
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
-namespace duckdb {
+namespace plducksql {
 
 namespace {
 
-void PlducksqlVersionFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+void VersionFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.Reference(Value(PlducksqlExtension().Version()), count_t(args.size()));
 }
 
 void LoadInternal(ExtensionLoader &loader) {
-	loader.RegisterFunction(ScalarFunction("plducksql_version", {}, LogicalType::VARCHAR, PlducksqlVersionFunction));
+	loader.RegisterFunction(ScalarFunction("plducksql_version", {}, LogicalType::VARCHAR, VersionFunction));
 	RegisterPlPlanFunction(loader);
 	RegisterPlGrammar(loader);
 }
 
 } // namespace
 
+} // namespace plducksql
+
+namespace duckdb {
+
 void PlducksqlExtension::Load(ExtensionLoader &loader) {
-	LoadInternal(loader);
+	plducksql::LoadInternal(loader);
 }
 
 std::string PlducksqlExtension::Name() {
@@ -43,6 +47,6 @@ std::string PlducksqlExtension::Version() const {
 extern "C" {
 
 DUCKDB_CPP_EXTENSION_ENTRY(plducksql, loader) {
-	duckdb::LoadInternal(loader);
+	plducksql::LoadInternal(loader);
 }
 }

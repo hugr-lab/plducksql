@@ -3,9 +3,11 @@
 #include "pl_tree.hpp"
 
 namespace duckdb {
-
 class ExtensionLoader;
 class ClientContext;
+} // namespace duckdb
+
+namespace plducksql {
 
 //! The tree of a body, read as DO would read it on this connection
 unique_ptr<PlBlock> ParsePlBlock(ClientContext &context, const string &body);
@@ -16,4 +18,4 @@ optional_ptr<PlBlock> GetPlBlock(SQLStatement &statement);
 //! Makes DO a statement of every connection, open or to come
 void RegisterPlGrammar(ExtensionLoader &loader);
 
-} // namespace duckdb
+} // namespace plducksql

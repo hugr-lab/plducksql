@@ -10,7 +10,7 @@
 
 #include <iostream>
 
-using namespace duckdb;
+using namespace plducksql;
 
 static int failures = 0;
 

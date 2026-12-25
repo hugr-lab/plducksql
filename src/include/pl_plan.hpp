@@ -2,7 +2,7 @@
 
 #include "pl_tree.hpp"
 
-namespace duckdb {
+namespace plducksql {
 
 enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE };
 
@@ -41,4 +41,4 @@ public:
 //! Takes the leaves out of the tree
 unique_ptr<PlPlanNode> BuildPlPlan(unique_ptr<PlBlock> block);
 
-} // namespace duckdb
+} // namespace plducksql

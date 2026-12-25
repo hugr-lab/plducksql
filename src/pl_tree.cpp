@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace duckdb {
+namespace plducksql {
 
 namespace {
 
@@ -272,4 +272,4 @@ void CheckPlTree(PlBlock &block) {
 	check.VisitNode(block);
 }
 
-} // namespace duckdb
+} // namespace plducksql

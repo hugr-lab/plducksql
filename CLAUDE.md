@@ -48,6 +48,7 @@ from passing: raise it as the suite grows.
 - DuckDB's conventions: tabs for indentation, at most 120 columns, `[u]int(8..64)_t` and `idx_t`,
   `unique_ptr`/`optional_ptr`/`reference`, never raw pointers or `const_cast`, braces always, short comments.
   `clang-format` (pin 11.0.1) before committing.
+- Our code is in `namespace plducksql`; only the class of the extension is in `duckdb`, where its loader looks for it.
 - Names: files `snake_case`, types and functions `PascalCase`, variables `snake_case`.
 - Prefer sqllogictest; every feature lands with tests.
 

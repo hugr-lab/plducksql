@@ -22,7 +22,7 @@
 #include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 
-namespace duckdb {
+namespace plducksql {
 
 namespace {
 
@@ -522,4 +522,4 @@ void RegisterPlGrammar(ExtensionLoader &loader) {
 	}
 }
 
-} // namespace duckdb
+} // namespace plducksql
