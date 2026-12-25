@@ -456,8 +456,8 @@ constexpr const char *BODY_RULES[] = {
     "PlLoop <- PlLabel? 'LOOP' PlStatement* 'END' 'LOOP' ';'",
     "PlWhile <- PlLabel? 'WHILE' Expression 'LOOP' PlStatement* 'END' 'LOOP' ';'",
     "PlFor <- PlLabel? 'FOR' ColId 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'",
-    "PlForRow <- PlLabel? 'FOR' Parens(List(ColId)) 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' "
-    "'LOOP' ';'",
+    ("PlForRow <- PlLabel? 'FOR' Parens(List(ColId)) 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' "
+     "'LOOP' ';'"),
     "PlMaterialize <- 'MATERIALIZE'",
     "PlExit <- 'EXIT' ColId? PlWhen? ';'",
     "PlContinue <- 'CONTINUE' ColId? PlWhen? ';'",
