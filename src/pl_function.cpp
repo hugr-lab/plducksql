@@ -293,20 +293,22 @@ void ExecuteCall(DataChunk &arguments, ExpressionState &state, Vector &result) {
 		return;
 	}
 	for (idx_t attempt = 0;; attempt++) {
+		ErrorData error;
 		try {
 			RunCall(call, context, arguments, count, is_constant, result);
 			return;
 		} catch (std::exception &ex) {
-			ErrorData error(ex);
-			if (Exception::InvalidatesDatabase(error.Type())) {
-				throw;
-			}
-			// a function writes nothing. Who caught the error, as TRY or the planner of DuckDB, may go on
-			PlConnection::ForgetError(context);
-			// the error of a call on another thread, which will show it
-			if (!PlConnection::IsAborted(error) || attempt == MAX_ATTEMPTS) {
-				throw;
-			}
+			error = ErrorData(ex);
+		}
+		// thrown here and not in the catch, see ErrorAtPlace
+		if (Exception::InvalidatesDatabase(error.Type())) {
+			error.Throw();
+		}
+		// a function writes nothing. Who caught the error, as TRY or the planner of DuckDB, may go on
+		PlConnection::ForgetError(context);
+		// the error of a call on another thread, which will show it
+		if (!PlConnection::IsAborted(error) || attempt == MAX_ATTEMPTS) {
+			error.Throw();
 		}
 	}
 }

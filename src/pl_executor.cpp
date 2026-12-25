@@ -48,10 +48,15 @@ PlExecutor::PlExecutor(ClientContext &context, const PlProgram &program, idx_t c
 void PlExecutor::Run() {
 	while (TakeRows()) {
 		auto &step = program.steps[current];
+		// not an empty ErrorData: that costs as much as a short step
+		optional<ErrorData> error;
 		try {
 			Execute(step);
 		} catch (std::exception &ex) {
-			ThrowAtPlace(ex, step.location, program.body);
+			error = ErrorAtPlace(ex, step.location, program.body);
+		}
+		if (error) {
+			error->Throw();
 		}
 	}
 }

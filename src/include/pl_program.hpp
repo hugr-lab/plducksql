@@ -2,6 +2,7 @@
 
 #include "pl_plan.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/planner/expression.hpp"
 
 namespace duckdb {
@@ -97,7 +98,8 @@ unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<Parse
                                         const LogicalType &type, const vector<PlVisibleVariable> &visible,
                                         const vector<LogicalType> &slots, StatementProperties &properties);
 
-//! Throws the exception being handled, with the line of the body. To be called in a catch
-[[noreturn]] void ThrowAtPlace(std::exception &ex, QueryLocation location, const string &body);
+//! The error with the line of the body. To be thrown after the catch, not in it: MSVC frees the stack below only when
+//! the catch ends, and an error goes up through all calls of a recursion
+ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const string &body);
 
 } // namespace plducksql
