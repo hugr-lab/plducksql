@@ -1,6 +1,6 @@
 # Spec 005: the walk of a platform and dynamic SQL
 
-- **Status**: draft
+- **Status**: accepted
 - **Date**: 2026-12-25
 - **Author**: Vladimir Gribanov
 
