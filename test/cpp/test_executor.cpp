@@ -2,6 +2,7 @@
 #include "pl_connection.hpp"
 #include "pl_executor.hpp"
 #include "pl_grammar.hpp"
+#include "pl_variables.hpp"
 #include "plducksql_extension.hpp"
 #include "test.hpp"
 
@@ -228,6 +229,41 @@ static void TestFailingBlocks(DuckDB &db) {
 	Check(wrong == 0, "failing blocks beside a join: " + to_string(wrong.load()) + " wrong answers");
 }
 
+//! What an attached database gets: the values in place of the variables, of the same types
+static void TestInsertedValues(Connection &con) {
+	auto made = con.Query("SELECT 7::BIGINT AS a, 'it''s' AS b, DATE '2026-01-03' AS c, 1.50::DECIMAL(9, 2) AS d, "
+	                      "NULL::INT AS e, [1, NULL] AS f, {'x': 1, 'y': 'z'} AS g, 'ab'::BLOB AS h, "
+	                      "TIMESTAMPTZ '2026-01-03 10:00:00+01' AS i, INTERVAL 3 DAY AS j, 'nan'::DOUBLE AS k, "
+	                      "MAP {'m': 1.5} AS l, uuid() AS m");
+	Check(!made->HasError(), "the values to insert" + (made->HasError() ? made->GetError() : ""));
+	auto row = made->Fetch();
+	vector<PlQueryVariable> variables;
+	vector<Value> values;
+	for (idx_t i = 0; i < made->ColumnCount(); i++) {
+		variables.push_back({made->GetNames()[i], made->GetTypes()[i], true, Identifier("lab")});
+		values.push_back(row->GetValue(i, 0));
+	}
+	for (idx_t i = 0; i < values.size(); i++) {
+		auto name = variables[i].name.GetIdentifierName();
+		for (auto &text : {"SELECT " + name,
+		                   "SELECT lab." + name + " AS other WHERE lab." + name + " IS NOT DISTINCT FROM " + name}) {
+			Parser parser(*con.context);
+			parser.ParseQuery(text);
+			auto marked = MarkVariables(*parser.statements[0], variables, false, values);
+			Check(marked.used.empty() && parser.statements[0]->named_param_map.empty(), text + ": a parameter is left");
+			auto result = con.Query(std::move(parser.statements[0]));
+			if (result->HasError()) {
+				Check(false, text + ": " + result->GetError());
+				continue;
+			}
+			auto chunk = result->Fetch();
+			Check(result->GetTypes()[0] == values[i].type() && chunk && chunk->size() == 1 &&
+			          Value::NotDistinctFrom(chunk->GetValue(0, 0), values[i]),
+			      text + ": another value or type, " + result->GetTypes()[0].ToString());
+		}
+	}
+}
+
 static void TestSource() {
 	CheckDuckDBSource(DuckDB::SourceID());
 	string error;
@@ -274,6 +310,7 @@ void TestExecutor() {
 	TestLoopOfManyRows(con);
 	TestCounterBesideWrites(con);
 	TestReplacedQueries(con);
+	TestInsertedValues(con);
 	TestSource();
 	TestCancel(con, "DO $$ DECLARE i BIGINT := 0; BEGIN LOOP i := i + 1; END LOOP; END $$");
 	TestCancel(con, "DO $$ BEGIN SELECT sum(sin(i)) FROM range(100000000000) r(i); END $$");

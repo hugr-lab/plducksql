@@ -61,6 +61,13 @@ public:
 using pl_statements_t = vector<unique_ptr<PlNode>>;
 
 struct PlVariable {
+	//! The type of a RECORD: a row whose columns come with each assignment. A walk does not visit it
+	static constexpr const LogicalTypeId RECORD = LogicalTypeId::UNKNOWN;
+
+	bool IsRecord() const {
+		return type.id() == RECORD;
+	}
+
 	Identifier name;
 	QueryLocation location;
 	LogicalType type;
@@ -153,10 +160,12 @@ public:
 	Identifier label;
 	unique_ptr<ParsedExpression> condition;
 	unique_ptr<SQLStatement> query;
-	//! The variables of a FOR
+	//! The variables of a FOR: its own, or a RECORD that is declared around it
 	vector<Identifier> targets;
 	//! FOR (a, b): a variable per column. FOR x: the value of a single column, or a record
 	bool by_column = false;
+	//! FOR x IN MATERIALIZE: all rows are read before the first turn
+	bool materialize = false;
 	pl_statements_t statements;
 
 public:

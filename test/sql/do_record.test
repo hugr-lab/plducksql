@@ -1,0 +1,135 @@
+# name: test/sql/do_record.test
+# description: spec 002 - RECORD, a row whose columns come with each assignment
+# group: [sql]
+
+require plducksql
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, 'v' || i AS s FROM range(5) r(i);
+
+statement ok
+CREATE TABLE log(id INT, m VARCHAR);
+
+statement error
+DO $$
+<<b>> DECLARE r RECORD; q record := {'x': 1}; n BIGINT; f BOOLEAN;
+BEGIN
+  r := (SELECT id, s FROM t WHERE id = 3);
+  n := row_count;
+  INSERT INTO log VALUES (1, r.id || r.s || n || b.r.s);
+  -- a query may read what it replaces, and give other columns
+  r := SELECT r.id + 1 AS id, r.s || '!' AS s, true AS more;
+  INSERT INTO log SELECT 2, r.s || r.more FROM t WHERE t.id = r.id;
+  -- one column is still a field
+  r := SELECT count(*) AS c FROM t;
+  INSERT INTO log VALUES (3, r.c);
+  -- a row from an expression, from another record, from a query inside
+  r := {'c': r.c + 1, 'd': 'x'};
+  q := r;
+  r := struct_insert((SELECT q), e := 7);
+  INSERT INTO log VALUES (4, q.c || q.d || r.e);
+  -- no row: the columns are known, the values are NULL
+  r := SELECT id, s FROM t WHERE false;
+  f := found;
+  INSERT INTO log VALUES (5, (r.s IS NULL) || ' ' || (r IS NULL) || ' ' || f);
+  r := SELECT id, s FROM t WHERE id = 1;
+  RAISE EXCEPTION '% %', r, (SELECT string_agg(m, ',' ORDER BY id) FROM log);
+END $$;
+----
+<REGEX>:.*Invalid Input Error: .'id': 1, 's': v1. 3v31v3,v3!true,5,6x7,true true false.*
+
+# FOR takes a declared one, which keeps the last row
+statement ok
+DO $$
+DECLARE r RECORD; text VARCHAR := '';
+BEGIN
+  FOR r IN SELECT id, s FROM t WHERE id < 3 ORDER BY id LOOP
+    text := text || r.s || ' ';
+    -- another row in the body does not disturb the loop
+    r := SELECT 'other' AS o;
+    text := text || r.o || ' ';
+  END LOOP;
+  FOR r IN FROM range(2) g(i) LOOP text := text || r.i || ' '; END LOOP;
+  text := text || 'last ' || r.i;
+  FOR r IN SELECT 1 AS never WHERE false LOOP END LOOP;
+  INSERT INTO log VALUES (10, text);
+END $$;
+
+query T
+SELECT m FROM log WHERE id = 10;
+----
+v0 other v1 other v2 other 0 1 last 1
+
+# declared anew at every turn
+statement error
+DO $$ BEGIN
+  FOR i IN FROM range(2) LOOP
+    DECLARE r RECORD;
+    BEGIN
+      IF i = 1 THEN RAISE EXCEPTION '%', r.a; END IF;
+      r := SELECT 5 AS a;
+    END;
+  END LOOP;
+END $$;
+----
+the record "r" has no row yet
+
+statement error
+DO $$ DECLARE r RECORD; n INT; BEGIN n := SELECT r.a; END $$;
+----
+the record "r" has no row yet
+
+# a record without a row is NULL as a whole
+statement error
+DO $$ DECLARE r RECORD; BEGIN IF r IS NULL THEN RAISE EXCEPTION 'r is %', r; END IF; END $$;
+----
+r is <NULL>
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN r := SELECT id, s FROM t; END $$;
+----
+more than one row for the record
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN r := SELECT 1 AS a, 2 AS A; END $$;
+----
+two columns "A"
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN r := 5; END $$;
+----
+a record takes a row, not a value of type INTEGER
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN r := (SELECT 1) + 1; END $$;
+----
+a record takes a row, not a value of type INTEGER
+
+statement error
+DO $$ DECLARE r RECORD; n INT; BEGIN (r, n) := SELECT 1, 2; END $$;
+----
+the record "r" takes a whole row
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN FOR (r, n) IN SELECT 1, 2 LOOP END LOOP; END $$;
+----
+the variable "r" is already declared
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN r := SELECT id, s FROM t LIMIT 1; RAISE EXCEPTION '%', r.nothing; END $$;
+----
+Could not find key "nothing" in struct
+
+# the word stays free for tables and columns
+query I
+SELECT record FROM (SELECT 1 AS record) materialize;
+----
+1
+
+query TT
+SELECT node, text FROM plducksql_plan('DECLARE r RECORD; BEGIN FOR r IN MATERIALIZE SELECT 1 AS a LOOP END LOOP; END');
+----
+BLOCK	(empty)
+ASSIGN	r RECORD := NULL
+LOOP	FOR r MATERIALIZE
+RUN	SELECT 1 AS a

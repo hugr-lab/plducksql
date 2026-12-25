@@ -2,6 +2,7 @@
 
 #include "pl_connection.hpp"
 #include "pl_program.hpp"
+#include "pl_variables.hpp"
 
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -11,15 +12,18 @@ namespace plducksql {
 
 //! The rows of a FOR that are still to come
 struct PlCursor {
-	//! The rows, read to the end before the first turn, and where the loop is
+	//! The rows that were read ahead, and where the loop is in them
 	unique_ptr<ColumnDataCollection> rows;
 	ColumnDataScanState scan;
+	bool is_scanning = false;
 	//! Or a query that runs along with the loop, on a connection of its own
 	unique_ptr<PlConnection> connection;
 	unique_ptr<QueryResultStream<>> stream;
 	unique_ptr<DataChunk> chunk;
 	idx_t position = 0;
 	idx_t turns = 0;
+	//! What a RECORD gets
+	LogicalType row_type;
 
 public:
 	//! Moves to the next row of the chunk. False: there is none
@@ -46,7 +50,11 @@ private:
 		unique_ptr<ExpressionExecutor> executor;
 		//! RUN, OPEN: the statement with its variables marked
 		unique_ptr<SQLStatement> statement;
-		vector<pair<Identifier, idx_t>> parameters;
+		vector<PlQueryVariable> variables;
+		vector<PlUsedVariable> used;
+		bool writes = false;
+		//! Whether DuckDB has found no conflict of names, for a statement that gets values in place of variables
+		bool is_checked = false;
 		DataChunk result;
 	};
 
@@ -67,11 +75,24 @@ private:
 	void RunQuery(const PlStep &step);
 	//! Runs it for one row: the values of the targets go to the result. Returns ROW_COUNT, nothing for DDL
 	optional_idx RunQueryForRow(const PlStep &step, idx_t row, DataChunk &result, idx_t position);
+	//! The same for a query that gives a RECORD its row
+	void RunQueryForRecord(const PlStep &step);
+	//! Starts it on the first of the idle connections
 	unique_ptr<QueryResultStream<>> StartQuery(const PlStep &step, idx_t row);
+	//! The statement with the values in place of the variables, so that a rewriter can send all of it to an attached
+	//! database. Empty when no such database is there or a value has no SQL text
+	unique_ptr<SQLStatement> InsertValues(const PlStep &step, idx_t row,
+	                                      identifier_map_t<BoundParameterData> &parameters);
+	//! Reads the rest of the queries that run along with a loop: a write must not change what they still have to give
+	void FinishStreams();
+	//! Whether the transaction reaches a database that is not DuckDB's. It may allow one query at a time, as Postgres
+	bool UsesOtherDatabases() const;
+	void ReadAhead(PlCursor &cursor, QueryResultStream<> &stream);
+	void CloseCursor(unique_ptr<PlCursor> &cursor);
 	void Open(const PlStep &step);
 	void Fetch(const PlStep &step);
 	void Close(const PlStep &step);
-	//! Gives a variable of a FOR its type
+	//! Gives a variable of a FOR or a record its type. The value is lost when the type is another one
 	void SetType(idx_t slot, const LogicalType &type);
 	void Jump(const PlStep &step);
 	[[noreturn]] void Raise(const PlStep &step);
@@ -93,8 +114,8 @@ private:
 	unordered_map<idx_t, vector<unique_ptr<PlCursor>>> cursors;
 	DataChunk slice;
 	SelectionVector true_rows;
-	//! Made by the first query
-	unique_ptr<PlConnection> connection;
+	//! Made when a query finds none. More than one only beside a query that runs along with a loop
+	vector<unique_ptr<PlConnection>> connections;
 };
 
 } // namespace plducksql

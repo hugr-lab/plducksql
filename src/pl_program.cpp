@@ -186,14 +186,23 @@ private:
 			for (auto &target : node.targets) {
 				targets.push_back(FindSlot(target));
 			}
-			return Run(std::move(node.children[0]->statement), node.location, std::move(targets), true);
+			auto is_record = records.count(targets[0]) > 0;
+			Run(std::move(node.children[0]->statement), node.location, std::move(targets), true);
+			program.steps.back().is_record = is_record;
+			return;
 		}
 		auto &name = node.targets[0];
 		idx_t slot;
 		if (node.declared_type) {
 			auto type = *node.declared_type;
-			Binder::CreateBinder(context)->BindLogicalType(type);
+			auto is_record = type.id() == PlVariable::RECORD;
+			if (!is_record) {
+				Binder::CreateBinder(context)->BindLogicalType(type);
+			}
 			slot = AddSlot(type);
+			if (is_record) {
+				records.insert(slot);
+			}
 		} else {
 			slot = FindSlot(name);
 		}
@@ -205,6 +214,7 @@ private:
 			AddExpression(step, std::move(node.expression), program.slots[slot]);
 			program.steps.push_back(std::move(step));
 		}
+		program.steps.back().is_record = records.count(slot) > 0;
 		if (node.declared_type) {
 			// only now: the value does not see its own variable
 			variables.push_back({name, slot, true, scopes.back().label});
@@ -270,12 +280,19 @@ private:
 		open_step.statement = std::move(node.children[0]->statement);
 		open_step.is_counter = IsCounter(*open_step.statement);
 		open_step.by_column = node.by_column;
+		open_step.materialize = node.materialize;
 		open_step.visible = VisibleVariables();
+		if (!node.by_column && IsRecord(node.targets[0])) {
+			open_step.is_record = true;
+			open_step.targets.push_back(FindSlot(node.targets[0]));
+			node.targets.clear();
+		}
 		for (auto &target : node.targets) {
 			open_step.targets.push_back(AddSlot(LogicalType(LogicalTypeId::UNKNOWN)));
 			variables.push_back({target, open_step.targets.back(), true, node.label});
 		}
 		auto targets = open_step.targets;
+		auto is_record = open_step.is_record;
 		program.steps.push_back(std::move(open_step));
 
 		// CONTINUE goes to the FETCH, EXIT to the CLOSE
@@ -284,6 +301,7 @@ private:
 		PlStep fetch(PlStepType::FETCH, node.location);
 		fetch.targets = std::move(targets);
 		fetch.open = open;
+		fetch.is_record = is_record;
 		program.steps.push_back(std::move(fetch));
 		for (idx_t i = 1; i < node.children.size(); i++) {
 			Node(*node.children[i]);
@@ -366,6 +384,15 @@ private:
 		return program.slots.size() - 1;
 	}
 
+	bool IsRecord(const Identifier &name) const {
+		for (auto &variable : variables) {
+			if (variable.name == name) {
+				return records.count(variable.slot) > 0;
+			}
+		}
+		return false;
+	}
+
 	idx_t FindSlot(const Identifier &name) const {
 		for (auto &variable : variables) {
 			if (variable.name == name) {
@@ -422,6 +449,7 @@ private:
 	ClientContext &context;
 	PlProgram &program;
 	vector<PlVisibleVariable> variables;
+	unordered_set<idx_t> records;
 	vector<Scope> scopes;
 };
 

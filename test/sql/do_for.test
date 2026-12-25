@@ -105,6 +105,224 @@ SELECT m FROM log WHERE id = 5;
 ----
 24000
 
+# rows are read as the loop goes: the one that fails is never reached. MATERIALIZE reads them all before the first turn
+statement ok
+CREATE OR REPLACE TABLE big AS SELECT i, i AS v FROM range(1000000) r(i);
+
+statement ok
+DO $$ BEGIN FOR r IN SELECT i, CASE WHEN i = 999999 THEN error('last') END AS e FROM big LOOP EXIT; END LOOP; END $$;
+
+statement error
+DO $$ BEGIN FOR r IN MATERIALIZE SELECT i, CASE WHEN i = 999999 THEN error('last') END AS e FROM big LOOP EXIT; END LOOP; END $$;
+----
+last
+
+statement error
+DO $$ BEGIN FOR (a, b) IN MATERIALIZE (SELECT i, CASE WHEN i = 999999 THEN error('last') END FROM big) LOOP EXIT; END LOOP; END $$;
+----
+last
+
+statement error
+DO $$ BEGIN FOR i IN MATERIALIZE FROM generate_series(1, 1000000) g(i) SELECT CASE WHEN i = 1000000 THEN error('last') END LOOP EXIT; END LOOP; END $$;
+----
+last
+
+# what the body changes, the loop does not see, whatever it changes it with: in a table of this transaction or not
+statement ok
+CREATE OR REPLACE TABLE big AS SELECT i, i AS v FROM range(150000) r(i);
+
+foreach big big own_big
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN UPDATE {big} SET v = -1; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN DELETE FROM {big}; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN TRUNCATE {big}; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN DROP TABLE {big}; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN ALTER TABLE {big} DROP COLUMN v; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN INSERT INTO {big} FROM {big}; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN WITH x AS (DELETE FROM {big} RETURNING i) FROM x; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE own_big AS FROM big;
+
+statement error
+DO $$ DECLARE n BIGINT := 0; total BIGINT := 0; BEGIN
+  FOR r IN SELECT i, v FROM {big} LOOP
+    n := n + 1; total := total + r.v;
+    IF n = 3 THEN FOR (c) IN WITH x AS (DELETE FROM {big} RETURNING i) SELECT count(*) FROM x LOOP END LOOP; END IF;
+  END LOOP;
+  RAISE EXCEPTION '% %', n, total;
+END $$;
+----
+150000 11249925000
+
+statement ok
+ROLLBACK;
+
+endloop
+
+# an outer loop is left while an inner one still reads; then the table it reads changes
+statement ok
+CREATE OR REPLACE TABLE big AS SELECT i, i AS v FROM range(150000) r(i);
+
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$
+DECLARE n BIGINT := 0;
+BEGIN
+  <<o>> FOR a IN SELECT i FROM big LOOP
+    FOR b IN SELECT i FROM big LOOP
+      n := n + 1;
+      CONTINUE o WHEN a < 5 AND b = 1;
+      IF a = 5 AND b = 1 THEN DELETE FROM big WHERE i > 5; END IF;
+      EXIT o WHEN a = 6;
+    END LOOP;
+  END LOOP;
+  ALTER TABLE big DROP COLUMN v;
+  INSERT INTO log SELECT 1, n || ' ' || count(*) FROM big;
+END $$;
+
+query IT
+FROM log;
+----
+1	150011 6
+
 # a table that the block makes; another type at the second turn
 statement ok
 DO $$

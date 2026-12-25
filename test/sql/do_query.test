@@ -244,7 +244,7 @@ BEGIN
   INSERT INTO log VALUES (3, m);
   m := SELECT sum(i) FROM range(n + 2) r(i);
   INSERT INTO log VALUES (4, m);
-  INSERT INTO log SELECT 5, list_transform([1, 2], lambda n: n * 10)::VARCHAR || list_transform([1, 2], lambda q: q + n)::VARCHAR;
+  INSERT INTO log SELECT 5, list_transform([1, 2], lambda n: n * 10)::VARCHAR || list_transform([1], lambda n: list_transform([n], lambda q: q + n))::VARCHAR || list_transform([1, 2], lambda q: q + n)::VARCHAR;
   COPY (SELECT n AS c FROM range(3)) TO (path);
   m := row_count;
   INSERT INTO log SELECT 6, m || ' ' || sum(c) FROM read_csv(path);
@@ -265,7 +265,7 @@ FROM log ORDER BY id;
 2	7
 3	2
 4	6
-5	[10, 20][3, 4]
+5	[10, 20][[2]][3, 4]
 6	3 6
 7	72
 8	5
