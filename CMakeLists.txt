@@ -7,12 +7,8 @@ set_extension_version_sources(plducksql src/plducksql_extension.cpp)
 include_directories(src/include)
 
 build_extension_library(
-  plducksql
-  src/pl_grammar.cpp
-  src/pl_plan.cpp
-  src/pl_plan_function.cpp
-  src/pl_tree.cpp
-  src/plducksql_extension.cpp)
+  plducksql src/pl_grammar.cpp src/pl_plan.cpp src/pl_plan_function.cpp
+  src/pl_tree.cpp src/plducksql_extension.cpp)
 
 install(
   TARGETS plducksql_extension
