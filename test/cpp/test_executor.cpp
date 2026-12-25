@@ -515,6 +515,32 @@ static void TestManyTransactions(DuckDB &db) {
 	           "stop 200, whole 600000", "the rows of transactions");
 }
 
+//! Many connections that change one row: with RETRY each of them gets through in the end
+static void TestRetry(DuckDB &db) {
+	constexpr idx_t THREADS = 4;
+	constexpr idx_t RUNS = 100;
+	Connection setup(db);
+	setup.Query("CREATE TABLE account (i BIGINT)");
+	setup.Query("INSERT INTO account VALUES (0)");
+	std::atomic<idx_t> wrong {0};
+	vector<std::thread> threads;
+	for (idx_t t = 0; t < THREADS; t++) {
+		threads.emplace_back([&]() {
+			Connection con(db);
+			for (idx_t i = 0; i < RUNS; i++) {
+				wrong += con.Query("DO $$ DECLARE t TRANSACTION; BEGIN TRANSACTION t RETRY 1000 DO "
+				                   "UPDATE account SET i = i + 1; END TRANSACTION; END $$")
+				             ->HasError();
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	Check(wrong == 0, "transactions with RETRY: " + to_string(wrong.load()) + " failed");
+	CheckEqual(FirstValue(setup.Query("SELECT i FROM account")), "400", "one row changed by all of them");
+}
+
 //! A cancelled transaction leaves nothing and holds nothing
 static void TestCancelledTransactions(Connection &con) {
 	con.Query("CREATE TABLE held (i BIGINT PRIMARY KEY)");
@@ -524,6 +550,10 @@ static void TestCancelledTransactions(Connection &con) {
 	                "SELECT sum(sin(i)) FROM range(100000000000) r(i); END AT; COMMIT t; END $$");
 	TestCancel(con, "DO $$ DECLARE t TRANSACTION; BEGIN LOOP BEGIN t; AT t DO INSERT INTO held VALUES (1); "
 	                "DELETE FROM held; END AT; COMMIT t; END LOOP; END $$");
+	// between the tries
+	TestCancel(con, "DO $$ DECLARE t TRANSACTION; BEGIN TRANSACTION t RETRY 1000000 DO INSERT INTO held VALUES (1); "
+	                "RAISE EXCEPTION 'again' USING ERRCODE = '40001'; EXCEPTION WHEN OTHERS THEN END TRANSACTION; "
+	                "END $$");
 	auto result = con.Query("INSERT INTO held VALUES (1)");
 	Check(!result->HasError(), "a key after cancelled transactions");
 }
@@ -573,6 +603,7 @@ void TestExecutor() {
 	TestCancel(con, "SELECT forever(1)");
 	TestCancelledTransactions(con);
 	TestManyTransactions(db);
+	TestRetry(db);
 	TestFailingBlocks(db);
 	TestFailingFunctions(db);
 	TestProcedure(db);

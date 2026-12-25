@@ -188,18 +188,23 @@ static void TestTransactions() {
 	db.LoadStaticExtension<PlducksqlExtension>();
 	Connection con(db);
 	con.BeginTransaction();
-	auto block = ParsePlBlock(*con.context, "DECLARE t TRANSACTION ON erp; a INT; b INT; BEGIN BEGIN t USING a; "
-	                                        "AT t INTO b DO SELECT 1; IF a = 2 THEN CALL p(3); END IF; END AT; "
-	                                        "AT t DELETE FROM x; COMMIT t; ROLLBACK t; END");
+	auto block = ParsePlBlock(
+	    *con.context,
+	    "DECLARE t TRANSACTION ON erp; a INT; b INT; BEGIN BEGIN t USING a; "
+	    "AT t INTO b DO SELECT 1; IF a = 2 THEN CALL p(3); END IF; END AT; "
+	    "AT t DELETE FROM x; COMMIT t; ROLLBACK t; TRANSACTION t USING a INTO b RETRY 3 DO SELECT 4; EXCEPTION "
+	    "WHEN OTHERS THEN SELECT 5; END TRANSACTION; END");
 	auto copy = block->CopyBlock();
 	Replace replace(*con.context);
 	replace.VisitNode(*block);
-	CheckEqual(StringUtil::Join(replace.seen, " | "), "INTEGER | INTEGER | SELECT 1 | (a = 2) | 3 | DELETE FROM x",
+	CheckEqual(StringUtil::Join(replace.seen, " | "),
+	           "INTEGER | INTEGER | SELECT 1 | (a = 2) | 3 | DELETE FROM x | SELECT 4 | SELECT 5",
 	           "a walk sees what a transaction runs");
 	CheckEqual(PlanToString(*BuildPlPlan(std::move(copy))),
 	           "BLOCK[ TRANSACTION[t ON erp] ASSIGN[a INTEGER := NULL] ASSIGN[b INTEGER := NULL] BEGIN[t USING a] "
 	           "AT[t INTO b RUN[SELECT 1] IF[ BLOCK[WHEN (a = 2) CALL[p(3)]]]] AT[t RUN[DELETE FROM x]] COMMIT[t] "
-	           "ROLLBACK[t]]",
+	           "ROLLBACK[t] BLOCK[ TRY[ BLOCK[ WHOLE TRANSACTION[t USING a INTO b RETRY 3 RUN[SELECT 4]]] "
+	           "BLOCK[EXCEPTION WHEN OTHERS RUN[SELECT 5]]]]]",
 	           "transactions in the plan of a copy");
 	con.Rollback();
 }

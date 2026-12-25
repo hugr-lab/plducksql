@@ -238,7 +238,9 @@ private:
 		case PlPlanType::BEGIN:
 			return Begin(node);
 		case PlPlanType::AT:
-			return At(node);
+			return At(node, PlStepType::AT_TRANSACTION);
+		case PlPlanType::WHOLE_TRANSACTION:
+			return At(node, PlStepType::WHOLE_TRANSACTION);
 		case PlPlanType::COMMIT:
 			return AddTransactionStep(PlStepType::COMMIT_TRANSACTION, node.location, FindTransaction(node));
 		case PlPlanType::ROLLBACK:
@@ -355,16 +357,17 @@ private:
 	}
 
 	//! The statements become a program of their own, whose only variables are those that cross the border
-	void At(PlPlanNode &node) {
+	void At(PlPlanNode &node, PlStepType type) {
 		auto &transaction = FindTransaction(node);
-		PlStep step(PlStepType::AT_TRANSACTION, node.location);
+		PlStep step(type, node.location);
+		step.retries = node.retries;
 		step.transaction = transaction.index;
 		step.inner = make_shared_ptr<PlProgram>();
 		step.inner->body = program.body;
 		step.inner->name = program.name;
 		Compiler inner(context, *step.inner, location);
 		inner.inside = node.transaction;
-		for (idx_t i = 0; i < transaction.kept.size(); i++) {
+		for (idx_t i = 0; type == PlStepType::AT_TRANSACTION && i < transaction.kept.size(); i++) {
 			step.kept.push_back(Cross(inner, transaction.kept[i], transaction.names[i], true));
 		}
 		for (auto &name : node.inputs) {
@@ -466,10 +469,11 @@ private:
 	}
 
 	[[noreturn]] void ThrowHidden(const Identifier &name) const {
-		throw BinderException(location,
-		                      "the variable \"%s\" is not visible in AT \"%s\": add it to USING, or write a column "
-		                      "of this name with its table",
-		                      name.GetIdentifierName(), inside.GetIdentifierName());
+		throw BinderException(
+		    location,
+		    "the variable \"%s\" is not visible in the transaction \"%s\": add it to USING, or write a column "
+		    "of this name with its table",
+		    name.GetIdentifierName(), inside.GetIdentifierName());
 	}
 
 	void Table(PlPlanNode &node) {
@@ -516,7 +520,7 @@ private:
 		auto &table = program.tables[table_index];
 		if (table.is_input) {
 			throw BinderException(location,
-			                      "\"%s\" came in through USING and cannot be set in AT: take a result out with INTO",
+			                      "\"%s\" came in through USING and cannot be set: take a result out with INTO",
 			                      table.name.GetIdentifierName());
 		}
 		vector<optional_idx> columns;

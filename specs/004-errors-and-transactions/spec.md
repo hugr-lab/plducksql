@@ -133,8 +133,11 @@ TRANSACTION t USING d INTO n RETRY 5 DO .. EXCEPTION WHEN .. THEN .. END TRANSAC
 - `ROLLBACK t` does not take back what an `AT` has given through `INTO`. Without an open `t` it does nothing.
 - What `t` has committed stays when the caller's transaction fails later. A log is written that way.
 - **`RETRY n`** runs the block again up to `n` times, after a conflict only, with a random pause that grows. A duplicate
-  key is tried once more: a key that somebody has inserted since the snapshot looks the same as a real duplicate. Files
-  and requests to other systems are not undone.
+  key is tried once more: a key that somebody has inserted since the snapshot looks the same as a real duplicate. The
+  pause is at most 4 ms before the second try, twice that before the next, and never more than a second. A conflict is
+  what has the code `40001` or `40P01`, also from a `RAISE`. After the last try its error goes on. Files, requests to
+  other systems, the numbers of a sequence and what a `CALL` inside has committed by itself are not undone.
+- `TRANSACTION t` has a `USING` of its own and nothing to do with that of a `BEGIN t`. An open `t` is an error.
 - **Two transactions that change one row** conflict, they do not wait. On DuckDB's own tables the second one fails at
   once. In DuckLake `t` commits, and then the `COMMIT` of the caller fails (measured).
 
@@ -159,11 +162,13 @@ the business of a driver above that connection, not of named transactions.
   running it: the same error again means that nothing was written.
 - The step's error takes the called procedures off the stack with their open queries, and the mark "aborted" off the
   transaction, as is done today when a query cannot run for a batch.
-- `t` is an internal connection with a transaction of its own. It gets the caller's settings, search path and
-  cancellation, not its temporary objects, and lives from `BEGIN t` to `COMMIT t` or `ROLLBACK t`.
+- `t` is an internal connection with a transaction of its own. It gets the caller's settings, search path,
+  cancellation and time limit, not its temporary objects, and lives from `BEGIN t` to `COMMIT t` or `ROLLBACK t`.
 - The statements of an `AT` are a program of their own, run on that connection as a procedure is: `USING` are its
   parameters, `INTO` its results. That makes the border: the program has no other variables. Its `CALL`s find procedures
   as `t` sees them.
+- `TRANSACTION` is one step that does all of it: begin, run, commit, then set `INTO`. The rows for `INTO` are copied before
+  the `COMMIT`, so that nothing can fail after it. Its `EXCEPTION` is in the tree a block with handlers around it.
 - The price, measured the same way in memory: 48 µs for a transaction that does nothing; an `INSERT` of one row takes
   76 µs more in a transaction of its own than without.
 - Transactions inside transactions, by way of `CALL`, count as nested calls, whose depth has a limit.
@@ -173,7 +178,7 @@ the business of a driver above that connection, not of named transactions.
 1. **done** `EXCEPTION WHEN`, `sqlstate`, `sqlerrm`, `RAISE;`, `USING ERRCODE`.
 2. **done** `DECLARE t TRANSACTION`, `BEGIN`, `AT`, `COMMIT`, `ROLLBACK`, `USING`, `INTO`. The error of a write that
    no handler took names them as the way out.
-3. `TRANSACTION .. END TRANSACTION`, `RETRY`.
+3. **done** `TRANSACTION .. END TRANSACTION`, `RETRY`.
 
 ## Enforcement & security
 

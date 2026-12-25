@@ -1,0 +1,271 @@
+# name: test/sql/whole_transaction.test
+# description: spec 004, step 3 - TRANSACTION t .. END TRANSACTION, RETRY
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+ATTACH '{TEST_DIR}/whole_transaction.db' AS erp;
+
+statement ok
+CREATE TABLE erp.orders (id BIGINT PRIMARY KEY, v BIGINT, day DATE);
+
+statement ok
+CREATE TABLE incoming AS SELECT i AS id, i AS v, DATE '2026-01-01' AS day FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE log (state VARCHAR, message VARCHAR);
+
+# --- the example of the spec ----------------------------------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE load_day(d DATE) AS $$
+DECLARE
+  t     TRANSACTION ON erp;
+  lg    TRANSACTION;
+  stage TABLE (id BIGINT, v BIGINT);
+  n     BIGINT;
+BEGIN
+  stage := SELECT id, v FROM incoming WHERE day = d;
+  TRANSACTION t USING stage, d INTO n RETRY 3 DO
+    DELETE FROM erp.orders WHERE day = d;
+    INSERT INTO erp.orders SELECT id, v, d FROM stage;
+    n := row_count;
+  END TRANSACTION;
+  INSERT INTO log VALUES ('loaded', n);
+EXCEPTION WHEN OTHERS THEN
+  TRANSACTION lg USING d, sqlstate, sqlerrm DO
+    INSERT INTO log VALUES (sqlstate, d || ' ' || left(sqlerrm, 13));
+  END TRANSACTION;
+  RAISE;
+END $$;
+
+statement ok
+CALL load_day('2026-01-01');
+
+query II
+SELECT count(*), sum(v) FROM erp.orders;
+----
+5000	12497500
+
+query II
+FROM log;
+----
+loaded	5000
+
+statement ok
+INSERT INTO incoming VALUES (7, 7, '2026-01-02');
+
+statement error
+CALL load_day('2026-01-02');
+----
+Duplicate key
+
+query II
+FROM log ORDER BY ALL;
+----
+23505	2026-01-02 Duplicate key
+loaded	5000
+
+query I
+SELECT count(*) FROM erp.orders;
+----
+5000
+
+statement ok
+TRUNCATE log;
+
+# --- its EXCEPTION runs in the caller's transaction, when t is undone -----------------------------------------
+
+statement ok
+BEGIN;
+
+statement ok
+DO $$ DECLARE t TRANSACTION; o TABLE (i INT); n INT := 1; x INT := 5; BEGIN
+  o := SELECT 1;
+  TRANSACTION t USING x INTO n, o DO
+    INSERT INTO log VALUES ('lost', '');
+    n := 2;
+    o := SELECT 2;
+    INSERT INTO log SELECT CASE WHEN i = 299999 THEN error('stop') ELSE 'part' END, '' FROM range(300000) r(i);
+  EXCEPTION
+    WHEN division_by_zero THEN INSERT INTO log VALUES ('never', '');
+    WHEN OTHERS THEN INSERT INTO log SELECT sqlerrm, n || ' ' || x || ' ' || i FROM o;
+  END TRANSACTION;
+  -- t can be used again, in each way
+  TRANSACTION t INTO n, o DO n := 3; o := SELECT 4; END TRANSACTION;
+  BEGIN t USING x; AT t INSERT INTO log VALUES ('at', x); COMMIT t;
+  INSERT INTO log SELECT 'after', n || ' ' || i FROM o;
+END $$;
+
+query II
+FROM log WHERE state <> 'at' ORDER BY ALL;
+----
+after	3 4
+stop	1 5 1
+
+statement ok
+ROLLBACK;
+
+query II
+FROM log;
+----
+at	5
+
+statement ok
+TRUNCATE log;
+
+# --- INTO only after the COMMIT -------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE keys (i INT PRIMARY KEY);
+
+statement ok
+CREATE PROCEDURE take_key() AS $$ DECLARE t TRANSACTION; BEGIN
+  TRANSACTION t DO INSERT INTO keys VALUES (1); END TRANSACTION; END $$;
+
+# the key is found at the COMMIT, and at the INSERT of the second try
+statement ok
+DO $$ DECLARE t TRANSACTION; n INT := 1; BEGIN
+  TRANSACTION t INTO n DO n := 2; INSERT INTO keys VALUES (1); CALL take_key();
+  EXCEPTION WHEN unique_violation THEN INSERT INTO log VALUES (left(sqlerrm, 16), n);
+  END TRANSACTION;
+END $$;
+
+query II
+FROM log;
+----
+Failed to commit	1
+
+statement ok
+TRUNCATE log;
+
+# --- RETRY ----------------------------------------------------------------------------------------------------
+
+# a sequence counts the tries: it is not undone
+statement ok
+CREATE SEQUENCE tries;
+
+statement ok
+CREATE PROCEDURE attempt(code VARCHAR, good_from INT, OUT tried INT) AS $$ DECLARE t TRANSACTION; before BIGINT; BEGIN
+  before := nextval('tries');
+  tried := 0;
+  TRANSACTION t USING code, good_from, before INTO tried RETRY 5 DO
+    tried := nextval('tries') - before;
+    INSERT INTO log VALUES ('try', tried);
+    IF tried < good_from THEN RAISE EXCEPTION 'again' USING ERRCODE = code; END IF;
+  EXCEPTION WHEN OTHERS THEN tried := before - nextval('tries') + 1;
+  END TRANSACTION;
+END $$;
+
+# state, the first good try, the tries: negative when all of them failed
+foreach call 40001,1,1 40001,3,3 40001,6,6 40001,7,-6 40P01,2,2 23505,2,2 23505,3,-2 22012,2,-1 P0001,2,-1
+
+statement ok
+TRUNCATE log;
+
+statement ok
+DO $$ DECLARE parts VARCHAR[] := string_split('{call}', ','); n INT; BEGIN
+  CALL attempt(parts[1], parts[2]::INT, n);
+  IF n <> parts[3]::INT THEN RAISE EXCEPTION '% tries', n; END IF;
+END $$;
+
+# of the failed tries nothing is left
+query I
+SELECT count(*) = CASE WHEN '{call}' LIKE '%-%' THEN 0 ELSE 1 END FROM log;
+----
+true
+
+endloop
+
+statement ok
+TRUNCATE log;
+
+# a real conflict that does not go away: the error of the last try
+statement ok
+CREATE TABLE one AS SELECT 1 AS i;
+
+statement ok
+DO $$ DECLARE a TRANSACTION; t TRANSACTION; BEGIN
+  BEGIN a; AT a UPDATE one SET i = 2;
+  TRANSACTION t RETRY 2 DO UPDATE one SET i = 3;
+  EXCEPTION WHEN serialization_failure THEN INSERT INTO log VALUES (sqlstate, '');
+  END TRANSACTION;
+  COMMIT a;
+  TRANSACTION t RETRY 0 DO UPDATE one SET i = i + 10; END TRANSACTION;
+END $$;
+
+query II
+FROM log;
+----
+40001	(empty)
+
+query I
+FROM one;
+----
+12
+
+# --- what it refuses ------------------------------------------------------------------------------------------
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; TRANSACTION t DO SELECT 1; END TRANSACTION; END $$;
+----
+the transaction "t" is already open
+
+statement error
+DO $$ BEGIN TRANSACTION t DO SELECT 1; END TRANSACTION; END $$;
+----
+there is no transaction "t"
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN TRANSACTION t DO SELECT x; END TRANSACTION; END $$;
+----
+the variable "x" is not visible in the transaction "t"
+
+statement error
+DO $$ DECLARE t TRANSACTION; x INT; BEGIN TRANSACTION t USING x DO x := 1; END TRANSACTION; END $$;
+----
+"x" came in through USING
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN TRANSACTION t DO RETURN; END TRANSACTION; END $$;
+----
+RETURN cannot leave the transaction "t"
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN TRANSACTION t DO TRANSACTION t DO END TRANSACTION; END TRANSACTION; END $$;
+----
+no other transaction can be used in "t"
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN TRANSACTION t DO SELECT 1; END TRANSACTION; AT t SELECT 1; END $$;
+----
+AT "t" needs a BEGIN t above it
+
+foreach number 1.5 5000000000
+
+statement error
+DO $$ DECLARE t TRANSACTION; BEGIN TRANSACTION t RETRY {number} DO SELECT 1; END TRANSACTION; END $$;
+----
+RETRY needs a whole number
+
+endloop
+
+query III
+FROM plducksql_plan('DECLARE t TRANSACTION; a INT; BEGIN TRANSACTION t USING a RETRY 5 DO SELECT a; EXCEPTION WHEN OTHERS THEN RAISE; END TRANSACTION; END');
+----
+0	BLOCK	(empty)
+1	TRANSACTION	t
+1	ASSIGN	a INTEGER := NULL
+1	BLOCK	(empty)
+2	TRY	(empty)
+3	BLOCK	(empty)
+4	WHOLE TRANSACTION	t USING a RETRY 5
+5	RUN	SELECT a
+3	BLOCK	EXCEPTION WHEN OTHERS
+4	RAISE	(empty)

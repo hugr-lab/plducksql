@@ -279,7 +279,14 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-enum class PlTransactionKind : uint8_t { BEGIN, AT, COMMIT, ROLLBACK };
+enum class PlTransactionKind : uint8_t {
+	BEGIN,
+	AT,
+	COMMIT,
+	ROLLBACK,
+	//! TRANSACTION t .. END TRANSACTION: all of it. Its EXCEPTION is that of a block around it
+	WHOLE
+};
 
 //! BEGIN t, AT t .., COMMIT t and ROLLBACK t. The statements of AT run in the transaction t and not in that of the
 //! caller
@@ -293,10 +300,12 @@ public:
 	PlTransactionKind kind;
 	//! The variable
 	Identifier name;
-	//! BEGIN, AT: USING, the variables that are visible inside
+	//! BEGIN, AT, WHOLE: USING, the variables that are visible inside
 	vector<Identifier> inputs;
-	//! AT: INTO, the variables that are set when it has succeeded
+	//! AT, WHOLE: INTO, the variables that are set when it has succeeded
 	vector<Identifier> outputs;
+	//! WHOLE: how often it is run again after a conflict
+	idx_t retries = 0;
 	pl_statements_t statements;
 
 public:

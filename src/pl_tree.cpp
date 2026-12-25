@@ -216,6 +216,7 @@ unique_ptr<PlNode> PlTransaction::Copy() const {
 	result->name = name;
 	result->inputs = inputs;
 	result->outputs = outputs;
+	result->retries = retries;
 	result->statements = CopyOf(statements);
 	return std::move(result);
 }
@@ -250,7 +251,7 @@ public:
 				}
 				if (variable.is_shared && !inside.empty()) {
 					throw BinderException(variable.location,
-					                      "SHARED is not allowed in AT: no other call sees the table");
+					                      "SHARED is not allowed in a transaction: no other call sees the table");
 				}
 				if (variable.is_transaction) {
 					CheckDeclared(variable);
@@ -369,13 +370,13 @@ private:
 		}
 		if (!inside.empty()) {
 			throw BinderException(variable.location,
-			                      "a transaction cannot be declared in AT: call a procedure that does");
+			                      "a transaction cannot be declared in another one: call a procedure that does");
 		}
 	}
 
 	void Transaction(PlTransaction &node) {
 		if (!inside.empty()) {
-			throw BinderException(node.location, "AT \"%s\" is one transaction, no other can be used in it",
+			throw BinderException(node.location, "no other transaction can be used in \"%s\"",
 			                      inside.GetIdentifierName());
 		}
 		auto entry = FindVariable(node.name);
@@ -397,18 +398,21 @@ private:
 			begun[node.name] = std::move(visible);
 			return;
 		}
-		if (node.kind != PlTransactionKind::AT) {
+		if (node.kind == PlTransactionKind::COMMIT || node.kind == PlTransactionKind::ROLLBACK) {
 			return;
 		}
 		auto known = begun.find(node.name);
-		if (known == begun.end()) {
+		auto is_whole = node.kind == PlTransactionKind::WHOLE;
+		if (!is_whole && known == begun.end()) {
 			throw BinderException(node.location, "AT \"%s\" needs a BEGIN %s above it", node.name.GetIdentifierName(),
 			                      node.name.GetIdentifierName());
 		}
 		for (auto &name : node.outputs) {
 			AddCrossing(visible, name, node, false);
 		}
-		for (auto &given : known->second) {
+		// a whole one does not take what a BEGIN takes
+		auto kept = is_whole ? vector<Variable>() : known->second;
+		for (auto &given : kept) {
 			for (auto &variable : visible) {
 				if (variable.name == given.name) {
 					throw BinderException(node.location, "\"%s\" is already in the USING of BEGIN \"%s\"",
@@ -509,7 +513,7 @@ private:
 			}
 			if (entry->is_input) {
 				throw BinderException(location,
-				                      "\"%s\" came in through USING and cannot be set in AT: take a result out "
+				                      "\"%s\" came in through USING and cannot be set: take a result out "
 				                      "with INTO",
 				                      target.GetIdentifierName());
 			}
@@ -532,7 +536,8 @@ private:
 
 	void CheckRows(const char *words, QueryLocation location) const {
 		if (!inside.empty()) {
-			throw BinderException(location, "%s cannot leave AT: take the rows out with INTO", words);
+			throw BinderException(location, "%s cannot leave the transaction \"%s\": take the rows out with INTO",
+			                      words, inside.GetIdentifierName());
 		}
 		if (!has_rows) {
 			throw BinderException(location, "%s needs RETURNS TABLE (..) in the header of its function or procedure",
@@ -543,7 +548,8 @@ private:
 	void CheckExit(const PlExit &exit) const {
 		if (exit.kind == PlExitKind::RETURN) {
 			if (!inside.empty()) {
-				throw BinderException(exit.location, "RETURN cannot leave AT");
+				throw BinderException(exit.location, "RETURN cannot leave the transaction \"%s\"",
+				                      inside.GetIdentifierName());
 			}
 			if (has_value && !exit.value) {
 				throw BinderException(exit.location, "RETURN in a function needs a value");
@@ -572,7 +578,8 @@ private:
 			}
 		}
 		if (!inside.empty()) {
-			throw BinderException(exit.location, "%s cannot leave AT", word);
+			throw BinderException(exit.location, "%s cannot leave the transaction \"%s\"", word,
+			                      inside.GetIdentifierName());
 		}
 		if (exit.label.empty()) {
 			throw BinderException(exit.location, "%s without a label is allowed only in a loop", word);

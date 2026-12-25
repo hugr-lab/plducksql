@@ -152,11 +152,13 @@ unique_ptr<PlPlanNode> BuildRows(PlReturnRows &rows) {
 unique_ptr<PlPlanNode> BuildTransaction(PlTransaction &node) {
 	auto type = node.kind == PlTransactionKind::BEGIN    ? PlPlanType::BEGIN
 	            : node.kind == PlTransactionKind::AT     ? PlPlanType::AT
+	            : node.kind == PlTransactionKind::WHOLE  ? PlPlanType::WHOLE_TRANSACTION
 	            : node.kind == PlTransactionKind::COMMIT ? PlPlanType::COMMIT
 	                                                     : PlPlanType::ROLLBACK;
 	auto result = make_uniq<PlPlanNode>(type, node.location);
 	result->transaction = node.name;
 	result->inputs = node.inputs;
+	result->retries = node.retries;
 	result->targets = node.outputs;
 	BuildAll(node.statements, *result);
 	return result;
@@ -241,6 +243,8 @@ string PlPlanNode::TypeName() const {
 		return "COMMIT";
 	case PlPlanType::ROLLBACK:
 		return "ROLLBACK";
+	case PlPlanType::WHOLE_TRANSACTION:
+		return "WHOLE TRANSACTION";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }
@@ -324,9 +328,11 @@ string PlPlanNode::ToString() const {
 	case PlPlanType::AT:
 	case PlPlanType::COMMIT:
 	case PlPlanType::ROLLBACK:
+	case PlPlanType::WHOLE_TRANSACTION:
 		return Quoted(transaction) + (database.empty() ? "" : " ON " + Quoted(database)) +
 		       (inputs.empty() ? "" : " USING " + NamesToString(inputs)) +
-		       (targets.empty() ? "" : " INTO " + NamesToString(targets));
+		       (targets.empty() ? "" : " INTO " + NamesToString(targets)) +
+		       (retries == 0 ? "" : " RETRY " + std::to_string(retries));
 	case PlPlanType::ROWS:
 		return StringUtil::Join(values, values.size(), ", ",
 		                        [](const unique_ptr<ParsedExpression> &value) { return value->ToString(); });

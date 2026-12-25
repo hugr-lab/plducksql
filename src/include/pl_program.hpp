@@ -36,6 +36,7 @@ enum class PlStepType : uint8_t {
 	AT_TRANSACTION,
 	COMMIT_TRANSACTION,
 	ROLLBACK_TRANSACTION,
+	WHOLE_TRANSACTION,
 	END_TRANSACTION
 };
 
@@ -118,10 +119,12 @@ struct PlStep {
 	vector<FunctionArgument> arguments;
 	//! *_TRANSACTION: which one
 	idx_t transaction = 0;
-	//! BEGIN_TRANSACTION, AT_TRANSACTION: USING. Outside of an AT, what BEGIN took stands in the order of its USING
+	//! WHOLE_TRANSACTION: how often it is run again
+	idx_t retries = 0;
+	//! *_TRANSACTION: USING. Outside of an AT, what BEGIN took stands in the order of its USING
 	vector<PlCrossing> kept;
 	vector<PlCrossing> inputs;
-	//! AT_TRANSACTION: INTO
+	//! AT_TRANSACTION, WHOLE_TRANSACTION: INTO
 	vector<PlCrossing> outputs;
 	//! .. its statements, with variables of their own
 	shared_ptr<PlProgram> inner;
