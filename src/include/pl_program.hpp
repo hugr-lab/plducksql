@@ -37,7 +37,9 @@ enum class PlStepType : uint8_t {
 	COMMIT_TRANSACTION,
 	ROLLBACK_TRANSACTION,
 	WHOLE_TRANSACTION,
-	END_TRANSACTION
+	END_TRANSACTION,
+	//! The statements of a text, as a CALL of what it holds
+	EXECUTE
 };
 
 //! A variable at some place of a block
@@ -58,6 +60,17 @@ struct PlCrossing {
 	bool is_table;
 	idx_t outside;
 	idx_t inside;
+};
+
+//! Where the parts of an EXECUTE are when its step is reached
+struct PlDynamicStep {
+	idx_t text_slot;
+	//! A row of the values of USING
+	optional_idx values_slot;
+	//! For each value its other name, may be empty
+	vector<Identifier> names;
+	//! OUT: the names and the variables
+	vector<pair<Identifier, idx_t>> outputs;
 };
 
 //! What the executor does at one place of a block
@@ -84,8 +97,10 @@ struct PlStep {
 	bool has_code = false;
 	//! RAISE_AGAIN: the PlTry it is in
 	idx_t guard = 0;
-	//! RUN, OPEN
+	//! RUN, OPEN, ADD_ROWS
 	unique_ptr<SQLStatement> statement;
+	//! .. or this in its place. EXECUTE
+	optional<PlDynamicStep> dynamic;
 	//! RUN: the variables that take the only row. Without them the rows are dropped. OPEN, FETCH: those of the loop
 	vector<idx_t> targets;
 	//! OPEN: a variable for each column, or one for the whole row
@@ -169,6 +184,8 @@ struct PlProgram {
 	idx_t row_count_slot = 0;
 	//! A function only reads
 	bool is_function = false;
+	//! It has an EXECUTE: each call runs alone
+	bool has_dynamic = false;
 	//! Where the value of a function or the return code of a procedure is at the end
 	idx_t result_slot = 0;
 	//! RETURNS TABLE: the types of the columns

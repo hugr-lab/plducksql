@@ -15,6 +15,7 @@ using namespace duckdb; // NOLINT: the language is written in DuckDB's terms
 
 class PlNode;
 struct PlHandler;
+struct PlDynamicSql;
 
 //! Walks a tree in the order of its text. An override of VisitNode calls the base to go on to the children.
 //! What a callback gets may be replaced: the compiler reads nothing but the tree
@@ -32,9 +33,11 @@ public:
 	}
 	virtual void VisitType(LogicalType &type) {
 	}
+	//! The SQL of it is not known yet. Goes on to the expressions that make the text and the values
+	virtual void VisitDynamicSql(PlDynamicSql &dynamic);
 };
 
-enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE, CALL, RETURN_ROWS, TRANSACTION };
+enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE, CALL, RETURN_ROWS, TRANSACTION, EXECUTE };
 
 //! A statement of a body. The leaves are DuckDB's own statements, expressions and types
 class PlNode {
@@ -96,6 +99,26 @@ struct PlHandler {
 	pl_statements_t statements;
 };
 
+//! EXECUTE text [USING d, day => d, OUT n]: as a statement of its own, or in the place of a query
+struct PlDynamicSql {
+	//! $1, $2 and so on in the text
+	struct Input {
+		//! Its other name in the text, may be empty
+		Identifier name;
+		unique_ptr<ParsedExpression> value;
+	};
+
+	QueryLocation location;
+	unique_ptr<ParsedExpression> text;
+	vector<Input> inputs;
+	//! OUT: the variables that take those of the same name in the text
+	vector<Identifier> outputs;
+
+public:
+	unique_ptr<PlDynamicSql> Copy() const;
+	string ToString() const;
+};
+
 //! [<<label>>] [DECLARE ..] BEGIN .. [EXCEPTION ..] END
 class PlBlock : public PlNode {
 public:
@@ -128,9 +151,10 @@ public:
 	}
 
 	vector<Identifier> targets;
-	//! One of the two is set
+	//! One of the three is set
 	unique_ptr<ParsedExpression> expression;
 	unique_ptr<SQLStatement> query;
+	unique_ptr<PlDynamicSql> dynamic;
 
 public:
 	unique_ptr<PlNode> Copy() const override;
@@ -185,6 +209,8 @@ public:
 	Identifier label;
 	unique_ptr<ParsedExpression> condition;
 	unique_ptr<SQLStatement> query;
+	//! In the place of the query
+	unique_ptr<PlDynamicSql> dynamic;
 	//! The variables of a FOR: its own, or a RECORD that is declared around it
 	vector<Identifier> targets;
 	//! FOR (a, b): a variable per column. FOR x: the value of a single column, or a record
@@ -251,8 +277,9 @@ public:
 
 	//! One row, a value for each column
 	vector<unique_ptr<ParsedExpression>> values;
-	//! Or not set
+	//! Or one of these
 	unique_ptr<SQLStatement> query;
+	unique_ptr<PlDynamicSql> dynamic;
 
 public:
 	unique_ptr<PlNode> Copy() const override;
@@ -275,6 +302,21 @@ public:
 	bool returns_rows = false;
 	//! In the place of an OUT or INOUT parameter stands the name of a variable
 	vector<FunctionArgument> arguments;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
+//! EXECUTE as a statement: its text may hold several
+class PlExecute : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::EXECUTE;
+
+	explicit PlExecute(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	unique_ptr<PlDynamicSql> dynamic;
 
 public:
 	unique_ptr<PlNode> Copy() const override;
@@ -348,6 +390,10 @@ struct PlSignature {
 	//! RETURNS TABLE of a function or a procedure: a STRUCT of the columns
 	optional<LogicalType> returns_rows;
 	bool is_procedure = false;
+	//! The text of an EXECUTE: nothing leaves it but its OUT parameters, and the others are not set
+	bool is_text = false;
+	//! .. in a function
+	bool only_reads = false;
 
 public:
 	bool HasAny() const;

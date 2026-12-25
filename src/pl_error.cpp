@@ -37,6 +37,7 @@ constexpr Condition CONDITIONS[] = {
     {"numeric_value_out_of_range", "22003"},
     {"division_by_zero", "22012"},
     {"invalid_parameter_value", "22023"},
+    {"null_value_not_allowed", "22004"},
     {"invalid_text_representation", "22P02"},
     {"integrity_constraint_violation", "23000"},
     {"not_null_violation", "23502"},
@@ -184,7 +185,10 @@ ErrorData MakePlLimit(const string &message) {
 }
 
 ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const string &body, const Identifier &name) {
-	ErrorData error(ex);
+	return ErrorAtPlace(ErrorData(ex), location, body, name);
+}
+
+ErrorData ErrorAtPlace(ErrorData error, QueryLocation location, const string &body, const Identifier &name) {
 	switch (error.Type()) {
 	case ExceptionType::INTERRUPT:
 	case ExceptionType::INTERNAL:

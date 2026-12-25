@@ -16,6 +16,17 @@ namespace plducksql {
 //! Throws if DuckDB is not the one whose private fields were checked
 void CheckDuckDBSource(const string &source_id);
 
+//! The rows of a query that runs
+class PlStream : public QueryResultStream<> {
+public:
+	PlStream(unique_ptr<QueryResult> result, string text)
+	    : QueryResultStream<>(std::move(result)), text(std::move(text)) {
+	}
+
+	//! That of an EXECUTE: its errors show their place in it. Empty: in the body
+	const string text;
+};
+
 //! Runs the queries of a block: a context of its own inside the transaction of the caller, with the caller's temporary
 //! objects, search path and settings. It stops when the caller is cancelled or out of time.
 //! The caller must not run anything meanwhile, and its transaction must not end before this object
@@ -37,10 +48,10 @@ public:
 		return *connection.context;
 	}
 	//! Plans the statement and starts it. The rows are read from the stream; an error is thrown
-	unique_ptr<QueryResultStream<>> Start(unique_ptr<SQLStatement> statement,
-	                                      identifier_map_t<BoundParameterData> &parameters);
+	unique_ptr<PlStream> Start(unique_ptr<SQLStatement> statement, identifier_map_t<BoundParameterData> &parameters,
+	                           const string &text = string());
 	//! The next rows, nullptr at the end
-	static unique_ptr<DataChunk> Fetch(QueryResultStream<> &stream);
+	static unique_ptr<DataChunk> Fetch(PlStream &stream);
 
 private:
 	PlConnection(ClientContext &caller, vector<CatalogSearchEntry> path, bool share_temporary_objects);

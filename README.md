@@ -4,8 +4,8 @@ A procedural language for DuckDB: procedures, functions and anonymous blocks, mo
 DuckDB's own plans.
 
 **Status** (2026-12): anonymous blocks, functions and procedures work, also with rows and with table variables, catch
-errors with `EXCEPTION WHEN` and commit work of their own in named transactions,
-which may be tried again after a conflict.
+errors with `EXCEPTION WHEN`, commit work of their own in named transactions, which may be tried again after a conflict,
+and run SQL whose text is made at run time.
 The language is described in [spec 001](specs/001-procedural-language/spec.md) and lands
 [feature by feature](specs/README.md). Built against DuckDB v2.0.1.
 
@@ -25,6 +25,17 @@ END $$;
 
 SELECT i, steps(i) FROM range(1, 10) r(i);
 ```
+
+### SQL from a text
+
+```sql
+EXECUTE 'DELETE FROM ' || quote_ident(name) || ' WHERE day = $1' USING d;
+n := EXECUTE 'SELECT count(*) FROM ' || quote_ident(name);
+```
+
+A text runs with the rights of the body around it. In a procedure those are the rights of its author, so a caller whose
+argument is joined into the text as it is can run anything. Pass values with `USING`, names through `quote_ident`, and
+`quote_literal` where a value has to stand in the text itself.
 
 ## Build and test
 

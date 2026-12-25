@@ -149,11 +149,37 @@ unique_ptr<FunctionData> BindCall(BindScalarFunctionInput &input) {
 	return std::move(result);
 }
 
+void RunOneByOne(const CallData &call, const PlProgram &program, ClientContext &home, DataChunk &arguments, idx_t count,
+                 Vector &result) {
+	Vector values(result.GetType(), count);
+	for (idx_t row = 0; row < count; row++) {
+		PlExecutor executor(home, program, 1);
+		for (idx_t i = 0; i < call.signature.parameters.size(); i++) {
+			VectorOperations::Copy(arguments.data[i + 2], executor.frame.data[i], row + 1, row, 0);
+		}
+		executor.frame.SetChildCardinality(1);
+		executor.Run();
+		if (call.signature.returns_rows) {
+			Vector list(result.GetType(), 1);
+			executor.GetLists(list);
+			VectorOperations::Copy(list, values, 1, 0, row);
+		} else {
+			VectorOperations::Copy(executor.frame.data[program.result_slot], values, 1, 0, row);
+		}
+	}
+	FlatVector::SetSize(values, count_t(count));
+	result.Reference(values);
+}
+
 void RunCall(const CallData &call, ClientContext &context, DataChunk &arguments, idx_t count, bool is_constant,
              Vector &result) {
 	// not longer than this call: it must be gone before the transaction ends
 	PlConnection home(context, call.path);
-	PlExecutor executor(home.GetContext(), call.GetProgram(home.GetContext()), count);
+	auto &program = call.GetProgram(home.GetContext());
+	if (program.has_dynamic && count > 1) {
+		return RunOneByOne(call, program, home.GetContext(), arguments, count, result);
+	}
+	PlExecutor executor(home.GetContext(), program, count);
 	for (idx_t i = 0; i < call.signature.parameters.size(); i++) {
 		VectorOperations::Copy(arguments.data[i + 2], executor.frame.data[i], count, 0, 0);
 	}
@@ -206,6 +232,12 @@ public:
 	}
 	void VisitExpression(unique_ptr<ParsedExpression> &expression) override {
 		Expression(*expression);
+	}
+	void VisitDynamicSql(PlDynamicSql &dynamic) override {
+		has_query = true;
+		// nobody knows what it will call
+		AtLeast(FunctionStability::VOLATILE);
+		PlVisitor::VisitDynamicSql(dynamic);
 	}
 
 private:

@@ -259,6 +259,49 @@ END)";
 	con.Rollback();
 }
 
+//! Puts a text of its own in the place of each one
+class ReplaceTexts : public PlVisitor {
+public:
+	void VisitDynamicSql(PlDynamicSql &dynamic) override {
+		PlVisitor::VisitDynamicSql(dynamic);
+		seen.push_back(dynamic.ToString());
+		dynamic.text = ConstantExpression::String(dynamic.outputs.empty() ? "SELECT $1 + 1" : "b := $1 + 1");
+	}
+	void VisitExpression(unique_ptr<ParsedExpression> &) override {
+		expressions++;
+	}
+
+	vector<string> seen;
+	idx_t expressions = 0;
+};
+
+//! A walk meets every EXECUTE, whatever it stands in, and its replacement is what runs
+static void TestReplacedTexts(Connection &con) {
+	con.BeginTransaction();
+	const string body = R"(DECLARE a INT; b INT; c INT := 0; BEGIN
+  a := EXECUTE 'a' USING 1;
+  EXECUTE 'b' USING x => a, OUT b;
+  FOR r IN EXECUTE 'c' USING b LOOP c := c + r; END LOOP;
+END)";
+	auto original = ParsePlBlock(*con.context, body);
+	auto block = original->CopyBlock();
+	original.reset();
+	ReplaceTexts replace;
+	replace.VisitNode(*block);
+	CheckEqual(StringUtil::Join(replace.seen, "; "), "'a' USING 1; 'b' USING x => a, OUT b; 'c' USING b",
+	           "the EXECUTE of a body");
+	// that of the DECLARE, three texts, three values and the assignment in the loop
+	CheckEqual(to_string(replace.expressions), "8", "the expressions beside them");
+	auto program = CompilePlBlock(*con.context, std::move(block), body);
+	auto executor = make_uniq<PlExecutor>(*con.context, *program, 1);
+	executor->Run();
+	CheckEqual(executor->frame.GetValue(2, 0).ToString() + executor->frame.GetValue(3, 0).ToString() +
+	               executor->frame.GetValue(4, 0).ToString(),
+	           "234", "the variables after replaced texts");
+	executor.reset();
+	con.Rollback();
+}
+
 //! Adds a condition to every query that reads the table "sales", as a platform with rules for rows does
 class AddCondition : public PlVisitor {
 public:
@@ -666,6 +709,7 @@ void TestExecutor() {
 	TestSqlStates(db);
 	TestCounterBesideWrites(con);
 	TestReplacedQueries(con);
+	TestReplacedTexts(con);
 	TestAddedColumns(con);
 	TestInsertedValues(con);
 	TestSource();

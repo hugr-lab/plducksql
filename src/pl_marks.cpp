@@ -10,6 +10,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/lambda_expression.hpp"
+#include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
@@ -87,6 +88,8 @@ public:
 		switch (expression->GetExpressionClass()) {
 		case ExpressionClass::COLUMN_REF:
 			return Name(expression, in_query);
+		case ExpressionClass::PARAMETER:
+			return Parameter(expression);
 		case ExpressionClass::SUBQUERY:
 			Query(*expression->Cast<SubqueryExpression>().SubqueryMutable()->node);
 			break;
@@ -435,11 +438,36 @@ private:
 			                      "\"%s\" is both a variable and a result of the SELECT: rename one of them",
 			                      names[0].GetIdentifierName());
 		}
+		Mark(names);
+	}
+
+	void Mark(vector<Identifier> &names) {
 		names[0] = MarkVariableName(names[0]);
 		if (in_do_update) {
 			names.insert(names.begin(), Identifier(NO_TABLE));
 		}
 		marked++;
+	}
+
+	//! $1 or $day in the text of an EXECUTE, which gives them as variables of these names. Never a column
+	void Parameter(unique_ptr<ParsedExpression> &expression) {
+		auto &given = expression->Cast<ParameterExpression>().Identifier();
+		vector<Identifier> names {Identifier("$" + given.GetIdentifierName())};
+		auto variable = std::find_if(variables.begin(), variables.end(),
+		                             [&](const NamedVariable &candidate) { return candidate.name == names[0]; });
+		if (variable == variables.end()) {
+			throw BinderException(expression->GetQueryLocation(), "there is no value %s: EXECUTE gives it with USING",
+			                      names[0].GetIdentifierName());
+		}
+		if (variable->is_hidden) {
+			hidden = variable->name;
+			return;
+		}
+		Mark(names);
+		auto result = make_uniq<ColumnRefExpression>(std::move(names));
+		result->SetQueryLocation(expression->GetQueryLocation());
+		result->SetAlias(expression->GetAlias());
+		expression = std::move(result);
 	}
 
 	const vector<NamedVariable> &variables;
@@ -520,6 +548,8 @@ public:
 		if (marker.hidden.empty()) {
 			marker.Statement(*statement);
 		}
+		// what a text calls $1 is a variable now
+		statement->named_param_map.clear();
 		CheckHidden(marker);
 	}
 
@@ -600,6 +630,9 @@ private:
 		}
 		if (loop.query) {
 			VisitStatement(loop.query);
+		}
+		if (loop.dynamic) {
+			VisitDynamicSql(*loop.dynamic);
 		}
 		for (auto &target : loop.targets) {
 			// a record that is declared around it is there already

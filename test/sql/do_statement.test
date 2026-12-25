@@ -266,7 +266,7 @@ PREPARE is not allowed in a block
 statement error
 DO $$ BEGIN EXECUTE p; END $$;
 ----
-EXECUTE is not allowed in a block
+there is no variable "p"
 
 statement error
 DO $$ BEGIN DEALLOCATE p; END $$;

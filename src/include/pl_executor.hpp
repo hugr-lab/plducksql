@@ -25,7 +25,7 @@ struct PlCursor {
 	bool is_scanning = false;
 	//! Or a query that runs along with the loop, on a connection of its own
 	unique_ptr<PlConnection> connection;
-	unique_ptr<QueryResultStream<>> stream;
+	unique_ptr<PlStream> stream;
 	unique_ptr<DataChunk> chunk;
 	idx_t position = 0;
 	//! Whether the row was fetched and not taken yet: the step failed for another one
@@ -101,6 +101,8 @@ public:
 	PlExecutor(ClientContext &context, const PlProgram &program, idx_t count);
 	//! A call of a procedure: one row
 	PlExecutor(const PlProcedure &procedure, PlCallStack &stack);
+	//! The text of an EXECUTE, with the names of the body around it
+	PlExecutor(PlHome &home, shared_ptr<PlProgram> program, PlCallStack &stack);
 
 	//! The variables, a column for each slot. The parameters are set here before the run
 	DataChunk frame;
@@ -128,6 +130,10 @@ private:
 		//! Those of the step that had to wait for a type
 		vector<unique_ptr<Expression>> bound;
 		unique_ptr<ExpressionExecutor> executor;
+		//! An EXECUTE in the place of a query: its text, its query with the names marked and the values of USING
+		string text;
+		unique_ptr<SQLStatement> query;
+		vector<Value> values;
 		//! RUN, OPEN: the statement with its variables marked
 		unique_ptr<SQLStatement> statement;
 		vector<PlQueryVariable> variables;
@@ -144,7 +150,7 @@ private:
 		PlQueryLook look;
 		//! ADD_ROWS: a query whose rows leave while it runs, and how many have
 		unique_ptr<PlConnection> connection;
-		unique_ptr<QueryResultStream<>> stream;
+		unique_ptr<PlStream> stream;
 		int64_t rows_given = 0;
 		//! CALL: what bound belongs to
 		shared_ptr<PlProcedure> procedure;
@@ -152,11 +158,13 @@ private:
 		shared_ptr<PlProcedure> callee;
 		//! .. the parameters that get the values of bound
 		vector<idx_t> inputs;
-		//! .. the parameters that set a variable at the end, and its slot
+		//! CALL, EXECUTE: the parameters that set a variable at the end, and its slot
 		vector<pair<idx_t, idx_t>> outputs;
 		DataChunk result;
 	};
 
+	//! Runs this body and all that it calls
+	void RunCalls();
 	//! Goes on until the end, or until a procedure is called: true. Fetch lets it stop when there are rows. The error
 	//! is set when no handler of this body took it
 	bool RunSteps(optional<ErrorData> &error);
@@ -178,6 +186,13 @@ private:
 	StepState &GetState(const PlStep &step);
 	//! The same for a step with a query
 	StepState &GetQueryState(const PlStep &step);
+	void SetStatement(StepState &state, vector<PlQueryVariable> variables, const SQLStatement &source) const;
+	//! The value of a variable that the statement uses
+	Value GetVariable(const PlStep &step, const StepState &state, idx_t index, idx_t row) const;
+	//! Reads the text of the step, and what it sees: a parameter for each name of a value, then those of OUT
+	PlSignature ReadText(const PlStep &step, string &text, vector<Value> &values) const;
+	//! Makes the text the statement of the step
+	void SetText(const PlStep &step, StepState &state) const;
 	//! The variables of the taken rows
 	DataChunk &GetInput();
 	void Assign(const PlStep &step);
@@ -191,7 +206,7 @@ private:
 	//! to run row by row, which gives the same answer or the right error
 	bool RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts,
 	              optional_ptr<PlRows> found = nullptr);
-	unique_ptr<QueryResultStream<>> StartBatch(const PlStep &step);
+	unique_ptr<PlStream> StartBatch(const PlStep &step);
 	void FillFromBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts);
 	//! The same for a query that gives rows of the result
 	void CollectFromBatch(const PlStep &step, PlRows &found, vector<int64_t> &counts);
@@ -228,7 +243,7 @@ private:
 	//! Sets FOUND and ROW_COUNT of the taken rows
 	void StoreCounts(const vector<int64_t> &counts);
 	//! Starts it on the first of the idle connections
-	unique_ptr<QueryResultStream<>> StartQuery(const PlStep &step, idx_t row);
+	unique_ptr<PlStream> StartQuery(const PlStep &step, idx_t row);
 	//! The statement with the values in place of the variables, so that a rewriter can send all of it to an attached
 	//! database. Empty when no such database is there or a value has no SQL text
 	unique_ptr<SQLStatement> InsertValues(const PlStep &step, idx_t row,
@@ -237,7 +252,7 @@ private:
 	void FinishStreams(optional_ptr<PlRows> table = nullptr);
 	//! Whether the transaction reaches a database that is not DuckDB's. It may allow one query at a time, as Postgres
 	bool UsesOtherDatabases() const;
-	void ReadAhead(PlCursor &cursor, QueryResultStream<> &stream);
+	void ReadAhead(PlCursor &cursor, PlStream &stream);
 	void CloseCursor(unique_ptr<PlCursor> &cursor);
 	void Open(const PlStep &step);
 	void FetchTurn(const PlStep &step);
@@ -248,6 +263,10 @@ private:
 	[[noreturn]] void Raise(const PlStep &step);
 	//! Puts the procedure on the stack
 	void Call(const PlStep &step);
+	//! The same with the statements of a text
+	void CallText(const PlStep &step);
+	//! Before either
+	void PrepareCall();
 	StepState &GetCallState(const PlStep &step);
 	//! Finds the parameter of each argument
 	void BindArguments(const PlStep &step, StepState &state);
@@ -285,6 +304,8 @@ private:
 	unique_ptr<PlHome> own_home;
 	PlHome &home;
 	ClientContext &context;
+	//! Of a text
+	shared_ptr<PlProgram> own_program;
 	const PlProgram &program;
 	const idx_t count;
 	idx_t batch_rows = PL_BATCH_ROWS;

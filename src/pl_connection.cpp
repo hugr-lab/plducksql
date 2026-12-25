@@ -1,5 +1,7 @@
 #include "pl_connection.hpp"
 
+#include "pl_error.hpp"
+
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/random_engine.hpp"
@@ -157,19 +159,26 @@ PlConnection::~PlConnection() {
 	data.client_buffer_manager = std::move(own_buffer_manager);
 }
 
-unique_ptr<QueryResultStream<>> PlConnection::Start(unique_ptr<SQLStatement> statement,
-                                                    identifier_map_t<BoundParameterData> &parameters) {
-	auto result = connection.context->Submit(std::move(statement), parameters, QueryParameters());
-	if (result->HasError()) {
-		result->GetErrorObject().Throw();
+static void ThrowAtPlace(const ErrorData &error, const string &text) {
+	if (text.empty()) {
+		error.Throw();
 	}
-	return make_uniq<QueryResultStream<>>(std::move(result));
+	ErrorAtPlace(error, QueryLocation(0, 0), text, Identifier()).Throw();
 }
 
-unique_ptr<DataChunk> PlConnection::Fetch(QueryResultStream<> &stream) {
+unique_ptr<PlStream> PlConnection::Start(unique_ptr<SQLStatement> statement,
+                                         identifier_map_t<BoundParameterData> &parameters, const string &text) {
+	auto result = connection.context->Submit(std::move(statement), parameters, QueryParameters());
+	if (result->HasError()) {
+		ThrowAtPlace(result->GetErrorObject(), text);
+	}
+	return make_uniq<PlStream>(std::move(result), text);
+}
+
+unique_ptr<DataChunk> PlConnection::Fetch(PlStream &stream) {
 	auto chunk = stream.Fetch();
 	if (stream.HasError()) {
-		stream.GetErrorObject().Throw();
+		ThrowAtPlace(stream.GetErrorObject(), stream.text);
 	}
 	return chunk;
 }

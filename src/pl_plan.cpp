@@ -26,6 +26,22 @@ unique_ptr<PlPlanNode> BuildRun(unique_ptr<SQLStatement> statement, QueryLocatio
 	return result;
 }
 
+unique_ptr<PlPlanNode> BuildExecute(unique_ptr<PlDynamicSql> dynamic) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::EXECUTE, dynamic->location);
+	result->dynamic = std::move(dynamic);
+	return result;
+}
+
+//! Adds what gives the rows, if the node has it
+void AddQuery(PlPlanNode &parent, unique_ptr<SQLStatement> &query, unique_ptr<PlDynamicSql> &dynamic) {
+	if (query) {
+		parent.children.push_back(BuildRun(std::move(query), parent.location));
+	}
+	if (dynamic) {
+		parent.children.push_back(BuildExecute(std::move(dynamic)));
+	}
+}
+
 unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
 	auto result = make_uniq<PlPlanNode>(PlPlanType::BLOCK, block.location);
 	result->label = block.label;
@@ -76,9 +92,7 @@ unique_ptr<PlPlanNode> BuildAssign(PlAssign &assign) {
 	auto result = make_uniq<PlPlanNode>(PlPlanType::ASSIGN, assign.location);
 	result->targets = assign.targets;
 	result->expression = std::move(assign.expression);
-	if (assign.query) {
-		result->children.push_back(BuildRun(std::move(assign.query), assign.location));
-	}
+	AddQuery(*result, assign.query, assign.dynamic);
 	return result;
 }
 
@@ -102,9 +116,7 @@ unique_ptr<PlPlanNode> BuildLoop(PlLoop &loop) {
 	result->targets = loop.targets;
 	result->by_column = loop.by_column;
 	result->materialize = loop.materialize;
-	if (loop.query) {
-		result->children.push_back(BuildRun(std::move(loop.query), loop.location));
-	}
+	AddQuery(*result, loop.query, loop.dynamic);
 	BuildAll(loop.statements, *result);
 	return result;
 }
@@ -143,9 +155,7 @@ unique_ptr<PlPlanNode> BuildCall(PlCall &call) {
 unique_ptr<PlPlanNode> BuildRows(PlReturnRows &rows) {
 	auto result = make_uniq<PlPlanNode>(PlPlanType::ROWS, rows.location);
 	result->values = std::move(rows.values);
-	if (rows.query) {
-		result->children.push_back(BuildRun(std::move(rows.query), rows.location));
-	}
+	AddQuery(*result, rows.query, rows.dynamic);
 	return result;
 }
 
@@ -186,6 +196,8 @@ unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
 		return BuildRows(node.Cast<PlReturnRows>());
 	case PlNodeType::TRANSACTION:
 		return BuildTransaction(node.Cast<PlTransaction>());
+	case PlNodeType::EXECUTE:
+		return BuildExecute(std::move(node.Cast<PlExecute>().dynamic));
 	}
 	throw InternalException("plducksql: unknown node of a body");
 }
@@ -245,6 +257,8 @@ string PlPlanNode::TypeName() const {
 		return "ROLLBACK";
 	case PlPlanType::WHOLE_TRANSACTION:
 		return "WHOLE TRANSACTION";
+	case PlPlanType::EXECUTE:
+		return "EXECUTE";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }
@@ -278,6 +292,8 @@ string PlPlanNode::ToString() const {
 	}
 	case PlPlanType::RUN:
 		return statement->ToString();
+	case PlPlanType::EXECUTE:
+		return dynamic->ToString();
 	case PlPlanType::IF:
 	case PlPlanType::TRY:
 		return "";
