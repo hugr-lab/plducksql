@@ -261,12 +261,24 @@ public:
 //! The text of a RAISE around its values: % stands for a value, %% for a percent sign
 vector<string> SplitRaiseFormat(const string &format);
 
-enum class PlParameterMode : uint8_t { IN, OUT, INOUT };
+//! VARIADIC: the last one, a list of all further arguments
+enum class PlParameterMode : uint8_t { IN, OUT, INOUT, VARIADIC };
 
 struct PlParameter {
 	Identifier name;
 	LogicalType type;
 	PlParameterMode mode = PlParameterMode::IN;
+
+public:
+	bool GivesResult() const {
+		return mode == PlParameterMode::OUT || mode == PlParameterMode::INOUT;
+	}
+	//! ANY or ANY[]: the call gives the type
+	bool IsAny() const;
+	//! What an argument is cast to. INVALID: it stays as it is
+	LogicalType GetTargetType() const;
+	//! With the type that this argument gives it
+	void SetArgumentType(const LogicalType &argument);
 };
 
 //! What surrounds the body of a function or procedure
@@ -279,6 +291,9 @@ struct PlSignature {
 	//! RETURNS TABLE of a function or a procedure: a STRUCT of the columns
 	optional<LogicalType> returns_rows;
 	bool is_procedure = false;
+
+public:
+	bool HasAny() const;
 };
 
 //! What can be said of a body before it runs: names of variables, labels, EXIT outside a loop

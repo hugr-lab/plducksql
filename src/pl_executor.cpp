@@ -16,6 +16,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
@@ -1350,8 +1351,8 @@ void PlExecutor::Call(const PlStep &step) {
 		throw InvalidInputException("the calls are nested too deep: %llu procedures", PL_MAX_CALLS);
 	}
 	auto &state = GetCallState(step);
-	CheckCalledRows(step, *state.procedure);
-	auto callee = make_uniq<PlExecutor>(*state.procedure, *stack);
+	CheckCalledRows(step, *state.callee);
+	auto callee = make_uniq<PlExecutor>(*state.callee, *stack);
 	if (!state.inputs.empty()) {
 		state.result.Reset();
 		state.executor->Execute(GetInput(), state.result);
@@ -1377,7 +1378,10 @@ PlExecutor::StepState &PlExecutor::GetCallState(const PlStep &step) {
 }
 
 void PlExecutor::BindArguments(const PlStep &step, StepState &state) {
-	auto &parameters = state.procedure->signature.parameters;
+	auto signature = state.procedure->signature;
+	auto &parameters = signature.parameters;
+	auto is_variadic = !parameters.empty() && parameters.back().mode == PlParameterMode::VARIADIC;
+	vector<unique_ptr<ParsedExpression>> further;
 	auto name = step.procedure.ToString();
 	vector<optional_ptr<const ParsedExpression>> arguments(parameters.size());
 	bool is_named = false;
@@ -1394,6 +1398,9 @@ void PlExecutor::BindArguments(const PlStep &step, StepState &state) {
 			}
 		} else if (is_named) {
 			throw BinderException("an argument without a name follows one with a name");
+		} else if (is_variadic && place + 1 >= parameters.size()) {
+			further.push_back(argument.GetExpression().Copy());
+			continue;
 		} else if (place >= parameters.size()) {
 			throw BinderException("the procedure %s takes %llu arguments, there are %llu", name, parameters.size(),
 			                      step.arguments.size());
@@ -1401,7 +1408,16 @@ void PlExecutor::BindArguments(const PlStep &step, StepState &state) {
 		if (arguments[place]) {
 			throw BinderException("the parameter \"%s\" is given twice", parameters[place].name.GetIdentifierName());
 		}
+		if (parameters[place].mode == PlParameterMode::VARIADIC) {
+			throw BinderException("the values of the VARIADIC parameter \"%s\" are given without its name",
+			                      parameters[place].name.GetIdentifierName());
+		}
 		arguments[place] = argument.GetExpression();
+	}
+	unique_ptr<ParsedExpression> values;
+	if (is_variadic) {
+		values = MakePlValues(std::move(further));
+		arguments.back() = *values;
 	}
 
 	state.executor = make_uniq<ExpressionExecutor>(context);
@@ -1409,7 +1425,7 @@ void PlExecutor::BindArguments(const PlStep &step, StepState &state) {
 	vector<LogicalType> input_types;
 	for (idx_t i = 0; i < parameters.size(); i++) {
 		auto &parameter = parameters[i];
-		if (parameter.mode != PlParameterMode::IN && arguments[i]) {
+		if (parameter.GivesResult() && arguments[i]) {
 			auto slot = FindOutput(step, *arguments[i], parameter.name);
 			for (auto &output : state.outputs) {
 				if (output.second == slot) {
@@ -1423,20 +1439,27 @@ void PlExecutor::BindArguments(const PlStep &step, StepState &state) {
 		}
 		auto &value = state.procedure->object.defaults[i];
 		if (arguments[i]) {
-			state.bound.push_back(
-			    BindPlExpression(context, arguments[i]->Copy(), parameter.type, step.visible, types, properties));
+			state.bound.push_back(BindPlExpression(context, arguments[i]->Copy(), parameter.GetTargetType(),
+			                                       step.visible, types, properties));
 		} else if (value) {
 			// a type in it is one of the author
-			state.bound.push_back(
-			    BindPlExpression(state.procedure->home.context, value->Copy(), parameter.type, {}, {}, properties));
+			state.bound.push_back(BindPlExpression(state.procedure->home.context, value->Copy(),
+			                                       parameter.GetTargetType(), {}, {}, properties));
 		} else {
 			throw BinderException("the procedure %s needs the parameter \"%s\"", name,
 			                      parameter.name.GetIdentifierName());
+		}
+		parameter.SetArgumentType(state.bound.back()->GetReturnType());
+		if (state.bound.back()->GetReturnType() != parameter.type) {
+			state.bound.back() =
+			    BoundCastExpression::AddCastToType(context, std::move(state.bound.back()), parameter.type);
 		}
 		state.executor->AddExpression(*state.bound.back());
 		state.inputs.push_back(i);
 		input_types.push_back(parameter.type);
 	}
+	state.callee = state.procedure->signature.HasAny() ? stack->FindForTypes(*state.procedure, std::move(signature))
+	                                                   : state.procedure;
 	StartWrites(properties);
 	if (!input_types.empty()) {
 		state.result.Initialize(context, input_types, 1);
@@ -1457,6 +1480,7 @@ idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argumen
 				throw BinderException("the record \"%s\" cannot take the result \"%s\" of a procedure",
 				                      variable.name.GetIdentifierName(), parameter.GetIdentifierName());
 			}
+			CheckHasType(variable.name, program.slots[variable.slot]);
 			return variable.slot;
 		}
 	}

@@ -1,0 +1,410 @@
+# name: test/sql/any_variadic.test
+# description: spec 003, step 6 - parameters that take a value of any type, and any number of values
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+foreach batch 0 2
+
+statement ok
+SET plducksql_batch_rows = {batch};
+
+# --- ANY ---------------------------------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION kind(x ANY) RETURNS VARCHAR AS $$ DECLARE t VARCHAR; BEGIN
+  t := SELECT typeof(x);
+  RETURN t || ' ' || coalesce(x::VARCHAR, '-');
+END $$;
+
+query IIIIII
+SELECT kind(1), kind('1'), kind(NULL), kind([1, 2]), kind(1.5), kind(x := DATE '2024-01-02');
+----
+INTEGER 1	VARCHAR 1	"NULL" -	INTEGER[] [1, 2]	DECIMAL(2,1) 1.5	DATE 2024-01-02
+
+query II
+SELECT kind(i), kind({'a': i::VARCHAR}) FROM range(3) t(i) ORDER BY i;
+----
+BIGINT 0	STRUCT(a VARCHAR) {'a': 0}
+BIGINT 1	STRUCT(a VARCHAR) {'a': 1}
+BIGINT 2	STRUCT(a VARCHAR) {'a': 2}
+
+# one statement, two types: the same text of a call must not share what was compiled
+query II
+SELECT count(*) FILTER (kind(i) = 'BIGINT ' || i), count(*) FILTER (kind(i::INT) = 'INTEGER ' || i) FROM range(3000) t(i);
+----
+3000	3000
+
+# through another function, which calls itself with another type
+statement ok
+CREATE OR REPLACE FUNCTION other(x ANY, n INT) RETURNS VARCHAR AS $$ BEGIN
+  IF n = 0 THEN RETURN kind(x); END IF;
+  RETURN other([x], n - 1);
+END $$;
+
+query II
+SELECT other(1, 0), other('a', 2);
+----
+INTEGER 1	VARCHAR[][] [[a]]
+
+# --- VARIADIC ------------------------------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION total(VARIADIC xs INT[]) RETURNS INT AS $$ DECLARE s INT := 0; BEGIN
+  FOR i IN FROM range(1, len(xs) + 1) LOOP s := s + coalesce(xs[i], 100); END LOOP;
+  RETURN s;
+END $$;
+
+query IIIII
+SELECT total(), total(1), total(1, 2, 3), total('4', 5.4), total(1, NULL);
+----
+0	1	6	9	101
+
+query I
+SELECT sum(total(i, i, 1)) FROM range(3000) t(i);
+----
+9000000
+
+statement ok
+CREATE OR REPLACE FUNCTION listed(a INT, sep VARCHAR DEFAULT '-', VARIADIC xs ANY[]) RETURNS VARCHAR AS $$ DECLARE r VARCHAR := a; BEGIN
+  FOR x IN SELECT unnest(xs) LOOP r := r || sep || x; END LOOP;
+  RETURN r || ' ' || typeof(xs);
+END $$;
+
+query IIIII
+SELECT listed(1), listed(1, '+'), listed(1, '+', 2, 3.5), listed(1, '+', 'a', 'b'), listed(1, '+', DATE '2024-01-02');
+----
+1 "NULL"[]	1 "NULL"[]	1+2.0+3.5 DECIMAL(11,1)[]	1+a+b VARCHAR[]	1+2024-01-02 DATE[]
+
+# --- a function with rows, called once and on a batch --------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION items(VARIADIC xs ANY[]) RETURNS TABLE (x VARCHAR, t VARCHAR) AS $$ BEGIN
+  RETURN QUERY SELECT unnest(xs), typeof(xs);
+END $$;
+
+query II
+FROM items('a', NULL, 'b');
+----
+a	VARCHAR[]
+NULL	VARCHAR[]
+b	VARCHAR[]
+
+query II
+FROM items();
+----
+
+query III
+SELECT i, q.* FROM range(2) t(i), items(i, i + 10) q ORDER BY ALL;
+----
+0	0	BIGINT[]
+0	10	BIGINT[]
+1	1	BIGINT[]
+1	11	BIGINT[]
+
+statement ok
+CREATE OR REPLACE FUNCTION one(x ANY) RETURNS TABLE (t VARCHAR) AS $$ BEGIN RETURN NEXT typeof(x); END $$;
+
+query II
+SELECT a.t, b.t FROM one(1.5) a, one([1]) b;
+----
+DECIMAL(2,1)	INTEGER[]
+
+endloop
+
+# --- procedures ----------------------------------------------------------------------------------------
+
+statement ok
+CREATE PROCEDURE add_len(INOUT a ANY, VARIADIC xs ANY[]) AS $$ BEGIN a := a + len(xs); END $$;
+
+query I
+CALL add_len(1, 'a', 'b');
+----
+3
+
+query I
+CALL add_len(1.5);
+----
+1.5
+
+query I
+CALL add_len(a := 1.5);
+----
+1.5
+
+# the types of the caller's variables, each with its own code. The values may be queries
+statement ok
+DO $$ DECLARE a INT := 1; b DOUBLE := 2.5; BEGIN
+  FOR i IN FROM range(3) LOOP
+    CALL add_len(a, 1, 2, 3); CALL add_len(b); CALL add_len(b, 'x'); CALL add_len(a, (SELECT 1), i);
+  END LOOP;
+  IF a <> 16 OR b <> 5.5 THEN RAISE EXCEPTION '% %', a, b; END IF;
+END $$;
+
+# the types change from turn to turn of a recursion, a SHARED table is the same one
+statement ok
+CREATE PROCEDURE nest(x ANY, n INT, OUT r VARCHAR) AS $$ DECLARE SHARED seen TABLE (t VARCHAR); BEGIN
+  INSERT INTO seen VALUES (typeof(x));
+  IF n > 0 THEN CALL nest([x], n - 1, r); RETURN; END IF;
+  r := SELECT string_agg(t, ' ' ORDER BY t) FROM seen;
+END $$;
+
+query I
+CALL nest(1, 2, NULL);
+----
+INTEGER INTEGER[] INTEGER[][]
+
+statement ok
+CREATE PROCEDURE given(x ANY DEFAULT 5, y ANY DEFAULT NULL) RETURNS TABLE (a VARCHAR, b VARCHAR) AS $$ BEGIN RETURN NEXT typeof(x), typeof(y); END $$;
+
+query II
+CALL given();
+----
+INTEGER	"NULL"
+
+query II
+CALL given(y := 'a');
+----
+INTEGER	VARCHAR
+
+statement ok
+CREATE PROCEDURE pass(x ANY) RETURNS TABLE (a VARCHAR, b VARCHAR) AS $$ BEGIN RETURN QUERY CALL given(x); RETURN QUERY CALL given(y => x); END $$;
+
+query II
+CALL pass(1.5);
+----
+DECIMAL(2,1)	"NULL"
+INTEGER	DECIMAL(2,1)
+
+# --- ANY[] -----------------------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION size(x ANY[]) RETURNS INT AS $$ BEGIN RETURN len(x); END $$;
+
+query IIII
+SELECT size([1, 2]), size(['a']), size(NULL), size([1, 2, 3]::INT[3]);
+----
+2	1	NULL	3
+
+statement error
+SELECT size(1);
+----
+the parameter "x" takes a list, not INTEGER
+
+# --- prepared, and in a view ------------------------------------------------------------------------------
+
+statement ok
+PREPARE q AS SELECT kind(?), total(?, ?);
+
+query II
+EXECUTE q(1.5, 2, 3);
+----
+DECIMAL(2,1) 1.5	5
+
+query II
+EXECUTE q('x', 2, 3);
+----
+VARCHAR x	5
+
+statement ok
+DEALLOCATE q;
+
+statement ok
+CREATE VIEW kinds AS SELECT kind(i) AS k, total(i, 1) AS n FROM range(2) t(i);
+
+query II
+FROM kinds ORDER BY n;
+----
+BIGINT 0	1
+BIGINT 1	2
+
+# --- errors ----------------------------------------------------------------------------------------------
+
+# a value put into a NULL without a type would be lost
+statement ok
+CREATE FUNCTION filled(x ANY) RETURNS INT AS $$ BEGIN x := coalesce(x, 5); RETURN x; END $$;
+
+query II
+SELECT filled(1), filled(NULL::INT);
+----
+1	5
+
+statement error
+SELECT filled(NULL);
+----
+"x" cannot take a value: the call gave NULL for it, which has no type
+
+statement error
+CALL add_len(NULL);
+----
+"a" cannot take a value
+
+# CREATE checks what does not depend on the type, the call the rest
+statement error
+CREATE FUNCTION wrong(x ANY) RETURNS INT AS $$ BEGIN RETURN 1 + nosuch; END $$;
+----
+there is no variable "nosuch"
+
+statement ok
+CREATE FUNCTION next_one(x ANY) RETURNS INT AS $$ BEGIN RETURN x + 1; END $$;
+
+query I
+SELECT next_one(1);
+----
+2
+
+statement error
+SELECT next_one([1]);
+----
+No function matches
+
+statement ok
+CREATE SEQUENCE numbers;
+
+statement ok
+CREATE FUNCTION writes(x ANY) RETURNS INT AS $$ BEGIN RETURN x + nextval('numbers'); END $$;
+
+statement error
+SELECT writes(1);
+----
+a function only reads
+
+query I
+SELECT nextval('numbers');
+----
+1
+
+statement error
+SELECT total(1, 'a');
+----
+Could not convert string 'a' to INT32
+
+statement error
+SELECT total([1, 2]);
+----
+
+statement error
+CREATE PROCEDURE wrong(OUT x ANY) AS $$ BEGIN END $$;
+----
+an OUT parameter needs a type
+
+statement error
+CREATE FUNCTION wrong(VARIADIC x INT) RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+the VARIADIC parameter "x" is a list of the values
+
+statement error
+CREATE FUNCTION wrong(VARIADIC x ANY) RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+the VARIADIC parameter "x" is a list of the values
+
+statement error
+CREATE FUNCTION wrong(VARIADIC x INT[], y INT) RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+VARIADIC is the last parameter
+
+statement error
+CREATE FUNCTION wrong(VARIADIC x INT[] DEFAULT [1]) RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+syntax error
+
+statement error
+CREATE FUNCTION wrong(x INT) RETURNS ANY AS $$ BEGIN RETURN 1; END $$;
+----
+syntax error
+
+statement error
+DO $$ DECLARE a INT; BEGIN CALL add_len(a, xs => 1); END $$;
+----
+the values of the VARIADIC parameter "xs" are given without its name
+
+statement error
+SELECT listed();
+----
+listed
+
+# a header made by hand cannot give ANY to a result
+statement error
+SELECT plducksql_call_stable('BEGIN RETURN 1; END', {'version': '1', 'kind': 'function', 'database': 'memory', 'schema': 'main', 'name': 'f', 'parameters': []::VARCHAR[], 'types': []::VARCHAR[], 'modes': []::VARCHAR[], 'returns': 'ANY', 'path': 'memory.main'});
+----
+can not be converted to a DuckDB Type
+
+statement error
+SELECT * FROM plducksql_rows_stable('BEGIN END', {'version': '1', 'kind': 'table function', 'database': 'memory', 'schema': 'main', 'name': 'f', 'parameters': ['x'], 'types': ['ANY'], 'modes': ['out'], 'returns': 'STRUCT(a INTEGER)', 'path': 'memory.main'}, row(1));
+----
+the header of the function "f" is damaged
+
+# --- as many as the macro has places ---------------------------------------------------------------------
+
+query I
+SELECT total(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1);
+----
+100
+
+statement error
+SELECT total(1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1);
+----
+does not support the supplied arguments
+
+# --- the list, and an EXPORT -------------------------------------------------------------------------------
+
+query IIII
+SELECT name, list_transform(parameters, lambda p: p.type), list_transform(parameters, lambda p: p.mode), parameters[2].default
+FROM plducksql_functions() WHERE name IN ('add_len', 'listed', 'size') ORDER BY name;
+----
+add_len	[ANY, 'ANY[]']	[inout, variadic]	NULL
+listed	[INTEGER, VARCHAR, 'ANY[]']	[in, in, variadic]	'-'
+size	['ANY[]']	[in]	NULL
+
+# a type of the author with this name is another one
+statement ok
+CREATE TYPE "ANY" AS ENUM ('a', 'b');
+
+statement ok
+CREATE FUNCTION own_type(x "ANY") RETURNS VARCHAR AS $$ DECLARE t VARCHAR; BEGIN t := SELECT typeof(x); RETURN t; END $$;
+
+query I
+SELECT own_type('b') = kind('b');
+----
+false
+
+statement error
+SELECT own_type('c');
+----
+Could not convert string 'c' to ENUM
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/any_variadic';
+
+statement ok
+ATTACH ':memory:' AS fresh;
+
+statement ok
+USE fresh;
+
+statement ok
+IMPORT DATABASE '{TEST_DIR}/any_variadic';
+
+statement ok
+DETACH memory;
+
+query IIII
+SELECT kind(1.5), total(1, 2, 3), listed(1), listed(1, '+', 'a');
+----
+DECIMAL(2,1) 1.5	6	1 "NULL"[]	1+a VARCHAR[]
+
+query I
+CALL add_len(1, 'a', 'b');
+----
+3
+
+query II
+SELECT x, i FROM range(2) t(i), items(i) q ORDER BY i;
+----
+0	0
+1	1

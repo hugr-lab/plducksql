@@ -77,6 +77,13 @@ struct CallData : public FunctionData {
 	}
 	bool Equals(const FunctionData &other_p) const override {
 		auto &other = other_p.Cast<CallData>();
+		auto &others = other.signature.parameters;
+		for (idx_t i = 0; i < signature.parameters.size(); i++) {
+			// ANY has that of the argument
+			if (i >= others.size() || signature.parameters[i].type != others[i].type) {
+				return false;
+			}
+		}
 		return body == other.body && Value::NotDistinctFrom(header.ToValue(), other.header.ToValue());
 	}
 
@@ -121,6 +128,7 @@ void ResolveCall(ResolveScalarFunctionTypesInput &input) {
 			throw BinderException("the function \"%s\" needs the parameter \"%s\"", call->header.name,
 			                      parameters[i].name.GetIdentifierName());
 		}
+		parameters[i].SetArgumentType(input.GetArgumentType(i + 2));
 		arguments.push_back(parameters[i].type);
 	}
 	function.SetReturnType(signature.returns_rows ? LogicalType::LIST(*signature.returns_rows) : *signature.returns);
@@ -132,7 +140,13 @@ void ResolveCall(ResolveScalarFunctionTypesInput &input) {
 }
 
 unique_ptr<FunctionData> BindCall(BindScalarFunctionInput &input) {
-	return ReadCall(input.GetClientContext(), input.GetNonNullConstant(0), input.GetNonNullConstant(1));
+	auto result = ReadCall(input.GetClientContext(), input.GetNonNullConstant(0), input.GetNonNullConstant(1));
+	auto &arguments = input.GetBoundFunction().GetArguments();
+	auto &parameters = result->signature.parameters;
+	for (idx_t i = 0; i < parameters.size(); i++) {
+		parameters[i].SetArgumentType(arguments[i + 2]);
+	}
+	return std::move(result);
 }
 
 void RunCall(const CallData &call, ClientContext &context, DataChunk &arguments, idx_t count, bool is_constant,
@@ -266,8 +280,10 @@ public:
 		}
 		bool has_default = false;
 		for (idx_t i = 0; i < definition.parameters.size(); i++) {
-			// only the call sees that an argument is missing behind one with a default
-			if (!IsBuiltIn(definition.parameters[i].type) || (has_default && !definition.defaults[i])) {
+			// only the call sees that an argument is missing behind one with a default. ANY: a macro would see a
+			// literal '1', which DuckDB takes for a number too
+			if (signature.parameters[i].IsAny() || definition.parameters[i].mode == PlParameterMode::VARIADIC ||
+			    !IsBuiltIn(definition.parameters[i].type) || (has_default && !definition.defaults[i])) {
 				return nullptr;
 			}
 			has_default = has_default || definition.defaults[i];
@@ -409,9 +425,10 @@ string PlFunctionDefinition::ToString() const {
 	vector<string> list;
 	for (idx_t i = 0; i < parameters.size(); i++) {
 		auto &parameter = parameters[i];
-		string mode = parameter.mode == PlParameterMode::IN    ? ""
-		              : parameter.mode == PlParameterMode::OUT ? "OUT "
-		                                                       : "INOUT ";
+		string mode = parameter.mode == PlParameterMode::IN      ? ""
+		              : parameter.mode == PlParameterMode::OUT   ? "OUT "
+		              : parameter.mode == PlParameterMode::INOUT ? "INOUT "
+		                                                         : "VARIADIC ";
 		list.push_back(mode + SQLIdentifier::ToString(parameter.name) + " " + parameter.type.ToString() +
 		               (defaults[i] ? " DEFAULT " + defaults[i]->ToString() : ""));
 	}
@@ -448,7 +465,7 @@ void CheckDefault(ClientContext &context, const ParsedExpression &value, const P
 		throw BinderException("the default of \"%s\" is a constant, it cannot hold a query", name);
 	}
 	StatementProperties properties;
-	auto bound = BindPlExpression(context, value.Copy(), parameter.type, {}, {}, properties);
+	auto bound = BindPlExpression(context, value.Copy(), parameter.GetTargetType(), {}, {}, properties);
 	if (!bound->IsFoldable() || !IsConstant(*bound)) {
 		throw BinderException("the default of \"%s\" is a constant: use NULL and compute the value in the body", name);
 	}
@@ -490,11 +507,7 @@ unique_ptr<MacroFunction> MakeTableMacro(const char *function, const PlFunctionD
 	arguments.push_back(ConstantExpression::FromValue(header.ToValue()));
 	if (!definition.parameters.empty()) {
 		// one by one DuckDB would take a default for a named parameter of our function
-		vector<unique_ptr<ParsedExpression>> values;
-		for (auto &parameter : definition.parameters) {
-			values.push_back(make_uniq<ColumnRefExpression>(parameter.name));
-		}
-		arguments.push_back(MakeCall("row", std::move(values)));
+		arguments.push_back(MakeCall("row", GetPlArguments(definition.parameters)));
 	}
 	auto from = make_uniq<TableFunctionRef>();
 	from->function = MakeCall(function, std::move(arguments));
@@ -536,12 +549,22 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 	for (idx_t i = 0; i < definition.parameters.size(); i++) {
 		auto &parameter = definition.parameters[i];
 		signature.parameters.push_back(parameter);
-		binder->BindLogicalType(signature.parameters.back().type);
+		if (!parameter.IsAny()) {
+			binder->BindLogicalType(signature.parameters.back().type);
+		}
+		if (parameter.mode == PlParameterMode::VARIADIC &&
+		    signature.parameters.back().type.id() != LogicalTypeId::LIST) {
+			throw BinderException(
+			    "the VARIADIC parameter \"%s\" is a list of the values: its type is that of a list, as "
+			    "INT[]",
+			    parameter.name.GetIdentifierName());
+		}
 		header.parameters.push_back(parameter.name.GetIdentifierName());
 		header.types.push_back(parameter.type.ToString());
-		header.modes.push_back(parameter.mode == PlParameterMode::IN    ? "in"
-		                       : parameter.mode == PlParameterMode::OUT ? "out"
-		                                                                : "inout");
+		header.modes.push_back(parameter.mode == PlParameterMode::IN      ? "in"
+		                       : parameter.mode == PlParameterMode::OUT   ? "out"
+		                       : parameter.mode == PlParameterMode::INOUT ? "inout"
+		                                                                  : "variadic");
 		if (definition.defaults[i]) {
 			CheckDefault(home_context, *definition.defaults[i], signature.parameters.back());
 		}
@@ -583,8 +606,8 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 			vector<unique_ptr<ParsedExpression>> arguments;
 			arguments.push_back(ConstantExpression::String(definition.body));
 			arguments.push_back(ConstantExpression::FromValue(header.ToValue()));
-			for (auto &parameter : definition.parameters) {
-				arguments.push_back(make_uniq<ColumnRefExpression>(parameter.name));
+			for (auto &argument : GetPlArguments(definition.parameters)) {
+				arguments.push_back(std::move(argument));
 			}
 			scalar_macro->expression = MakeCall(CallName(stability), std::move(arguments));
 		}
@@ -600,6 +623,12 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 		identifier_map_t<BoundParameterData> no_parameters;
 		auto stream = connection.Start(std::move(create), no_parameters);
 		while (PlConnection::Fetch(*stream)) {
+		}
+	}
+	for (auto &parameter : signature.parameters) {
+		if (parameter.IsAny()) {
+			// as a variable of a FOR: what reads it is checked when the type is there
+			parameter.type = LogicalType::UNKNOWN;
 		}
 	}
 	// only now: the body may call the function itself. An error takes the macro away again
@@ -648,6 +677,7 @@ void RegisterPlFunctions(ExtensionLoader &loader) {
 	RegisterCall(loader, FunctionStability::CONSISTENT);
 	RegisterCall(loader, FunctionStability::CONSISTENT_WITHIN_QUERY);
 	RegisterCall(loader, FunctionStability::VOLATILE);
+	RegisterPlValues(loader);
 }
 
 } // namespace plducksql

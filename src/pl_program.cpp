@@ -634,6 +634,7 @@ private:
 	idx_t FindSlot(const Identifier &name) const {
 		for (auto &variable : variables) {
 			if (variable.name == name) {
+				CheckHasType(name, program.slots[variable.slot]);
 				return variable.slot;
 			}
 		}
@@ -747,6 +748,15 @@ ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const s
 	auto info = error.ExtraInfo();
 	info[PLACED] = "true";
 	return ErrorData(Exception(info, error.Type(), error.RawMessage()));
+}
+
+void CheckHasType(const Identifier &variable, const LogicalType &type) {
+	if (type.id() == LogicalTypeId::SQLNULL) {
+		throw BinderException(
+		    "\"%s\" cannot take a value: the call gave NULL for it, which has no type. Write the type in "
+		    "the call, as NULL::INTEGER",
+		    variable.GetIdentifierName());
+	}
 }
 
 unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,

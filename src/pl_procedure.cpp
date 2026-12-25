@@ -87,11 +87,33 @@ shared_ptr<PlProcedure> PlCallStack::Find(ClientContext &caller, const Qualified
 			home = make_uniq<PlHome>(context, std::move(path));
 		}
 		auto signature = object->header.GetSignature(home->context);
-		auto program = CompileProcedure(home->context, *object, signature);
+		auto program = signature.HasAny() ? nullptr : CompileProcedure(home->context, *object, signature);
 		procedure = make_shared_ptr<PlProcedure>(
-		    PlProcedure {std::move(*object), std::move(signature), *home, std::move(program)});
+		    PlProcedure {key, std::move(*object), std::move(signature), *home, std::move(program)});
 	}
 	return procedure;
+}
+
+shared_ptr<PlProcedure> PlCallStack::FindForTypes(const PlProcedure &procedure, PlSignature signature) {
+	auto key = procedure.key;
+	for (auto &parameter : signature.parameters) {
+		key += "|" + parameter.type.ToString();
+	}
+	auto &result = procedures[key];
+	// two types may look alike in a text
+	bool is_same = result != nullptr;
+	for (idx_t i = 0; is_same && i < signature.parameters.size(); i++) {
+		is_same = result->signature.parameters[i].type == signature.parameters[i].type;
+	}
+	if (!is_same) {
+		PlStoredObject object;
+		object.header = procedure.object.header;
+		object.body = procedure.object.body;
+		auto program = CompileProcedure(procedure.home.context, object, signature);
+		result = make_shared_ptr<PlProcedure>(
+		    PlProcedure {key, std::move(object), std::move(signature), procedure.home, std::move(program)});
+	}
+	return result;
 }
 
 void DropPlProcedure(ClientContext &context, const QualifiedName &name, bool if_exists) {
@@ -173,7 +195,7 @@ unique_ptr<FunctionData> BindProcedure(ClientContext &context, TableFunctionBind
 	auto &signature = result->call.signature;
 	for (idx_t i = 0; i < signature.parameters.size(); i++) {
 		auto &parameter = signature.parameters[i];
-		if (parameter.mode != PlParameterMode::IN) {
+		if (parameter.GivesResult()) {
 			result->results.push_back(i);
 			names.push_back(parameter.name);
 			return_types.push_back(parameter.type);
@@ -340,6 +362,7 @@ PlTableCall ReadPlTableCall(ClientContext &context, const vector<Value> &inputs,
 			throw BinderException("the %s \"%s\" needs the parameter \"%s\"", header.kind, header.name,
 			                      parameter.name.GetIdentifierName());
 		}
+		parameter.SetArgumentType(arguments[i].type());
 		result.arguments.push_back(arguments[i].CastAs(home.GetContext(), parameter.type));
 	}
 	return result;

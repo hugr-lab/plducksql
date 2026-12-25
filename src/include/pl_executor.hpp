@@ -116,6 +116,8 @@ private:
 		int64_t rows_given = 0;
 		//! CALL: what bound belongs to
 		shared_ptr<PlProcedure> procedure;
+		//! .. and the same with the types of the arguments, if it has a parameter of type ANY
+		shared_ptr<PlProcedure> callee;
 		//! .. the parameters that get the values of bound
 		vector<idx_t> inputs;
 		//! .. the parameters that set a variable at the end, and its slot

@@ -580,11 +580,26 @@ arena_ptr<TransformResultValue> FinalizeDo(PEGTransformer &transformer, ParseRes
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(MakeStatement(std::move(data)));
 }
 
-// PlParameter <- TypeFuncName Type PlDefault?
+// PlParameterType <- PlAnyList / PlAny / Type
+LogicalType ReadParameterType(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &type = parse_result.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+	if (StringUtil::CIEquals(type.Name(), "PlAny")) {
+		return LogicalType::ANY;
+	}
+	if (StringUtil::CIEquals(type.Name(), "PlAnyList")) {
+		return LogicalType::LIST(LogicalType::ANY);
+	}
+	return transformer.Transform<LogicalType>(type);
+}
+
+// PlParameter <- TypeFuncName PlParameterType PlDefault?
 void AddParameter(PEGTransformer &transformer, PlFunctionDefinition &definition, ListParseResult &parts,
                   PlParameterMode mode) {
 	definition.parameters.push_back({transformer.Transform<Identifier>(parts.GetChild(0)),
-	                                 transformer.Transform<LogicalType>(parts.GetChild(1)), mode});
+	                                 ReadParameterType(transformer, parts.GetChild(1)), mode});
+	if (mode == PlParameterMode::OUT && definition.parameters.back().IsAny()) {
+		throw ParserException(parts.GetLocation(), "an OUT parameter needs a type: no argument gives one for ANY");
+	}
 	definition.defaults.emplace_back();
 	auto &value = parts.Child<OptionalParseResult>(2);
 	if (value.HasResult()) {
@@ -597,16 +612,28 @@ void AddParameter(PEGTransformer &transformer, PlFunctionDefinition &definition,
 	}
 }
 
-// Parens(List(PlParameter)?), or a list of PlAnyParameter <- PlModeParameter / PlParameter
+// PlVariadicParameter <- 'VARIADIC' TypeFuncName PlParameterType
+void AddVariadic(PEGTransformer &transformer, PlFunctionDefinition &definition, ListParseResult &parts) {
+	definition.parameters.push_back({transformer.Transform<Identifier>(parts.GetChild(1)),
+	                                 ReadParameterType(transformer, parts.GetChild(2)), PlParameterMode::VARIADIC});
+	definition.defaults.emplace_back();
+}
+
+// Parens(List(PlFunctionParameter)?), PlFunctionParameter <- PlVariadicParameter / PlParameter, or a list of
+// PlProcedureParameter <- PlVariadicParameter / PlModeParameter / PlParameter
 void AddParameters(PEGTransformer &transformer, PlFunctionDefinition &definition, ParseResult &parens) {
 	auto &parameters = PEGTransformerFactory::ExtractResultFromParens(parens).Cast<OptionalParseResult>();
 	if (!parameters.HasResult()) {
 		return;
 	}
 	for (auto &item : PEGTransformerFactory::ExtractParseResultsFromList(parameters.GetResult())) {
-		reference<ParseResult> parameter = item.get();
-		if (definition.is_procedure) {
-			parameter = parameter.get().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+		reference<ParseResult> parameter = item.get().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+		if (!definition.parameters.empty() && definition.parameters.back().mode == PlParameterMode::VARIADIC) {
+			throw ParserException(parameter.get().GetLocation(), "VARIADIC is the last parameter");
+		}
+		if (StringUtil::CIEquals(parameter.get().Name(), "PlVariadicParameter")) {
+			AddVariadic(transformer, definition, parameter.get().Cast<ListParseResult>());
+			continue;
 		}
 		auto mode = PlParameterMode::IN;
 		if (StringUtil::CIEquals(parameter.get().Name(), "PlModeParameter")) {
@@ -649,8 +676,8 @@ arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
 	    make_uniq<ExtensionStatement>(std::move(extension), std::move(data)));
 }
 
-// PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(List(PlParameter)?) 'RETURNS' PlReturns
-//                     PlVolatility? 'AS' StringLiteral
+// PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(List(PlFunctionParameter)?)
+//                     'RETURNS' PlReturns PlVolatility? 'AS' StringLiteral
 arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto result = make_uniq<PlFunctionDefinition>();
@@ -675,7 +702,7 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 	return FinishDefinition(transformer, std::move(result), list.GetChild(9));
 }
 
-// PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName Parens(List(PlAnyParameter)?)
+// PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName Parens(List(PlProcedureParameter)?)
 //                      PlProcedureReturns? 'AS' StringLiteral
 arena_ptr<TransformResultValue> FinalizeCreateProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
@@ -733,21 +760,27 @@ public:
 		return {
 		    GrammarChange::AddRule("PlDo <- 'DO' StringLiteral", StartDo),
 		    GrammarChange::PrependChoice("Statement", "PlDo"),
-		    GrammarChange::AddRule("PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
-		                           "Parens(List(PlParameter)?) 'RETURNS' PlReturns PlVolatility? 'AS' StringLiteral",
-		                           StartCreateFunction),
+		    GrammarChange::AddRule(
+		        "PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
+		        "Parens(List(PlFunctionParameter)?) 'RETURNS' PlReturns PlVolatility? 'AS' StringLiteral",
+		        StartCreateFunction),
 		    GrammarChange::AddRule("PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName "
-		                           "Parens(List(PlAnyParameter)?) PlProcedureReturns? 'AS' StringLiteral",
+		                           "Parens(List(PlProcedureParameter)?) PlProcedureReturns? 'AS' StringLiteral",
 		                           StartCreateProcedure),
 		    GrammarChange::AddRule("PlDropProcedure <- 'DROP' 'PROCEDURE' IfExists? QualifiedName", StartDropProcedure),
-		    GrammarChange::AddRule("PlParameter <- TypeFuncName Type PlDefault?"),
+		    GrammarChange::AddRule("PlFunctionParameter <- PlVariadicParameter / PlParameter"),
+		    GrammarChange::AddRule("PlParameter <- TypeFuncName PlParameterType PlDefault?"),
+		    GrammarChange::AddRule("PlVariadicParameter <- 'VARIADIC' TypeFuncName PlParameterType"),
+		    // DuckDB has no such type: ANY is a reserved word
+		    GrammarChange::AddRule("PlParameterType <- PlAnyList / PlAny / Type"),
+		    GrammarChange::AddRule("PlAnyList <- 'ANY' '[' ']'"), GrammarChange::AddRule("PlAny <- 'ANY'"),
 		    GrammarChange::AddRule("PlDefault <- 'DEFAULT' Expression"),
 		    GrammarChange::AddRule("PlReturns <- PlReturnsTable / Type"),
 		    GrammarChange::AddRule("PlReturnsTable <- 'TABLE' Parens(List(PlColumn))"),
 		    GrammarChange::AddRule("PlColumn <- ColId Type"),
 		    GrammarChange::AddRule("PlProcedureReturns <- 'RETURNS' PlReturnsTable"),
 		    // a parameter may be called out: then the rest does not fit the first form
-		    GrammarChange::AddRule("PlAnyParameter <- PlModeParameter / PlParameter"),
+		    GrammarChange::AddRule("PlProcedureParameter <- PlVariadicParameter / PlModeParameter / PlParameter"),
 		    GrammarChange::AddRule("PlModeParameter <- PlMode PlParameter"),
 		    GrammarChange::AddRule("PlMode <- PlIn / PlOut / PlInOut"), GrammarChange::AddRule("PlIn <- 'IN'"),
 		    GrammarChange::AddRule("PlOut <- 'OUT'"), GrammarChange::AddRule("PlInOut <- 'INOUT'"),

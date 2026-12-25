@@ -124,6 +124,9 @@ struct PlProgram {
 unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
                                     const PlSignature &signature = PlSignature());
 
+//! Throws for a parameter of type ANY whose argument was a bare NULL: any value put into it would be lost
+void CheckHasType(const Identifier &variable, const LogicalType &type);
+
 //! Binds an expression over the variables. The types are those of the slots, the properties say what it writes to
 unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<ParsedExpression> expression,
                                         const LogicalType &type, const vector<PlVisibleVariable> &visible,
