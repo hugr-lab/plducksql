@@ -84,6 +84,9 @@ unique_ptr<PlPlanNode> BuildExit(PlExit &exit) {
 	result->exit_kind = exit.kind;
 	result->label = exit.label;
 	result->expression = std::move(exit.condition);
+	if (exit.value) {
+		result->values.push_back(std::move(exit.value));
+	}
 	return result;
 }
 
@@ -182,6 +185,9 @@ string PlPlanNode::ToString() const {
 		string result = "RETURN";
 		if (exit_kind != PlExitKind::RETURN) {
 			result = exit_kind == PlExitKind::EXIT ? "EXIT" : "CONTINUE";
+		}
+		if (!values.empty()) {
+			result += " " + values[0]->ToString();
 		}
 		if (!label.empty()) {
 			result += " " + Quoted(label);

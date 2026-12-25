@@ -124,8 +124,14 @@ query each, 14 ms from a `MAP`, and 3 ms as one query for all of them.
 
 ### A function of a single `RETURN`
 
-It is stored as a plain macro and never reaches the executor, unless it is `VOLATILE`; spec 001 has the rule and its
-price.
+It is stored as a plain macro and never reaches the executor, when the macro means the same:
+
+- it is not `VOLATILE`, and the expression has no query, lambda or field;
+- its functions and types are DuckDB's own. They are stored with their full names.
+
+A macro is read with the names of its caller, so a query in it would look for its tables on the caller's path, and a
+type or a function of the author might not be found. This is narrower than spec 001, which inlined any single `RETURN`.
+A function that returns a query gets its speed from the batch.
 
 ### A procedure
 
@@ -147,15 +153,28 @@ price.
 - `plducksql_functions()` lists the objects with kind, parameters, result and the source text: `duckdb_functions()`
   shows
   them as macros without types.
-- The compiled code is kept per connection and compiled again when the text or the settings it depends on change.
+- The compiled code is kept with the call in the plan of a query, and all threads of the query share it. A cache for the
+  connection is a follow-up.
+- `DROP FUNCTION` is DuckDB's own. It refuses while a table depends on the function.
+- A file attached under another name keeps working: the path of the author follows the new name.
+
+### Depth and errors
+
+- A function that calls itself runs on the stack of the thread. 48 nested contexts are the limit: 48 calls in
+  expressions, 24 through queries. More is an error.
+- An error in a function does not abort the transaction by itself, as the function wrote nothing: `TRY(f(x))` works, and
+  the statement that failed decides, as with DuckDB's own functions.
+- `nextval` is a write. It is refused by `CREATE` in an expression, and by the call in a query.
+- Volatility that is not given follows from the body: a volatile function makes it `VOLATILE`, a query `STABLE`.
 
 ### Steps
 
 One pull request each:
 
-1. `CREATE`, `DROP` and storage; the scalar function, row by row for queries; the inlined function.
+1. **done** `CREATE`, `DROP` and storage; the scalar function, row by row for queries; the inlined function.
 2. Queries on a batch, with the two paths compared by every test of functions.
-3. `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code.
+3. `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code;
+   `plducksql_functions()`.
 4. The table function; rows from a procedure.
 5. Table variables, local, then `SHARED`.
 6. `ANY` and `VARIADIC`.

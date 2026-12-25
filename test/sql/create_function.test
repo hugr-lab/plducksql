@@ -1,0 +1,604 @@
+# name: test/sql/create_function.test
+# description: spec 003, step 1 - CREATE FUNCTION with one value, its calls and what the database keeps
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE k AS SELECT i, i * 7 % 1000 AS v FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE tree AS SELECT i AS id, CASE WHEN i > 0 THEN (i - 1) // 4 END AS parent FROM range(300) r(i);
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads};
+
+# --- calls -------------------------------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION steps(n BIGINT) RETURNS INT AS $$ DECLARE c INT := 0; BEGIN
+  WHILE n > 1 LOOP n := CASE WHEN n % 2 = 0 THEN n // 2 ELSE 3 * n + 1 END; c := c + 1; END LOOP;
+  RETURN c;
+END $$;
+
+# the parameter is a variable of the body, the caller does not see its changes
+query IIII
+SELECT steps(27), steps('27'), steps(n := 1), steps(NULL);
+----
+111	111	0	0
+
+# more rows than a vector, against the same rows one by one
+query II
+SELECT count(*), sum(steps(i)) = (WITH RECURSIVE w AS (SELECT i AS n, 0 AS c FROM range(20000) r(i)
+  UNION ALL SELECT CASE WHEN n % 2 = 0 THEN n // 2 ELSE 3 * n + 1 END, c + 1 FROM w WHERE n > 1)
+  SELECT count(*) FILTER (n > 1) FROM w) FROM range(20000) r(i);
+----
+20000	true
+
+statement ok
+CREATE OR REPLACE FUNCTION path_cost(node BIGINT) RETURNS BIGINT AS $$ DECLARE cost BIGINT := 0; p BIGINT := node;
+BEGIN
+  LOOP p := SELECT parent FROM tree WHERE id = p; EXIT WHEN p IS NULL; cost := cost + p; END LOOP;
+  RETURN cost;
+END $$;
+
+query II
+SELECT sum(path_cost(id)), path_cost(299) FROM tree;
+----
+14076	96
+
+# a query in RETURN, in WHERE, in a call of a call, over a column that is NULL
+statement ok
+CREATE OR REPLACE FUNCTION lookup(n BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = n); END $$;
+
+query IIIII
+SELECT lookup(5), lookup(-1), lookup(lookup(5)), (SELECT count(*) FROM k WHERE i = lookup(5)),
+  (SELECT count(lookup(x)) FROM (VALUES (1), (NULL), (3)) t(x));
+----
+35	NULL	245	1	2
+
+# rows that leave at different places
+statement ok
+CREATE OR REPLACE FUNCTION places(n INT) RETURNS VARCHAR AS $$ BEGIN
+  IF n % 3 = 0 THEN RETURN 'three'; END IF;
+  FOR i IN FROM range(n) LOOP IF i = 4 THEN RETURN 'loop ' || i; END IF; END LOOP;
+  <<part>> BEGIN IF n = 1 THEN EXIT part; END IF; RETURN 'inner'; END;
+  RETURN repeat('end of the body', n);
+END $$;
+
+query T
+SELECT places(i::INT) FROM range(9) r(i) ORDER BY i;
+----
+three
+end of the body
+inner
+three
+inner
+loop 4
+three
+loop 4
+loop 4
+
+# without arguments, and with every kind of a type
+statement ok
+CREATE OR REPLACE FUNCTION nested(l INT[], s STRUCT(a INT, b VARCHAR), d DECIMAL(9, 2)) RETURNS STRUCT(x INT[], y DECIMAL(9, 2))
+AS $$ BEGIN l := l || [s.a, len(s.b)]; RETURN {x: l, y: d / 3}; END $$;
+
+query II
+SELECT nested([1], {a: 2, b: 'four'}, 10), (nested([], NULL, 1)).y;
+----
+{'x': [1, 2, 4], 'y': 3.33}	0.33
+
+statement ok
+CREATE OR REPLACE FUNCTION answer() RETURNS INT AS $$ DECLARE a INT := 42; BEGIN RETURN a; END $$;
+
+query II
+SELECT answer(), count(*) FROM range(3000) WHERE answer() = 42;
+----
+42	3000
+
+# --- the end of the body and RETURN ------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION no_return(n INT) RETURNS INT AS $$ BEGIN IF n > 0 THEN RETURN n; END IF; END $$;
+
+query I
+SELECT no_return(3);
+----
+3
+
+statement error
+SELECT no_return(0);
+----
+Invalid Input Error: the function "no_return" ended without RETURN
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ BEGIN RETURN; END $$;
+----
+RETURN in a function needs a value
+
+statement error
+DO $$ BEGIN RETURN 1; END $$;
+----
+RETURN gives a value only in a function
+
+# an error keeps its line, that of the inner function
+statement ok
+CREATE OR REPLACE FUNCTION fails(n INT) RETURNS INT AS $$ BEGIN
+  RETURN CAST('bad ' || n AS INT); END $$;
+
+statement ok
+CREATE OR REPLACE FUNCTION outer_one(n INT) RETURNS INT AS $$ DECLARE a INT; BEGIN a := (SELECT fails(n)); RETURN a; END $$;
+
+statement error
+SELECT outer_one(7);
+----
+Could not convert string 'bad 7' to INT32
+
+# --- recursion ---------------------------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION fib(n INT) RETURNS INT AS $$ BEGIN
+  IF n < 2 THEN RETURN n; END IF; RETURN fib(n - 1) + fib(n - 2); END $$;
+
+query II
+SELECT fib(12), (SELECT list(fib(i::INT) ORDER BY i) FROM range(10) r(i));
+----
+144	[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]
+
+# through a query. DuckDB computes a constant call while it plans: that must not double the work at each level
+statement ok
+CREATE OR REPLACE FUNCTION down(n INT) RETURNS INT AS $$ BEGIN
+  IF n = 0 THEN RETURN 0; END IF; RETURN (SELECT down(n - 1) + count(*) FROM range(1)); END $$;
+
+query I
+SELECT down(20);
+----
+20
+
+# two contexts for a call through a query, one for a call in an expression, 48 in all
+query I
+SELECT down(23);
+----
+23
+
+statement error
+SELECT down(24);
+----
+the calls are nested too deep at the function "down"
+
+statement ok
+CREATE OR REPLACE FUNCTION down_too(n INT) RETURNS INT AS $$ BEGIN
+  IF n = 0 THEN RETURN 0; END IF; RETURN down_too(n - 1) + 1; END $$;
+
+query II
+SELECT down_too(47), TRY(down_too(48));
+----
+47	NULL
+
+query I
+SELECT down(2);
+----
+2
+
+endloop
+
+# --- names -------------------------------------------------------------------------------------------
+
+statement error
+CREATE FUNCTION lookup(n BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN n; END $$;
+----
+already exists
+
+statement error
+CREATE FUNCTION f(n INT) RETURNS INT AS $$ DECLARE n INT; BEGIN RETURN 1; END $$;
+----
+the variable "n" is already declared
+
+statement error
+CREATE FUNCTION f(n INT, N INT) RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+the variable "N" is already declared
+
+statement error
+CREATE FUNCTION f(found INT) RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+a variable needs another name
+
+# a parameter and a column. The name of the function is the label of its parameters
+statement ok
+CREATE FUNCTION clash(i BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = i); END $$;
+
+statement error
+SELECT clash(5);
+----
+"i" is both a variable and a column or a table of the query
+
+statement ok
+CREATE OR REPLACE FUNCTION clash(i BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = clash.i); END $$;
+
+query I
+SELECT clash(5);
+----
+35
+
+statement ok
+CREATE MACRO rows_of(x) AS TABLE SELECT x;
+
+statement error
+CREATE FUNCTION rows_of(x INT) RETURNS INT AS $$ BEGIN RETURN x; END $$;
+----
+there is already a table function or a procedure "memory.main.rows_of"
+
+# checked before it is stored; an error leaves nothing behind
+statement error
+CREATE FUNCTION f(n INT) RETURNS INT AS $$ DECLARE a INT; BEGIN
+  a := n + zz; RETURN a; END $$;
+----
+there is no variable "zz"
+
+statement error
+SELECT f(1);
+----
+Scalar Function with name f does not exist
+
+# a table is looked up when the step runs
+statement ok
+CREATE FUNCTION early() RETURNS INT AS $$ BEGIN RETURN (SELECT max(a) FROM later); END $$;
+
+statement error
+SELECT early();
+----
+Table with name later does not exist
+
+statement ok
+CREATE TABLE later AS SELECT 3 AS a;
+
+query I
+SELECT early();
+----
+3
+
+# without RETURNS it is DuckDB's own macro
+statement ok
+CREATE FUNCTION plain(a) AS a + 1;
+
+query I
+SELECT plain(1);
+----
+2
+
+# --- the names in a body are those of its author ------------------------------------------------------
+
+statement ok
+CREATE TEMP TABLE k AS SELECT 5 AS i, -1 AS v;
+
+query II
+SELECT lookup(5), (SELECT v FROM k);
+----
+35	-1
+
+statement ok
+CREATE FUNCTION asks_temp() RETURNS INT AS $$ BEGIN RETURN (SELECT v FROM temp.k); END $$;
+
+statement error
+SELECT asks_temp();
+----
+does not exist
+
+statement ok
+CREATE TEMP MACRO upper(x) AS 'of the caller';
+
+statement ok
+CREATE FUNCTION loud(s VARCHAR) RETURNS VARCHAR AS $$ BEGIN RETURN upper(s) || '!'; END $$;
+
+statement ok
+CREATE FUNCTION loud_too(s VARCHAR) RETURNS VARCHAR AS $$ DECLARE r VARCHAR; BEGIN r := upper(s); RETURN r; END $$;
+
+query III
+SELECT upper('a'), loud('a'), loud_too('a');
+----
+of the caller	A!	A
+
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TABLE other.k AS SELECT 5 AS i, -2 AS v;
+
+statement ok
+USE other;
+
+statement ok
+CREATE FUNCTION lookup(n BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = n); END $$;
+
+query II
+SELECT lookup(5), memory.main.lookup(5);
+----
+-2	35
+
+statement ok
+USE memory.main;
+
+query I
+SELECT other.lookup(5);
+----
+-2
+
+# types of the author
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok');
+
+statement ok
+CREATE FUNCTION same_mood(x mood) RETURNS mood AS $$ BEGIN RETURN x; END $$;
+
+query II
+SELECT same_mood('ok'), same_mood('ok') = 'ok'::mood;
+----
+ok	true
+
+statement error
+SELECT same_mood('zz');
+----
+Could not convert string 'zz'
+
+# --- a function only reads ---------------------------------------------------------------------------
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ BEGIN DELETE FROM later; RETURN 1; END $$;
+----
+a function only reads: a statement that writes needs a procedure
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ BEGIN DROP TABLE later; RETURN 1; END $$;
+----
+a function only reads: a statement that writes needs a procedure
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ BEGIN FOR r IN WITH d AS (DELETE FROM later RETURNING a) FROM d LOOP END LOOP; RETURN 1; END $$;
+----
+a function only reads: a statement that writes needs a procedure
+
+statement ok
+CREATE SEQUENCE seq;
+
+statement error
+CREATE FUNCTION f() RETURNS BIGINT AS $$ BEGIN RETURN nextval('seq'); END $$;
+----
+a function only reads, it cannot call nextval
+
+statement ok
+CREATE FUNCTION hidden_write() RETURNS BIGINT AS $$ BEGIN RETURN (SELECT nextval('seq')); END $$;
+
+statement error
+SELECT hidden_write();
+----
+a function only reads, it cannot call nextval
+
+# --- errors of a call that somebody catches, and transactions -------------------------------------------
+
+statement ok
+CREATE FUNCTION sevens(n BIGINT) RETURNS BIGINT AS $$ BEGIN
+  RETURN (SELECT CASE WHEN n % 1000 = 7 THEN CAST('bad ' || n AS INT) ELSE n END); END $$;
+
+statement ok
+BEGIN;
+
+query II
+SELECT count(TRY(sevens(i))), count(*) FROM range(3000) r(i);
+----
+2997	3000
+
+query I
+SELECT sevens(1);
+----
+1
+
+statement ok
+COMMIT;
+
+statement error
+SELECT sum(sevens(i)) FROM range(100000) r(i);
+----
+<REGEX>:.*Could not convert string 'bad .*
+
+query II
+SELECT CASE WHEN true THEN 1 ELSE sevens(7) END, sevens(i) FROM range(1) r(i);
+----
+1	0
+
+# the rows of the open transaction are seen, and the function goes with it
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO later VALUES (9);
+
+statement ok
+CREATE FUNCTION in_transaction() RETURNS INT AS $$ BEGIN RETURN (SELECT max(a) FROM later); END $$;
+
+query II
+SELECT early(), in_transaction();
+----
+9	9
+
+statement ok
+ROLLBACK;
+
+statement error
+SELECT in_transaction();
+----
+does not exist
+
+statement ok
+BEGIN;
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ DECLARE a INT; BEGIN a := zz; RETURN a; END $$;
+----
+there is no variable "zz"
+
+# as with any statement that DuckDB could not bind
+statement ok
+COMMIT;
+
+statement error
+SELECT f();
+----
+does not exist
+
+# --- volatility --------------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION rnd() RETURNS DOUBLE AS $$ DECLARE d DOUBLE; BEGIN d := random(); RETURN d; END $$;
+
+statement ok
+CREATE FUNCTION rnd_of() RETURNS DOUBLE AS $$ BEGIN RETURN (SELECT rnd()); END $$;
+
+statement ok
+CREATE FUNCTION rnd_once() RETURNS DOUBLE STABLE AS $$ DECLARE d DOUBLE; BEGIN d := random(); RETURN d; END $$;
+
+query III
+SELECT count(DISTINCT rnd()), count(DISTINCT rnd_of()), count(DISTINCT rnd_once()) FROM range(100);
+----
+100	100	1
+
+query TT
+SELECT function_name, regexp_extract(macro_definition, 'plducksql_call_([a-z]+)', 1) FROM duckdb_functions()
+WHERE function_name IN ('rnd', 'rnd_of', 'rnd_once', 'lookup', 'steps', 'loud') AND schema_name = 'main'
+  AND database_name = 'memory' ORDER BY 1;
+----
+lookup	stable
+loud	(empty)
+rnd	volatile
+rnd_of	volatile
+rnd_once	stable
+steps	immutable
+
+# --- a single RETURN is a plain macro -----------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION half(x BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN half.x / 2; END $$;
+
+query III
+SELECT half(5.4), half('9'), macro_definition FROM duckdb_functions() WHERE function_name = 'half';
+----
+2	4	CAST((CAST(x AS BIGINT) / 2) AS BIGINT)
+
+# not this one: a macro would look for the type and the function with the names of the caller
+statement ok
+CREATE FUNCTION is_ok(x VARCHAR) RETURNS BOOLEAN AS $$ BEGIN RETURN x::mood = 'ok'; END $$;
+
+query IT
+SELECT is_ok('ok'), macro_definition LIKE '%plducksql_call%' FROM duckdb_functions() WHERE function_name = 'is_ok';
+----
+true	true
+
+statement ok
+CREATE SCHEMA types;
+
+statement ok
+USE types;
+
+statement ok
+CREATE TYPE grade AS ENUM ('low', 'high');
+
+statement ok
+CREATE TYPE whole AS INTEGER;
+
+statement ok
+CREATE FUNCTION a_grade(x VARCHAR) RETURNS VARCHAR AS $$ BEGIN RETURN [x]::grade[]; END $$;
+
+statement ok
+CREATE FUNCTION to_grade(x VARCHAR) RETURNS grade AS $$ BEGIN RETURN x; END $$;
+
+statement ok
+CREATE FUNCTION of_whole(x whole) RETURNS INT AS $$ BEGIN RETURN x + 1; END $$;
+
+statement ok
+USE memory.main;
+
+query III
+SELECT types.a_grade('low'), types.to_grade('high'), types.of_whole('4');
+----
+[low]	high	5
+
+# volatile in a subquery of FROM
+statement ok
+CREATE FUNCTION rnd_from() RETURNS DOUBLE AS $$ DECLARE d DOUBLE; BEGIN d := SELECT x FROM (SELECT random() AS x); RETURN d; END $$;
+
+query I
+SELECT count(DISTINCT rnd_from()) FROM range(50);
+----
+50
+
+# --- the rest of DuckDB ---------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE uses(a BIGINT, b BIGINT DEFAULT main.lookup(5), CHECK (steps(a) < 10));
+
+statement ok
+INSERT INTO uses(a) VALUES (1);
+
+statement error
+INSERT INTO uses(a) VALUES (27);
+----
+Constraint Error
+
+query II
+FROM uses;
+----
+1	35
+
+statement ok
+PREPARE p AS SELECT lookup($1);
+
+query I
+EXECUTE p('6');
+----
+42
+
+statement ok
+CREATE VIEW seen AS SELECT i, steps(i) AS s FROM range(4) r(i);
+
+query II
+FROM seen;
+----
+0	0
+1	0
+2	1
+3	7
+
+statement error
+DROP FUNCTION steps;
+----
+table "uses" depends on macro function "steps"
+
+statement ok
+DROP TABLE uses;
+
+statement ok
+DROP FUNCTION steps;
+
+statement error
+SELECT steps(1);
+----
+does not exist
+
+# a call that nobody made by CREATE FUNCTION
+statement error
+SELECT plducksql_call_stable('BEGIN RETURN 1; END', {'a': 1});
+----
+the function was made by another version of plducksql
+
+statement error
+SELECT plducksql_call_stable('BEGIN RETURN 1; END', 5);
+----
+the function was made by another version of plducksql

@@ -56,7 +56,8 @@ One language: PL/pgSQL plus extensions (parallel branches, asynchronous steps, n
 - **`RETURN n`** in a procedure sets its return code, 0 by default. `CALL` does not show it.
 - A parameter with a default may stand before a required one; the required one is then passed by name.
 - **Volatility** follows from the body unless the author writes `IMMUTABLE`, `STABLE` or `VOLATILE`.
-- **Inlining.** A function of a single `RETURN` that is not `VOLATILE` becomes a plain DuckDB macro. Its arguments are
+- **Inlining.** A function of a single `RETURN` that is not `VOLATILE` becomes a plain DuckDB macro, if the macro means
+  the same ([spec 003](../003-functions-and-procedures/spec.md) has the conditions). Its arguments are
   cast to the declared types. Known difference: a volatile argument, as in `f(random())`, may be computed more than
   once. Speed is the reason: in the prototype 100 million calls of `x * 2 + 1` took 0.2 s inlined and 1.7 s in the
   executor (8 threads, Apple silicon).

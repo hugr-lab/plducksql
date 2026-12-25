@@ -3,12 +3,25 @@
 A procedural language for DuckDB: procedures, functions and anonymous blocks, modelled on PL/pgSQL, whose steps are
 DuckDB's own plans.
 
-**Status**: the repository's skeleton (2026-12). The extension builds and loads; the language is designed
-([spec 001](specs/001-procedural-language/spec.md)) and lands feature by feature. Built against DuckDB v2.0.1.
+**Status** (2026-12): anonymous blocks and functions with one value work; procedures and functions with rows come next.
+The language is described in [spec 001](specs/001-procedural-language/spec.md) and lands
+[feature by feature](specs/README.md). Built against DuckDB v2.0.1.
 
 ```sql
 LOAD plducksql;
-SELECT plducksql_version();
+
+CREATE FUNCTION steps(n BIGINT) RETURNS INT AS $$
+DECLARE
+  c INT := 0;
+BEGIN
+  WHILE n > 1 LOOP
+    n := CASE WHEN n % 2 = 0 THEN n // 2 ELSE 3 * n + 1 END;
+    c := c + 1;
+  END LOOP;
+  RETURN c;
+END $$;
+
+SELECT i, steps(i) FROM range(1, 10) r(i);
 ```
 
 ## Build and test

@@ -135,11 +135,13 @@ unique_ptr<PlNode> PlExit::Copy() const {
 	auto result = make_uniq<PlExit>(location, kind);
 	result->label = label;
 	result->condition = CopyOf(condition);
+	result->value = CopyOf(value);
 	return std::move(result);
 }
 
 void PlExit::VisitChildren(PlVisitor &visitor) {
 	VisitOptional(visitor, condition);
+	VisitOptional(visitor, value);
 }
 
 unique_ptr<PlNode> PlRaise::Copy() const {
@@ -161,6 +163,12 @@ namespace {
 
 class TreeCheck : public PlVisitor {
 public:
+	explicit TreeCheck(const PlSignature &signature) : is_function(signature.returns) {
+		for (auto &parameter : signature.parameters) {
+			Declare(parameter.name, QueryLocation(), false);
+		}
+	}
+
 	void VisitNode(PlNode &node) override {
 		// what a block or a loop declares is gone after it
 		auto variable_count = variables.size();
@@ -272,6 +280,12 @@ private:
 
 	void CheckExit(const PlExit &exit) const {
 		if (exit.kind == PlExitKind::RETURN) {
+			if (is_function && !exit.value) {
+				throw BinderException(exit.location, "RETURN in a function needs a value");
+			}
+			if (!is_function && exit.value) {
+				throw BinderException(exit.location, "RETURN gives a value only in a function");
+			}
 			return;
 		}
 		string word = exit.kind == PlExitKind::EXIT ? "EXIT" : "CONTINUE";
@@ -303,6 +317,7 @@ private:
 		}
 	}
 
+	const bool is_function;
 	vector<Variable> variables;
 	vector<Scope> scopes;
 };
@@ -323,8 +338,8 @@ vector<string> SplitRaiseFormat(const string &format) {
 	return result;
 }
 
-void CheckPlTree(PlBlock &block) {
-	TreeCheck check;
+void CheckPlTree(PlBlock &block, const PlSignature &signature) {
+	TreeCheck check(signature);
 	check.VisitNode(block);
 }
 

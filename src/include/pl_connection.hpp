@@ -7,6 +7,7 @@
 
 namespace duckdb {
 class AttachedDatabase;
+struct CatalogSearchEntry;
 } // namespace duckdb
 
 namespace plducksql {
@@ -20,8 +21,20 @@ void CheckDuckDBSource(const string &source_id);
 class PlConnection {
 public:
 	explicit PlConnection(ClientContext &caller);
+	//! With names of its own: this search path, and none of the caller's temporary objects
+	PlConnection(ClientContext &caller, vector<CatalogSearchEntry> path);
 	~PlConnection();
 
+	//! The search path of a context, each entry with its database
+	static vector<CatalogSearchEntry> GetPath(ClientContext &context);
+	//! Whether a query failed only because another one in the same transaction had failed
+	static bool IsAborted(const ErrorData &error);
+	//! Lets the transaction go on after an error of a query. Only when nothing was written: nothing is undone
+	static void ForgetError(ClientContext &context);
+
+	ClientContext &GetContext() {
+		return *connection.context;
+	}
 	//! Plans the statement and starts it. The rows are read from the stream; an error is thrown
 	unique_ptr<QueryResultStream<>> Start(unique_ptr<SQLStatement> statement,
 	                                      identifier_map_t<BoundParameterData> &parameters);
@@ -29,6 +42,8 @@ public:
 	static unique_ptr<DataChunk> Fetch(QueryResultStream<> &stream);
 
 private:
+	PlConnection(ClientContext &caller, vector<CatalogSearchEntry> path, bool share_temporary_objects);
+
 	ClientContext &caller;
 	Connection connection;
 	shared_ptr<AttachedDatabase> own_temporary_objects;

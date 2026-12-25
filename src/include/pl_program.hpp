@@ -2,6 +2,7 @@
 
 #include "pl_plan.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/planner/expression.hpp"
 
 namespace duckdb {
@@ -81,25 +82,24 @@ struct PlProgram {
 	vector<PlStep> steps;
 	idx_t found_slot = 0;
 	idx_t row_count_slot = 0;
+	//! A function: where its value is at the end. It only reads
+	bool is_function = false;
+	idx_t result_slot = 0;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;
 };
 
-struct PlParameter {
-	Identifier name;
-	LogicalType type;
-};
-
 //! Binds the names and the types of a plan. The parameters take the first slots of the frame
 unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
-                                    const vector<PlParameter> &parameters = {});
+                                    const PlSignature &signature = PlSignature());
 
 //! Binds an expression over the variables. The types are those of the slots, the properties say what it writes to
 unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<ParsedExpression> expression,
                                         const LogicalType &type, const vector<PlVisibleVariable> &visible,
                                         const vector<LogicalType> &slots, StatementProperties &properties);
 
-//! Throws the exception being handled, with the line of the body. To be called in a catch
-[[noreturn]] void ThrowAtPlace(std::exception &ex, QueryLocation location, const string &body);
+//! The error with the line of the body. To be thrown after the catch, not in it: MSVC frees the stack below only when
+//! the catch ends, and an error goes up through all calls of a recursion
+ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const string &body);
 
 } // namespace plducksql
