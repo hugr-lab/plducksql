@@ -1,0 +1,666 @@
+# name: test/sql/procedure.test
+# description: spec 003, step 3 - CREATE PROCEDURE, CALL from a client and in a body, OUT and INOUT, defaults
+# group: [sql]
+
+require plducksql
+
+statement ok
+SET autoinstall_known_extensions = false;
+
+statement ok
+CREATE TABLE log(i BIGINT, s VARCHAR);
+
+# --- CALL of a client ---
+
+statement ok
+CREATE PROCEDURE calc(a BIGINT, INOUT n BIGINT DEFAULT 10, OUT total DECIMAL(18,2), OUT cnt BIGINT) AS $$
+BEGIN
+  total := a * n;
+  cnt := SELECT count(*) FROM log;
+  n := n + 1;
+  INSERT INTO log VALUES (a, 'calc');
+  RETURN 7;
+END $$;
+
+query III
+CALL calc(2);
+----
+11	20.00	0
+
+query III
+CALL calc(2, 5);
+----
+6	10.00	1
+
+query III
+CALL calc(n => NULL, a => 3);
+----
+NULL	NULL	2
+
+# what stands in the place of an OUT parameter is not read
+query III
+CALL calc('4', 1, 100, 200);
+----
+2	4.00	3
+
+query III
+CALL calc(2 + 3, 1 + 1);
+----
+3	10.00	4
+
+# a rule of DuckDB for functions in FROM. In a body it is allowed
+statement error
+CALL calc((SELECT 5));
+----
+Table function cannot contain subqueries
+
+query II
+SELECT i, s FROM log ORDER BY i;
+----
+2	calc
+2	calc
+3	calc
+4	calc
+5	calc
+
+statement error
+CALL calc();
+----
+does not support the supplied arguments
+
+statement error
+CALL calc('x');
+----
+Could not convert string 'x' to INT64
+
+# without parameters and without a result
+statement ok
+CREATE PROCEDURE clear() AS $$ BEGIN DELETE FROM log; END $$;
+
+statement ok
+CALL clear();
+
+query I
+SELECT count(*) FROM log;
+----
+0
+
+# --- only CALL runs it, and only a procedure ---
+
+statement error
+SELECT * FROM clear();
+----
+"clear" is a procedure: use CALL clear(..)
+
+statement error
+SELECT * FROM range(3), calc(1);
+----
+"calc" is a procedure: use CALL calc(..)
+
+statement error
+SELECT calc(1);
+----
+is a table function but it was used as a scalar function
+
+statement error
+CREATE MACRO hidden() AS TABLE FROM clear();
+----
+"clear" is a procedure: use CALL clear(..)
+
+statement ok
+CREATE MACRO hidden(x) AS TABLE FROM calc(x);
+
+statement error
+CALL hidden(1);
+----
+"calc" is a procedure: use CALL calc(..)
+
+statement ok
+DROP MACRO TABLE hidden;
+
+# a CALL before does not open the door
+statement ok
+CALL clear();
+
+statement error
+FROM clear();
+----
+"clear" is a procedure: use CALL clear(..)
+
+statement error
+DO $$ DECLARE n BIGINT; BEGIN n := SELECT n FROM calc(1); END $$;
+----
+"calc" is a procedure: use CALL calc(..)
+
+query I
+SELECT count(*) FROM log;
+----
+0
+
+# EXPLAIN does not run it
+statement ok
+EXPLAIN CALL calc(1);
+
+query I
+SELECT count(*) FROM log;
+----
+0
+
+statement ok
+CREATE FUNCTION twice(x INT) RETURNS INT AS $$ BEGIN RETURN x * 2; END $$;
+
+statement error
+CALL twice(1);
+----
+twice does not exist
+
+statement error
+DO $$ BEGIN CALL twice(1); END $$;
+----
+twice is a function, not a procedure
+
+statement error
+DO $$ BEGIN CALL no_such(1); END $$;
+----
+there is no procedure no_such
+
+statement error
+CREATE FUNCTION f() RETURNS INT AS $$ BEGIN CALL clear(); RETURN 1; END $$;
+----
+a function only reads: CALL needs a procedure or a block
+
+# a mistake of CREATE, not of the call
+statement error
+CREATE PROCEDURE p() AS $$ BEGIN CALL twice(1); END $$;
+----
+twice is a function, not a procedure
+
+statement error
+CREATE PROCEDURE p() AS $$ BEGIN CALL calc(nobody); END $$;
+----
+there is no variable "nobody"
+
+# --- CALL in a body ---
+
+statement ok
+DO $$
+DECLARE x BIGINT := 1; t DOUBLE; c TINYINT;
+BEGIN
+  CALL calc(3, x, t, c);
+  INSERT INTO log VALUES (x, concat_ws('|', t, c));
+  -- a query as an argument, by name, an OUT left out
+  CALL calc((SELECT max(i) FROM log), n => x, cnt => c);
+  INSERT INTO log VALUES (x, c);
+  CALL calc(5);
+END $$;
+
+query II
+SELECT i, s FROM log ORDER BY rowid;
+----
+3	calc
+2	3.0|0
+3	calc
+3	2
+5	calc
+
+statement ok
+CALL clear();
+
+statement ok
+CREATE PROCEDURE tell(OUT r VARCHAR, a INT, b INT DEFAULT 2, INOUT c INT DEFAULT 3) AS $$
+BEGIN r := concat_ws('|', a, b, c); c := c + a; END $$;
+
+query II
+CALL tell(a => 1);
+----
+1|2|3	4
+
+statement error
+CALL tell(NULL);
+----
+the procedure "tell" needs the parameter "a"
+
+statement error
+DO $$ BEGIN CALL tell(); END $$;
+----
+the procedure tell needs the parameter "a"
+
+statement error
+DO $$ BEGIN CALL tell(x => 1); END $$;
+----
+the procedure tell has no parameter "x"
+
+statement error
+DO $$ DECLARE v INT; BEGIN CALL tell(v, 1, 2, v, 5); END $$;
+----
+the procedure tell takes 4 arguments, there are 5
+
+statement error
+DO $$ DECLARE v INT; BEGIN CALL tell(v, 1, a => 2); END $$;
+----
+the parameter "a" is given twice
+
+statement error
+DO $$ DECLARE v INT; BEGIN CALL tell(a => 1, v); END $$;
+----
+an argument without a name follows one with a name
+
+# --- what may stand in the place of a result ---
+
+foreach place 1 NULL v+1 (SELECT(1)) found row_count s.x
+
+statement error
+DO $$ DECLARE v INT; s STRUCT(x INT); BEGIN CALL tell({place}, 1); END $$;
+----
+the parameter "r" gives a result: it needs a variable, not
+
+endloop
+
+statement error
+DO $$ DECLARE v INT; BEGIN CALL tell(v, 1, 2, v); END $$;
+----
+one variable cannot take two results of the procedure tell
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN r := SELECT 1 AS a; CALL tell(r, 1); END $$;
+----
+the record "r" cannot take the result "r" of a procedure
+
+statement error
+DO $$ BEGIN CALL tell(nobody, 1); END $$;
+----
+there is no variable "nobody"
+
+# a label, a field of a record as an argument, the variable of a loop
+statement ok
+DO $$
+<<b>> DECLARE v VARCHAR; r RECORD; n INT := 5;
+BEGIN
+  r := SELECT 7 AS a, 8 AS b;
+  CALL tell(b.v, r.a, r.b, n);
+  INSERT INTO log VALUES (n, v);
+  FOR i IN FROM range(2) LOOP
+    CALL tell(v, i, c => n);
+    INSERT INTO log VALUES (n, v);
+  END LOOP;
+END $$;
+
+query II
+SELECT i, s FROM log ORDER BY rowid;
+----
+12	7|8|5
+12	0|2|12
+13	1|2|12
+
+statement ok
+CALL clear();
+
+# all results or none: the second does not fit
+statement ok
+CREATE PROCEDURE two(OUT a INT, OUT b INT) AS $$ BEGIN a := 1; b := 1000; END $$;
+
+statement error
+DO $$ DECLARE x INT; y TINYINT; BEGIN CALL two(x, y); END $$;
+----
+out of range
+
+# FOUND and ROW_COUNT are those of the caller
+statement ok
+DO $$
+DECLARE n INT; seen TEXT;
+BEGIN
+  INSERT INTO log FROM range(3) r(i) SELECT i, 'x';
+  CALL two(n);
+  seen := found;
+  n := row_count;
+  INSERT INTO log VALUES (n, seen);
+END $$;
+
+query II
+SELECT i, s FROM log WHERE s <> 'x';
+----
+3	true
+
+statement ok
+CALL clear();
+
+# --- a FOR of the caller does not see what the procedure writes ---
+
+statement ok
+CREATE TABLE t AS FROM range(5000) r(i);
+
+statement ok
+CREATE PROCEDURE add_row(i BIGINT) AS $$ BEGIN INSERT INTO t VALUES (i); END $$;
+
+statement ok
+DO $$ BEGIN FOR i IN SELECT i FROM t LOOP CALL add_row(i + 5000); END LOOP; END $$;
+
+query II
+SELECT count(*), count(DISTINCT i) FROM t;
+----
+10000	10000
+
+# a table that gets a column with the name of a variable of the caller
+statement ok
+CREATE PROCEDURE add_column() AS $$ BEGIN ALTER TABLE t ADD COLUMN n INT; END $$;
+
+statement error
+DO $$ DECLARE n INT := 1; m INT; BEGIN
+  FOR k IN FROM range(2) LOOP m := SELECT count(*) FROM t WHERE i = n; CALL add_column(); END LOOP;
+END $$;
+----
+"n" is both a variable and a column
+
+# --- errors and transactions ---
+
+statement ok
+CREATE PROCEDURE fail(n INT) AS $$
+BEGIN
+  INSERT INTO log VALUES (n, 'gone');
+  RAISE EXCEPTION 'no %', n;
+END $$;
+
+statement error
+CALL fail(1);
+----
+<REGEX>:.*no 1.*LINE 4:   RAISE EXCEPTION.*
+
+# the line is that of the body where it happened
+statement error
+DO $$ BEGIN CALL fail(2); END $$;
+----
+<REGEX>:.*no 2.*LINE 4:   RAISE EXCEPTION.*
+
+query I
+SELECT count(*) FROM log;
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+CALL calc(1);
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM log;
+----
+0
+
+statement error
+CREATE PROCEDURE commits() AS $$ BEGIN COMMIT; END $$;
+----
+a block runs in the transaction of its caller
+
+# --- the return code ---
+
+statement ok
+CREATE PROCEDURE code(n INT) AS $$ BEGIN IF n = 0 THEN RETURN; END IF; RETURN n; END $$;
+
+statement ok
+CALL code(5);
+
+statement error
+CREATE PROCEDURE bad() AS $$ BEGIN RETURN nobody; END $$;
+----
+there is no variable "nobody"
+
+statement ok
+CREATE PROCEDURE bad() AS $$ BEGIN RETURN 'a'; END $$;
+
+statement error
+CALL bad();
+----
+Could not convert string 'a' to INT32
+
+# --- recursion lives in memory ---
+
+statement ok
+CREATE PROCEDURE depth(n INT, OUT d INT) AS $$
+BEGIN
+  IF n = 0 THEN d := 0; RETURN; END IF;
+  CALL depth(n - 1, d);
+  d := d + 1;
+END $$;
+
+query I
+CALL depth(9999);
+----
+9999
+
+statement error
+CALL depth(10001);
+----
+the calls are nested too deep: 10000 procedures
+
+# --- the names are those of the author ---
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.names AS SELECT 'author' AS n;
+
+statement ok
+CREATE TABLE names AS SELECT 'caller' AS n;
+
+statement ok
+USE s;
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'glad');
+
+statement ok
+CREATE PROCEDURE who(OUT r VARCHAR, m mood DEFAULT 'glad'::mood, d DATE DEFAULT DATE '2026-01-31' + 1) AS $$
+DECLARE n VARCHAR; BEGIN n := SELECT names.n FROM names; r := concat_ws('|', n, m, d); END $$;
+
+statement ok
+CREATE PROCEDURE through(OUT r VARCHAR) AS $$ BEGIN CALL who(r); END $$;
+
+statement ok
+USE main;
+
+# through three search paths
+statement ok
+CREATE SCHEMA s2;
+
+statement ok
+USE s2;
+
+statement ok
+CREATE PROCEDURE chain(n INT, OUT r VARCHAR) AS $$ BEGIN
+  IF n = 0 THEN CALL s.through(r); ELSE CALL main.back(n - 1, r); END IF; END $$;
+
+statement ok
+USE main;
+
+statement ok
+CREATE PROCEDURE back(n INT, OUT r VARCHAR) AS $$ BEGIN CALL s2.chain(n, r); r := n || ' ' || r; END $$;
+
+query I
+CALL back(3);
+----
+3 2 1 0 author|glad|2026-02-01
+
+statement ok
+CREATE TEMP TABLE names AS SELECT 'temporary' AS n;
+
+query I
+CALL s.who();
+----
+author|glad|2026-02-01
+
+query I
+CALL s.through();
+----
+author|glad|2026-02-01
+
+statement ok
+DO $$ DECLARE r VARCHAR; n VARCHAR; BEGIN
+  CALL s.who(r, 'sad'); n := SELECT names.n FROM names; INSERT INTO log VALUES (1, r || ' ' || n);
+END $$;
+
+query I
+SELECT s FROM log;
+----
+author|sad|2026-02-01 temporary
+
+# --- CREATE ---
+
+statement error
+CREATE PROCEDURE clear() AS $$ BEGIN END $$;
+----
+already exists
+
+statement ok
+CREATE OR REPLACE PROCEDURE clear() AS $$ BEGIN DELETE FROM log WHERE i > 0; END $$;
+
+statement error
+CREATE PROCEDURE twice() AS $$ BEGIN END $$;
+----
+there is already a function
+
+statement error
+CREATE OR REPLACE FUNCTION clear() RETURNS INT AS $$ BEGIN RETURN 1; END $$;
+----
+there is already a table function or a procedure
+
+statement ok
+CREATE MACRO rows_of(x) AS TABLE SELECT x;
+
+statement error
+CREATE OR REPLACE PROCEDURE rows_of() AS $$ BEGIN END $$;
+----
+there is already a function
+
+statement error
+CREATE PROCEDURE p(OUT a INT DEFAULT 1) AS $$ BEGIN END $$;
+----
+an OUT parameter starts as NULL, it has no default
+
+statement error
+CREATE PROCEDURE p(a INT, A INT) AS $$ BEGIN END $$;
+----
+the variable "A" is already declared
+
+foreach value now() random() uuid()
+
+statement error
+CREATE PROCEDURE p(a VARCHAR DEFAULT {value}) AS $$ BEGIN END $$;
+----
+the default of "a" is a constant
+
+endloop
+
+statement error
+CREATE PROCEDURE p(a INT DEFAULT (SELECT 1)) AS $$ BEGIN END $$;
+----
+the default of "a" is a constant, it cannot hold a query
+
+statement error
+CREATE PROCEDURE p(a INT DEFAULT 'x') AS $$ BEGIN END $$;
+----
+Could not convert string 'x' to INT32
+
+# words of the modes are names too
+statement ok
+CREATE PROCEDURE words(IN out INT, INOUT inout INT, OUT "in" INT) AS $$ BEGIN "in" := out + inout; END $$;
+
+query II
+CALL words(1, 2);
+----
+2	3
+
+statement ok
+CREATE PROCEDURE word(out INT, inout INT) AS $$ BEGIN INSERT INTO log VALUES (out, inout); END $$;
+
+statement ok
+CALL word(8, 9);
+
+# replaced while it is in use: each call takes the one that is there
+statement ok
+CREATE PROCEDURE version(OUT v INT) AS $$ BEGIN v := 1; END $$;
+
+statement error
+DO $$ BEGIN CREATE OR REPLACE PROCEDURE version(OUT v INT) AS 'BEGIN v := 2; END'; END $$;
+----
+statements of other extensions are not allowed in a block
+
+# --- defaults of functions ---
+
+statement ok
+CREATE FUNCTION inlined(b INT, a INT DEFAULT 1 + 1) RETURNS INT AS $$ BEGIN RETURN a * 10 + b; END $$;
+
+statement ok
+CREATE FUNCTION called(a INT DEFAULT 1, b INT) RETURNS INT AS $$ BEGIN RETURN a * 10 + b; END $$;
+
+query IIIII
+SELECT inlined(4), inlined(4, 5), inlined(a => 3, b => 1), called(2, 3), called(b => 4);
+----
+24	54	31	23	14
+
+statement error
+SELECT called(2);
+----
+the function "called" needs the parameter "b"
+
+# --- the list ---
+
+query TTTTT
+SELECT schema_name, name, kind, returns, trim(source, E' \n') FROM plducksql_functions()
+WHERE name IN ('inlined', 'called', 'code', 'who', 'rows_of') ORDER BY name;
+----
+main	called	function	INTEGER	BEGIN RETURN a * 10 + b; END
+main	code	procedure	NULL	BEGIN IF n = 0 THEN RETURN; END IF; RETURN n; END
+main	inlined	function	INTEGER	BEGIN RETURN a * 10 + b; END
+s	who	procedure	NULL	DECLARE n VARCHAR; BEGIN n := SELECT names.n FROM names; r := concat_ws('|', n, m, d); END
+
+query TTTT
+SELECT p.name, p.type, p.mode, p."default"
+FROM (SELECT unnest(parameters) AS p FROM plducksql_functions() WHERE name IN ('calc', 'called'));
+----
+a	INTEGER	in	1
+b	INTEGER	in	NULL
+a	BIGINT	in	NULL
+n	BIGINT	inout	10
+total	DECIMAL(18, 2)	out	NULL
+cnt	BIGINT	out	NULL
+
+# --- DROP ---
+
+statement error
+DROP PROCEDURE twice;
+----
+twice is a function, not a procedure
+
+statement error
+DROP PROCEDURE rows_of;
+----
+rows_of is not a procedure
+
+statement error
+DROP PROCEDURE no_such;
+----
+there is no procedure no_such
+
+statement ok
+DROP PROCEDURE IF EXISTS no_such;
+
+statement ok
+DROP PROCEDURE s.who;
+
+statement error
+CALL s.through();
+----
+there is no procedure who
+
+statement ok
+DROP PROCEDURE clear;
+
+statement error
+CALL clear();
+----
+clear does not exist

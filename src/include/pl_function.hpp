@@ -11,11 +11,15 @@ class ExtensionLoader;
 
 namespace plducksql {
 
-//! A parsed CREATE FUNCTION
+//! A parsed CREATE FUNCTION or CREATE PROCEDURE
 struct PlFunctionDefinition {
 	QualifiedName name;
 	bool or_replace = false;
+	bool is_procedure = false;
 	vector<PlParameter> parameters;
+	//! For each parameter, may be not set
+	vector<unique_ptr<ParsedExpression>> defaults;
+	//! Not of a procedure
 	LogicalType returns;
 	//! Not set: it follows from the body
 	optional<FunctionStability> stability;
@@ -28,7 +32,7 @@ public:
 	string ToString() const;
 };
 
-//! Stores the function as a macro of DuckDB, in the transaction of the caller
+//! Stores the function or procedure as a macro of DuckDB, in the transaction of the caller
 void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &definition);
 
 //! Whether it is what the macro of a function calls that is not volatile, though DuckDB is told so inside of a function

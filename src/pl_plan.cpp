@@ -97,6 +97,13 @@ unique_ptr<PlPlanNode> BuildRaise(PlRaise &raise) {
 	return result;
 }
 
+unique_ptr<PlPlanNode> BuildCall(PlCall &call) {
+	auto result = make_uniq<PlPlanNode>(PlPlanType::CALL, call.location);
+	result->procedure = call.name;
+	result->arguments = std::move(call.arguments);
+	return result;
+}
+
 unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
 	switch (node.type) {
 	case PlNodeType::BLOCK:
@@ -113,6 +120,8 @@ unique_ptr<PlPlanNode> BuildNode(PlNode &node) {
 		return BuildExit(node.Cast<PlExit>());
 	case PlNodeType::RAISE:
 		return BuildRaise(node.Cast<PlRaise>());
+	case PlNodeType::CALL:
+		return BuildCall(node.Cast<PlCall>());
 	}
 	throw InternalException("plducksql: unknown node of a body");
 }
@@ -149,6 +158,8 @@ string PlPlanNode::TypeName() const {
 		return "EXIT";
 	case PlPlanType::RAISE:
 		return "RAISE";
+	case PlPlanType::CALL:
+		return "CALL";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }
@@ -201,6 +212,14 @@ string PlPlanNode::ToString() const {
 		}
 		return result;
 	}
+	case PlPlanType::CALL:
+		return procedure.ToString() + "(" +
+		       StringUtil::Join(arguments, arguments.size(), ", ",
+		                        [](const FunctionArgument &argument) {
+			                        auto name = argument.HasName() ? Quoted(argument.GetName()) + " => " : "";
+			                        return name + argument.GetExpression().ToString();
+		                        }) +
+		       ")";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }

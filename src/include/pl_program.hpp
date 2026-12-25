@@ -20,7 +20,8 @@ enum class PlStepType : uint8_t {
 	//! FOR: run the query, take a row or jump to the end, end the loop
 	OPEN,
 	FETCH,
-	CLOSE
+	CLOSE,
+	CALL
 };
 
 //! A variable at some place of a block
@@ -31,6 +32,7 @@ struct PlVisibleVariable {
 	bool in_query;
 	//! Of its block or loop, may be empty
 	Identifier label;
+	bool is_record = false;
 };
 
 //! What the executor does at one place of a block
@@ -69,6 +71,9 @@ struct PlStep {
 	idx_t open = 0;
 	//! RUN: whether it sets FOUND and ROW_COUNT, as a statement does and a query inside an expression does not
 	bool sets_state = false;
+	//! CALL. What the arguments are is known when the procedure is found
+	QualifiedName procedure;
+	vector<FunctionArgument> arguments;
 };
 
 //! The plan of a block laid out flat: nested nodes became jumps, names became slots of the frame.
@@ -81,8 +86,9 @@ struct PlProgram {
 	vector<PlStep> steps;
 	idx_t found_slot = 0;
 	idx_t row_count_slot = 0;
-	//! A function: where its value is at the end. It only reads
+	//! A function only reads
 	bool is_function = false;
+	//! Where the value of a function or the return code of a procedure is at the end
 	idx_t result_slot = 0;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;

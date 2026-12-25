@@ -2,6 +2,7 @@
 
 #include "pl_batch.hpp"
 #include "pl_connection.hpp"
+#include "pl_procedure.hpp"
 #include "pl_program.hpp"
 #include "pl_variables.hpp"
 
@@ -42,6 +43,8 @@ public:
 class PlExecutor {
 public:
 	PlExecutor(ClientContext &context, const PlProgram &program, idx_t count);
+	//! A call of a procedure: one row
+	PlExecutor(const PlProcedure &procedure, PlCallStack &stack);
 
 	//! The variables, a column for each slot. The parameters are set here before the run
 	DataChunk frame;
@@ -49,9 +52,13 @@ public:
 	idx_t query_count = 0;
 
 public:
+	//! With the procedures that it calls
 	void Run();
 
 private:
+	PlExecutor(unique_ptr<PlHome> own_home, const PlProgram &program, idx_t count);
+	PlExecutor(PlHome &home, const PlProgram &program, idx_t count, optional_ptr<PlCallStack> stack);
+
 	struct StepState {
 		//! Those of the step that had to wait for a type
 		vector<unique_ptr<Expression>> bound;
@@ -67,9 +74,17 @@ private:
 		optional<bool> can_batch;
 		//! .. and what it gives then
 		PlQueryLook look;
+		//! CALL: what bound belongs to
+		shared_ptr<PlProcedure> procedure;
+		//! .. the parameters that get the values of bound
+		vector<idx_t> inputs;
+		//! .. the parameters that set a variable at the end, and its slot
+		vector<pair<idx_t, idx_t>> outputs;
 		DataChunk result;
 	};
 
+	//! Goes on until the end, or until a procedure is called: true
+	bool RunSteps();
 	//! Takes the rows that are furthest behind, so that those that went different ways meet again. False: all are done
 	bool TakeRows();
 	void Execute(const PlStep &step);
@@ -120,7 +135,23 @@ private:
 	void SetType(idx_t slot, const LogicalType &type);
 	void Jump(const PlStep &step);
 	[[noreturn]] void Raise(const PlStep &step);
+	//! Puts the procedure on the stack
+	void Call(const PlStep &step);
+	StepState &GetCallState(const PlStep &step);
+	//! Finds the parameter of each argument
+	void BindArguments(const PlStep &step, StepState &state);
+	//! The slot of the variable that stands in the place of an OUT or INOUT parameter
+	idx_t FindOutput(const PlStep &step, const ParsedExpression &argument, const Identifier &parameter) const;
+	//! The procedure has ended
+	void EndCall(PlExecutor &callee);
+	//! What DuckDB does for a statement before it starts
+	void StartWrites(const StatementProperties &properties);
+	//! Of this body only
+	void FinishOwnStreams();
+	void ForgetChecks();
 
+	unique_ptr<PlHome> own_home;
+	PlHome &home;
 	ClientContext &context;
 	const PlProgram &program;
 	const idx_t count;
@@ -139,8 +170,9 @@ private:
 	unordered_map<idx_t, vector<unique_ptr<PlCursor>>> cursors;
 	DataChunk slice;
 	SelectionVector true_rows;
-	//! Made when a query finds none. More than one only beside a query that runs along with a loop
-	vector<unique_ptr<PlConnection>> connections;
+	//! Made when a procedure is called first
+	unique_ptr<PlCallStack> own_stack;
+	optional_ptr<PlCallStack> stack;
 };
 
 } // namespace plducksql

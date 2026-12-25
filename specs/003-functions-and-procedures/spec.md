@@ -146,10 +146,30 @@ A function that returns a query gets its speed from the batch.
 
 - One call is a batch of one. Its statements run as those of a block, in the caller's transaction.
 - `CALL` gives the rows of the procedure, or one row of its `OUT` and `INOUT` parameters, or no rows.
+- DuckDB makes `SELECT * FROM p()` of a `CALL p()`. The extension looks at the statement before it is planned, so the
+  same words in a query, a macro or the body of a function are an error and nothing is written. `EXPLAIN CALL` does not
+  run the procedure.
+- An argument of a client's `CALL` cannot hold a query, and SQL's `PREPARE` does not take a `CALL`: both are rules of
+  DuckDB. In a body an argument may hold a query, and a client's API may prepare a `CALL`.
+- A name that is something else than a procedure is an error of `CREATE`; one that does not exist yet is looked up when
+  the call is reached.
+- `CALL` does not change `FOUND` and `ROW_COUNT` of the caller. The return code is an `INTEGER`; who runs the procedure
+  through C++ can read it.
+- A `FOR` of the caller does not see what the procedure writes: its rows are read first.
 - In a body the values of `OUT` parameters reach the variables when the procedure returns. After an error the variables
   are unchanged. A variable cannot stand in two `OUT` places.
 - A called procedure runs in the same executor, with a frame of its own on a stack in memory, not on the thread's stack.
   Its depth is limited to 10,000; more is an error.
+
+Measured, one thread, the same machine: a call in a body 19 µs, with an `INSERT` in it 157 µs against 118 µs for the same
+`INSERT` in the block; 10,000 nested calls 0.3 s, and 200 MB of memory when each also runs queries.
+
+### Defaults
+
+- A default is a constant of the type of its parameter, checked by `CREATE`. DuckDB computes it once, so `now()` would
+  stand still: it is an error, and so is a query.
+- DuckDB cannot read a macro again whose required parameter stands behind an optional one, and `EXPORT` writes one. Such a
+  parameter gets a mark for a default, and the call refuses the mark.
 
 ### Storage
 
@@ -160,8 +180,9 @@ A function that returns a query gets its speed from the batch.
 - Names in the body are looked up on the author's search path, past the caller's temporary objects.
 - One name is one object across functions and procedures, checked at `CREATE`.
 - `plducksql_functions()` lists the objects with kind, parameters, result and the source text: `duckdb_functions()`
-  shows
-  them as macros without types.
+  shows them as macros without types. An inlined function keeps its source in the tags of the macro. DuckLake and `EXPORT`
+  do not keep tags: there it is a plain macro and not in the list.
+- `CREATE OR REPLACE PROCEDURE` replaces only a procedure, and `DROP PROCEDURE` drops nothing else.
 - The compiled code is kept with the call in the plan of a query, and all threads of the query share it. A cache for the
   connection is a follow-up.
 - `DROP FUNCTION` is DuckDB's own. It refuses while a table depends on the function.
@@ -182,7 +203,7 @@ One pull request each:
 
 1. **done** `CREATE`, `DROP` and storage; the scalar function, row by row for queries; the inlined function.
 2. **done** Queries on a batch, with the two paths compared by every test of functions.
-3. `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code;
+3. **done** `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code;
    `plducksql_functions()`.
 4. The table function; rows from a procedure.
 5. Table variables, local, then `SHARED`.

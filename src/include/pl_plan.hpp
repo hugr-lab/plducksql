@@ -4,7 +4,7 @@
 
 namespace plducksql {
 
-enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE };
+enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE, CALL };
 
 //! A step of the procedure plan: control flow is ours, a RUN holds a query for DuckDB to plan
 struct PlPlanNode {
@@ -27,11 +27,14 @@ struct PlPlanNode {
 	bool is_else = false;
 	//! ASSIGN: the value, without it the child RUN gives it; BLOCK in an IF, LOOP, EXIT: the condition
 	unique_ptr<ParsedExpression> expression;
-	//! RAISE; the only value of a RETURN in a function
+	//! RAISE; the only value of a RETURN
 	string format;
 	vector<unique_ptr<ParsedExpression>> values;
 	//! RUN
 	unique_ptr<SQLStatement> statement;
+	//! CALL
+	QualifiedName procedure;
+	vector<FunctionArgument> arguments;
 	//! IF: a BLOCK for each branch. LOOP over a query: its RUN, then the body
 	vector<unique_ptr<PlPlanNode>> children;
 

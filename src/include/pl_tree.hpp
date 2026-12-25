@@ -3,7 +3,9 @@
 #include "duckdb/common/identifier.hpp"
 #include "duckdb/common/query_location.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/sql_statement.hpp"
 
 //! Everything of the language. Only the class of the extension is in duckdb, where its loader looks for it
@@ -29,7 +31,7 @@ public:
 	}
 };
 
-enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE };
+enum class PlNodeType : uint8_t { BLOCK, ASSIGN, SQL, IF, LOOP, EXIT, RAISE, CALL };
 
 //! A statement of a body. The leaves are DuckDB's own statements, expressions and types
 class PlNode {
@@ -188,7 +190,7 @@ public:
 	Identifier label;
 	//! WHEN, may be not set
 	unique_ptr<ParsedExpression> condition;
-	//! RETURN in a function: the result
+	//! RETURN in a function: the result; in a procedure: its return code, may be not set
 	unique_ptr<ParsedExpression> value;
 
 public:
@@ -212,21 +214,42 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
+//! CALL p(a, n => x): a procedure of the language, looked up when it is reached
+class PlCall : public PlNode {
+public:
+	static constexpr const PlNodeType TYPE = PlNodeType::CALL;
+
+	explicit PlCall(QueryLocation location) : PlNode(TYPE, location) {
+	}
+
+	QualifiedName name;
+	//! In the place of an OUT or INOUT parameter stands the name of a variable
+	vector<FunctionArgument> arguments;
+
+public:
+	unique_ptr<PlNode> Copy() const override;
+	void VisitChildren(PlVisitor &visitor) override;
+};
+
 //! The text of a RAISE around its values: % stands for a value, %% for a percent sign
 vector<string> SplitRaiseFormat(const string &format);
+
+enum class PlParameterMode : uint8_t { IN, OUT, INOUT };
 
 struct PlParameter {
 	Identifier name;
 	LogicalType type;
+	PlParameterMode mode = PlParameterMode::IN;
 };
 
-//! What surrounds the body of a function
+//! What surrounds the body of a function or procedure
 struct PlSignature {
-	//! Of the function: a label for its parameters
+	//! A label for the parameters
 	Identifier name;
 	vector<PlParameter> parameters;
-	//! Not set: a block, it gives no value
+	//! Of a function. Not set: a block or a procedure
 	optional<LogicalType> returns;
+	bool is_procedure = false;
 };
 
 //! What can be said of a body before it runs: names of variables, labels, EXIT outside a loop

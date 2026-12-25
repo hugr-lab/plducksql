@@ -13,7 +13,8 @@ as follows:
     both files should be set to the extension-ci-tools branch above
 - `src/pl_connection.cpp` uses two private fields of DuckDB and names the commit it was checked with: read
   `TransactionContext`, `ValidChecker` and `ClientContext` of the new version, run the tests with the sanitizers, then
-  change `CHECKED_SOURCE_ID`. Until then `DO`, `CREATE FUNCTION` and the calls of functions are errors
+  change `CHECKED_SOURCE_ID`. Until then `DO`, `CREATE FUNCTION`, `CREATE PROCEDURE` and the
+  calls of both are errors
 - Update the pin table in `CLAUDE.md` in the same commit: everything moves together.
 
 # API changes

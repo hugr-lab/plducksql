@@ -4,6 +4,7 @@
 #include "pl_executor.hpp"
 #include "pl_function.hpp"
 #include "pl_plan.hpp"
+#include "pl_procedure.hpp"
 #include "pl_program.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -23,6 +24,7 @@
 #include "duckdb/parser/peg/compiled_grammar.hpp"
 #include "duckdb/parser/peg/transformer/parse_result.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
+#include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
@@ -127,6 +129,44 @@ ParserExtensionPlanResult PlanCreateFunction(ParserExtensionInfo *, ClientContex
 	info->definition = std::move(parse_data->Cast<FunctionParseData>().definition);
 	ParserExtensionPlanResult result;
 	result.function = TableFunction("plducksql_create_function", {}, RunCreateFunction, BindBlock);
+	result.function.function_info = std::move(info);
+	return result;
+}
+
+struct DropData : public ParserExtensionParseData {
+	QualifiedName name;
+	bool if_exists = false;
+
+	unique_ptr<ParserExtensionParseData> Copy() const override {
+		auto result = make_uniq<DropData>();
+		result->name = name;
+		result->if_exists = if_exists;
+		return std::move(result);
+	}
+	string ToString() const override {
+		return string("DROP PROCEDURE ") + (if_exists ? "IF EXISTS " : "") + name.ToString();
+	}
+};
+
+struct DropProcedureInfo : public TableFunctionInfo {
+	QualifiedName name;
+	bool if_exists;
+};
+
+void RunDrop(ClientContext &context, TableFunctionInput &input, DataChunk &) {
+	auto &info = input.bind_data->Cast<DoBindData>().info->Cast<DropProcedureInfo>();
+	DropPlProcedure(context, info.name, info.if_exists);
+}
+
+ParserExtensionPlanResult PlanDrop(ParserExtensionInfo *, ClientContext &,
+                                   unique_ptr<ParserExtensionParseData> parse_data) {
+	CheckDuckDBSource(DuckDB::SourceID());
+	auto &data = parse_data->Cast<DropData>();
+	auto info = make_shared_ptr<DropProcedureInfo>();
+	info->name = data.name;
+	info->if_exists = data.if_exists;
+	ParserExtensionPlanResult result;
+	result.function = TableFunction("plducksql_drop_procedure", {}, RunDrop, BindBlock);
 	result.function.function_info = std::move(info);
 	return result;
 }
@@ -238,7 +278,18 @@ private:
 		auto result = make_uniq<PlSql>(location);
 		result->statement = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(0));
 		transformer.PivotEntryCheck("block");
+		if (result->statement->type == StatementType::CALL_STATEMENT) {
+			return Call(result->statement->Cast<CallStatement>(), location);
+		}
 		CheckAllowed(*result->statement, location);
+		return std::move(result);
+	}
+
+	static unique_ptr<PlNode> Call(CallStatement &statement, QueryLocation location) {
+		auto result = make_uniq<PlCall>(location);
+		auto &function = statement.function->Cast<FunctionExpression>();
+		result->name = function.GetQualifiedName();
+		result->arguments = std::move(function.GetArgumentsMutable());
 		return std::move(result);
 	}
 
@@ -457,27 +508,81 @@ arena_ptr<TransformResultValue> FinalizeDo(PEGTransformer &transformer, ParseRes
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(MakeStatement(std::move(data)));
 }
 
-// PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(PlParameters?) 'RETURNS' Type PlVolatility?
-//                     'AS' StringLiteral
-arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
-	if (!transformer.options.context) {
-		throw ParserException("CREATE FUNCTION .. RETURNS is read only on a connection");
+// PlParameter <- TypeFuncName Type PlDefault?
+void AddParameter(PEGTransformer &transformer, PlFunctionDefinition &definition, ListParseResult &parts,
+                  PlParameterMode mode) {
+	definition.parameters.push_back({transformer.Transform<Identifier>(parts.GetChild(0)),
+	                                 transformer.Transform<LogicalType>(parts.GetChild(1)), mode});
+	definition.defaults.emplace_back();
+	auto &value = parts.Child<OptionalParseResult>(2);
+	if (value.HasResult()) {
+		if (mode == PlParameterMode::OUT) {
+			throw ParserException(parts.GetLocation(), "an OUT parameter starts as NULL, it has no default");
+		}
+		// PlDefault <- 'DEFAULT' Expression
+		definition.defaults.back() =
+		    transformer.Transform<unique_ptr<ParsedExpression>>(value.GetResult().Cast<ListParseResult>().GetChild(1));
 	}
+}
+
+// Parens(List(PlParameter)?), or a list of PlAnyParameter <- PlModeParameter / PlParameter
+void AddParameters(PEGTransformer &transformer, PlFunctionDefinition &definition, ParseResult &parens) {
+	auto &parameters = PEGTransformerFactory::ExtractResultFromParens(parens).Cast<OptionalParseResult>();
+	if (!parameters.HasResult()) {
+		return;
+	}
+	for (auto &item : PEGTransformerFactory::ExtractParseResultsFromList(parameters.GetResult())) {
+		reference<ParseResult> parameter = item.get();
+		if (definition.is_procedure) {
+			parameter = parameter.get().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+		}
+		auto mode = PlParameterMode::IN;
+		if (StringUtil::CIEquals(parameter.get().Name(), "PlModeParameter")) {
+			// PlModeParameter <- PlMode PlParameter
+			auto &parts = parameter.get().Cast<ListParseResult>();
+			// PlMode <- PlIn / PlOut / PlInOut
+			auto word = parts.Child<ListParseResult>(0).Child<ChoiceParseResult>(0).GetResult().Name();
+			mode = StringUtil::CIEquals(word, "PlIn")    ? PlParameterMode::IN
+			       : StringUtil::CIEquals(word, "PlOut") ? PlParameterMode::OUT
+			                                             : PlParameterMode::INOUT;
+			parameter = parts.GetChild(1);
+		}
+		AddParameter(transformer, definition, parameter.get().Cast<ListParseResult>(), mode);
+	}
+}
+
+//! Reads the body, the last part of both statements
+arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
+                                                 unique_ptr<PlFunctionDefinition> definition, ParseResult &literal) {
+	if (!transformer.options.context) {
+		throw ParserException("CREATE FUNCTION .. RETURNS and CREATE PROCEDURE are read only on a connection");
+	}
+	if (literal.Cast<StringLiteralParseResult>().string_type != SpecialStringCharacter::STANDARD) {
+		throw ParserException("the body of a function is a plain string: $$ .. $$ or ' .. '");
+	}
+	definition->body = transformer.Transform<string>(literal);
+	PlSignature signature {definition->name.Name(), definition->parameters, {}, definition->is_procedure};
+	if (!definition->is_procedure) {
+		signature.returns = definition->returns;
+	}
+	definition->block = ParsePlBody(*transformer.options.context, transformer.options, definition->body, signature);
+
+	ParserExtension extension;
+	extension.plan_function = PlanCreateFunction;
+	auto data = make_uniq<FunctionParseData>();
+	data->definition = std::move(definition);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(
+	    make_uniq<ExtensionStatement>(std::move(extension), std::move(data)));
+}
+
+// PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(List(PlParameter)?) 'RETURNS' Type
+//                     PlVolatility? 'AS' StringLiteral
+arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto result = make_uniq<PlFunctionDefinition>();
 	result->or_replace = list.Child<OptionalParseResult>(1).HasResult();
 	result->name = transformer.Transform<QualifiedName>(list.GetChild(3));
-	auto &parameters = PEGTransformerFactory::ExtractResultFromParens(list.GetChild(4)).Cast<OptionalParseResult>();
-	if (parameters.HasResult()) {
-		// PlParameters <- List(PlParameter)
-		auto &names = parameters.GetResult().Cast<ListParseResult>().GetChild(0);
-		for (auto &parameter : PEGTransformerFactory::ExtractParseResultsFromList(names)) {
-			// PlParameter <- TypeFuncName Type
-			auto &parts = parameter.get().Cast<ListParseResult>();
-			result->parameters.push_back({transformer.Transform<Identifier>(parts.GetChild(0)),
-			                              transformer.Transform<LogicalType>(parts.GetChild(1))});
-		}
-	}
+	AddParameters(transformer, *result, list.GetChild(4));
 	result->returns = transformer.Transform<LogicalType>(list.GetChild(6));
 	auto &volatility = list.Child<OptionalParseResult>(7);
 	if (volatility.HasResult()) {
@@ -487,20 +592,38 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 		                    : StringUtil::CIEquals(word, "PlStable")  ? FunctionStability::CONSISTENT_WITHIN_QUERY
 		                                                              : FunctionStability::VOLATILE;
 	}
-	auto &literal = list.GetChild(9);
-	if (literal.Cast<StringLiteralParseResult>().string_type != SpecialStringCharacter::STANDARD) {
-		throw ParserException("the body of a function is a plain string: $$ .. $$ or ' .. '");
-	}
-	result->body = transformer.Transform<string>(literal);
-	PlSignature signature {result->name.Name(), result->parameters, result->returns};
-	result->block = ParsePlBody(*transformer.options.context, transformer.options, result->body, signature);
+	return FinishDefinition(transformer, std::move(result), list.GetChild(9));
+}
 
+// PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName Parens(List(PlAnyParameter)?) 'AS' StringLiteral
+arena_ptr<TransformResultValue> FinalizeCreateProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto result = make_uniq<PlFunctionDefinition>();
+	result->is_procedure = true;
+	result->or_replace = list.Child<OptionalParseResult>(1).HasResult();
+	result->name = transformer.Transform<QualifiedName>(list.GetChild(3));
+	AddParameters(transformer, *result, list.GetChild(4));
+	return FinishDefinition(transformer, std::move(result), list.GetChild(6));
+}
+
+arena_ptr<TransformProcess> StartCreateProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeCreateProcedure);
+}
+
+// PlDropProcedure <- 'DROP' 'PROCEDURE' IfExists? QualifiedName
+arena_ptr<TransformResultValue> FinalizeDropProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &list = parse_result.Cast<ListParseResult>();
+	auto data = make_uniq<DropData>();
+	data->if_exists = list.Child<OptionalParseResult>(2).HasResult();
+	data->name = transformer.Transform<QualifiedName>(list.GetChild(3));
 	ParserExtension extension;
-	extension.plan_function = PlanCreateFunction;
-	auto data = make_uniq<FunctionParseData>();
-	data->definition = std::move(result);
+	extension.plan_function = PlanDrop;
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(
 	    make_uniq<ExtensionStatement>(std::move(extension), std::move(data)));
+}
+
+arena_ptr<TransformProcess> StartDropProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeDropProcedure);
 }
 
 arena_ptr<TransformProcess> StartCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
@@ -516,22 +639,34 @@ arena_ptr<TransformProcess> StartDo(PEGTransformer &transformer, ParseResult &pa
 //===--------------------------------------------------------------------===//
 class DoGrammar : public GrammarExtension {
 public:
-	DoGrammar() : GrammarExtension(GRAMMAR, "DO and CREATE FUNCTION .. RETURNS: bodies of statements") {
+	DoGrammar()
+	    : GrammarExtension(GRAMMAR, "DO, CREATE FUNCTION .. RETURNS and CREATE PROCEDURE: bodies of statements") {
 	}
 
 	vector<GrammarChange> GetChanges() const override {
-		return {GrammarChange::AddRule("PlDo <- 'DO' StringLiteral", StartDo),
-		        GrammarChange::PrependChoice("Statement", "PlDo"),
-		        GrammarChange::AddRule("PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
-		                               "Parens(PlParameters?) 'RETURNS' Type PlVolatility? 'AS' StringLiteral",
-		                               StartCreateFunction),
-		        GrammarChange::AddRule("PlParameters <- List(PlParameter)"),
-		        GrammarChange::AddRule("PlParameter <- TypeFuncName Type"),
-		        GrammarChange::AddRule("PlVolatility <- PlImmutable / PlStable / PlVolatile"),
-		        GrammarChange::AddRule("PlImmutable <- 'IMMUTABLE'"),
-		        GrammarChange::AddRule("PlStable <- 'STABLE'"),
-		        GrammarChange::AddRule("PlVolatile <- 'VOLATILE'"),
-		        GrammarChange::PrependChoice("Statement", "PlCreateFunction")};
+		return {
+		    GrammarChange::AddRule("PlDo <- 'DO' StringLiteral", StartDo),
+		    GrammarChange::PrependChoice("Statement", "PlDo"),
+		    GrammarChange::AddRule("PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
+		                           "Parens(List(PlParameter)?) 'RETURNS' Type PlVolatility? 'AS' StringLiteral",
+		                           StartCreateFunction),
+		    GrammarChange::AddRule("PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName "
+		                           "Parens(List(PlAnyParameter)?) 'AS' StringLiteral",
+		                           StartCreateProcedure),
+		    GrammarChange::AddRule("PlDropProcedure <- 'DROP' 'PROCEDURE' IfExists? QualifiedName", StartDropProcedure),
+		    GrammarChange::AddRule("PlParameter <- TypeFuncName Type PlDefault?"),
+		    GrammarChange::AddRule("PlDefault <- 'DEFAULT' Expression"),
+		    // a parameter may be called out: then the rest does not fit the first form
+		    GrammarChange::AddRule("PlAnyParameter <- PlModeParameter / PlParameter"),
+		    GrammarChange::AddRule("PlModeParameter <- PlMode PlParameter"),
+		    GrammarChange::AddRule("PlMode <- PlIn / PlOut / PlInOut"), GrammarChange::AddRule("PlIn <- 'IN'"),
+		    GrammarChange::AddRule("PlOut <- 'OUT'"), GrammarChange::AddRule("PlInOut <- 'INOUT'"),
+		    GrammarChange::AddRule("PlVolatility <- PlImmutable / PlStable / PlVolatile"),
+		    GrammarChange::AddRule("PlImmutable <- 'IMMUTABLE'"), GrammarChange::AddRule("PlStable <- 'STABLE'"),
+		    GrammarChange::AddRule("PlVolatile <- 'VOLATILE'"),
+		    GrammarChange::PrependChoice("Statement", "PlCreateFunction"),
+		    GrammarChange::PrependChoice("Statement", "PlCreateProcedure"),
+		    GrammarChange::PrependChoice("Statement", "PlDropProcedure")};
 	}
 };
 

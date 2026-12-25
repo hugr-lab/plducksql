@@ -11,6 +11,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
@@ -18,8 +19,21 @@
 namespace plducksql {
 
 PlExecutor::PlExecutor(ClientContext &context, const PlProgram &program, idx_t count)
-    : context(context), program(program), count(count), types(program.slots), places(count, 0), rows(count),
-      states(program.steps.size()), true_rows(count) {
+    : PlExecutor(make_uniq<PlHome>(context), program, count) {
+}
+
+PlExecutor::PlExecutor(unique_ptr<PlHome> own_home_p, const PlProgram &program, idx_t count)
+    : PlExecutor(*own_home_p, program, count, nullptr) {
+	own_home = std::move(own_home_p);
+}
+
+PlExecutor::PlExecutor(const PlProcedure &procedure, PlCallStack &stack)
+    : PlExecutor(procedure.home, *procedure.program, 1, stack) {
+}
+
+PlExecutor::PlExecutor(PlHome &home, const PlProgram &program, idx_t count, optional_ptr<PlCallStack> stack)
+    : home(home), context(home.context), program(program), count(count), types(program.slots), places(count, 0),
+      rows(count), states(program.steps.size()), true_rows(count), stack(stack) {
 	D_ASSERT(count > 0 && count <= STANDARD_VECTOR_SIZE);
 	for (auto &type : types) {
 		if (type.id() == LogicalTypeId::UNKNOWN) {
@@ -46,6 +60,23 @@ PlExecutor::PlExecutor(ClientContext &context, const PlProgram &program, idx_t c
 }
 
 void PlExecutor::Run() {
+	reference<PlExecutor> top(*this);
+	while (true) {
+		if (top.get().RunSteps()) {
+			top = *stack->calls.back();
+			continue;
+		}
+		if (RefersToSameObject(top.get(), *this)) {
+			return;
+		}
+		auto callee = std::move(stack->calls.back());
+		stack->calls.pop_back();
+		top = stack->calls.empty() ? *this : *stack->calls.back();
+		top.get().EndCall(*callee);
+	}
+}
+
+bool PlExecutor::RunSteps() {
 	while (TakeRows()) {
 		auto &step = program.steps[current];
 		try {
@@ -53,7 +84,11 @@ void PlExecutor::Run() {
 		} catch (std::exception &ex) {
 			ThrowAtPlace(ex, step.location, program.body);
 		}
+		if (step.type == PlStepType::CALL) {
+			return true;
+		}
 	}
+	return false;
 }
 
 bool PlExecutor::TakeRows() {
@@ -87,6 +122,8 @@ void PlExecutor::Execute(const PlStep &step) {
 	case PlStepType::JUMP_WHEN:
 	case PlStepType::JUMP_UNLESS:
 		return Jump(step);
+	case PlStepType::CALL:
+		return Call(step);
 	case PlStepType::RAISE:
 		Raise(step);
 	}
@@ -114,22 +151,25 @@ PlExecutor::StepState &PlExecutor::GetState(const PlStep &step) {
 			state->executor->AddExpression(*expression.get());
 			result_types.push_back(expression.get()->GetReturnType());
 		}
-		if (program.is_function && !properties.modified_databases.empty()) {
-			throw BinderException("a function only reads, it cannot call nextval or another function that writes");
-		}
-		// what DuckDB does for a statement before it starts
-		for (auto &entry : properties.modified_databases) {
-			auto database = DatabaseManager::Get(context).GetDatabase(context, entry.first);
-			if (!database || database->IsReadOnly()) {
-				throw InvalidInputException("cannot write to the database %s", entry.first.GetIdentifierName());
-			}
-			MetaTransaction::Get(context).ModifyDatabase(*database, entry.second.modifications);
-		}
+		StartWrites(properties);
 		if (!result_types.empty()) {
 			state->result.Initialize(context, result_types, count);
 		}
 	}
 	return *state;
+}
+
+void PlExecutor::StartWrites(const StatementProperties &properties) {
+	if (program.is_function && !properties.modified_databases.empty()) {
+		throw BinderException("a function only reads, it cannot call nextval or another function that writes");
+	}
+	for (auto &entry : properties.modified_databases) {
+		auto database = DatabaseManager::Get(context).GetDatabase(context, entry.first);
+		if (!database || database->IsReadOnly()) {
+			throw InvalidInputException("cannot write to the database %s", entry.first.GetIdentifierName());
+		}
+		MetaTransaction::Get(context).ModifyDatabase(*database, entry.second.modifications);
+	}
 }
 
 DataChunk &PlExecutor::GetInput() {
@@ -232,10 +272,10 @@ identifier_map_t<BoundParameterData> PlExecutor::GetParameters(const PlStep &ste
 }
 
 PlConnection &PlExecutor::GetConnection() {
-	if (connections.empty()) {
-		connections.push_back(make_uniq<PlConnection>(context));
+	if (home.connections.empty()) {
+		home.connections.push_back(make_uniq<PlConnection>(context));
 	}
-	return *connections.back();
+	return *home.connections.back();
 }
 
 unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
@@ -274,9 +314,11 @@ unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
 	case StatementType::DROP_STATEMENT:
 	case StatementType::MULTI_STATEMENT:
 		// a table may get a column with the name of a variable
-		for (auto &other : states) {
-			if (other) {
-				other->is_checked = false;
+		ForgetChecks();
+		if (stack) {
+			stack->root.ForgetChecks();
+			for (auto &call : stack->calls) {
+				call->ForgetChecks();
 			}
 		}
 		return nullptr;
@@ -300,7 +342,7 @@ unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
 		// a value has no name that could be a column too: DuckDB binds the variables once, without running anything
 		auto explain = make_uniq<ExplainStatement>(state.statement->Copy());
 		explain->named_param_map = state.statement->named_param_map;
-		auto stream = connections.back()->Start(std::move(explain), parameters);
+		auto stream = home.connections.back()->Start(std::move(explain), parameters);
 		while (PlConnection::Fetch(*stream)) {
 		}
 		state.is_checked = true;
@@ -308,7 +350,25 @@ unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
 	return result;
 }
 
+void PlExecutor::ForgetChecks() {
+	for (auto &state : states) {
+		if (state) {
+			state->is_checked = false;
+		}
+	}
+}
+
 void PlExecutor::FinishStreams() {
+	if (!stack) {
+		return FinishOwnStreams();
+	}
+	stack->root.FinishOwnStreams();
+	for (auto &call : stack->calls) {
+		call->FinishOwnStreams();
+	}
+}
+
+void PlExecutor::FinishOwnStreams() {
 	for (auto &entry : cursors) {
 		auto open = entry.first;
 		if (program.steps[open].is_counter) {
@@ -327,7 +387,7 @@ void PlExecutor::FinishStreams() {
 			}
 			ReadAhead(*cursor, *cursor->stream);
 			cursor->stream.reset();
-			connections.push_back(std::move(cursor->connection));
+			home.connections.push_back(std::move(cursor->connection));
 		}
 	}
 }
@@ -342,7 +402,7 @@ void PlExecutor::ReadAhead(PlCursor &cursor, QueryResultStream<> &stream) {
 void PlExecutor::CloseCursor(unique_ptr<PlCursor> &cursor) {
 	if (cursor && cursor->stream) {
 		cursor->stream.reset();
-		connections.push_back(std::move(cursor->connection));
+		home.connections.push_back(std::move(cursor->connection));
 	}
 	cursor.reset();
 }
@@ -692,8 +752,8 @@ void PlExecutor::Open(const PlStep &step) {
 		auto can_stream = step.is_counter || (row_count == 1 && !UsesOtherDatabases());
 		if (can_stream && !step.materialize && stream->GetStatementProperties().modified_databases.empty()) {
 			cursor->stream = std::move(stream);
-			cursor->connection = std::move(connections.back());
-			connections.pop_back();
+			cursor->connection = std::move(home.connections.back());
+			home.connections.pop_back();
 		} else {
 			ReadAhead(*cursor, *stream);
 		}
@@ -853,6 +913,148 @@ void PlExecutor::Raise(const PlStep &step) {
 		}
 	}
 	throw InvalidInputException(message);
+}
+
+void PlExecutor::Call(const PlStep &step) {
+	// a procedure that calls itself twice runs long without a loop
+	context.BlockingInterruptCheck();
+	if (!stack) {
+		own_stack = make_uniq<PlCallStack>(context, *this);
+		stack = own_stack.get();
+	}
+	if (stack->calls.size() >= PL_MAX_CALLS) {
+		throw InvalidInputException("the calls are nested too deep: %llu procedures", PL_MAX_CALLS);
+	}
+	auto &state = GetCallState(step);
+	auto callee = make_uniq<PlExecutor>(*state.procedure, *stack);
+	if (!state.inputs.empty()) {
+		state.result.Reset();
+		state.executor->Execute(GetInput(), state.result);
+	}
+	for (idx_t i = 0; i < state.inputs.size(); i++) {
+		VectorOperations::Copy(state.result.data[i], callee->frame.data[state.inputs[i]], 1, 0, 0);
+	}
+	callee->frame.SetChildCardinality(1);
+	stack->calls.push_back(std::move(callee));
+}
+
+PlExecutor::StepState &PlExecutor::GetCallState(const PlStep &step) {
+	D_ASSERT(count == 1);
+	auto procedure = stack->Find(context, step.procedure);
+	auto &state = states[current];
+	if (!state || state->procedure != procedure) {
+		auto fresh = make_uniq<StepState>();
+		fresh->procedure = std::move(procedure);
+		BindArguments(step, *fresh);
+		state = std::move(fresh);
+	}
+	return *state;
+}
+
+void PlExecutor::BindArguments(const PlStep &step, StepState &state) {
+	auto &parameters = state.procedure->signature.parameters;
+	auto name = step.procedure.ToString();
+	vector<optional_ptr<const ParsedExpression>> arguments(parameters.size());
+	bool is_named = false;
+	for (idx_t i = 0; i < step.arguments.size(); i++) {
+		auto &argument = step.arguments[i];
+		auto place = i;
+		if (argument.HasName()) {
+			is_named = true;
+			for (place = 0; place < parameters.size() && parameters[place].name != argument.GetName(); place++) {
+			}
+			if (place == parameters.size()) {
+				throw BinderException("the procedure %s has no parameter \"%s\"", name,
+				                      argument.GetName().GetIdentifierName());
+			}
+		} else if (is_named) {
+			throw BinderException("an argument without a name follows one with a name");
+		} else if (place >= parameters.size()) {
+			throw BinderException("the procedure %s takes %llu arguments, there are %llu", name, parameters.size(),
+			                      step.arguments.size());
+		}
+		if (arguments[place]) {
+			throw BinderException("the parameter \"%s\" is given twice", parameters[place].name.GetIdentifierName());
+		}
+		arguments[place] = argument.GetExpression();
+	}
+
+	state.executor = make_uniq<ExpressionExecutor>(context);
+	StatementProperties properties;
+	vector<LogicalType> input_types;
+	for (idx_t i = 0; i < parameters.size(); i++) {
+		auto &parameter = parameters[i];
+		if (parameter.mode != PlParameterMode::IN && arguments[i]) {
+			auto slot = FindOutput(step, *arguments[i], parameter.name);
+			for (auto &output : state.outputs) {
+				if (output.second == slot) {
+					throw BinderException("one variable cannot take two results of the procedure %s", name);
+				}
+			}
+			state.outputs.emplace_back(i, slot);
+		}
+		if (parameter.mode == PlParameterMode::OUT) {
+			continue;
+		}
+		auto &value = state.procedure->object.defaults[i];
+		if (arguments[i]) {
+			state.bound.push_back(
+			    BindPlExpression(context, arguments[i]->Copy(), parameter.type, step.visible, types, properties));
+		} else if (value) {
+			// a type in it is one of the author
+			state.bound.push_back(
+			    BindPlExpression(state.procedure->home.context, value->Copy(), parameter.type, {}, {}, properties));
+		} else {
+			throw BinderException("the procedure %s needs the parameter \"%s\"", name,
+			                      parameter.name.GetIdentifierName());
+		}
+		state.executor->AddExpression(*state.bound.back());
+		state.inputs.push_back(i);
+		input_types.push_back(parameter.type);
+	}
+	StartWrites(properties);
+	if (!input_types.empty()) {
+		state.result.Initialize(context, input_types, 1);
+	}
+}
+
+idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argument, const Identifier &parameter) const {
+	if (argument.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
+		auto &names = argument.Cast<ColumnRefExpression>().ColumnNames();
+		vector<PlQueryVariable> variables;
+		for (auto &variable : step.visible) {
+			variables.push_back({variable.name, types[variable.slot], variable.in_query, variable.label});
+		}
+		idx_t index;
+		if (FindVariable(names, variables, true, index) == names.size()) {
+			auto &variable = step.visible[index];
+			if (variable.is_record) {
+				throw BinderException("the record \"%s\" cannot take the result \"%s\" of a procedure",
+				                      variable.name.GetIdentifierName(), parameter.GetIdentifierName());
+			}
+			return variable.slot;
+		}
+	}
+	throw BinderException("the parameter \"%s\" gives a result: it needs a variable, not %s",
+	                      parameter.GetIdentifierName(), argument.ToString());
+}
+
+void PlExecutor::EndCall(PlExecutor &callee) {
+	auto &step = program.steps[current];
+	try {
+		// all or none: a cast may fail
+		vector<Vector> values;
+		for (auto &output : states[current]->outputs) {
+			values.emplace_back(types[output.second], 1);
+			VectorOperations::Cast(context, callee.frame.data[output.first], values.back(), 1);
+		}
+		for (idx_t i = 0; i < values.size(); i++) {
+			Store(states[current]->outputs[i].second, values[i]);
+		}
+	} catch (std::exception &ex) {
+		ThrowAtPlace(ex, step.location, program.body);
+	}
+	Advance();
 }
 
 } // namespace plducksql
