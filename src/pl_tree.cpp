@@ -2,6 +2,8 @@
 
 #include "duckdb/common/exception/binder_exception.hpp"
 
+#include <algorithm>
+
 namespace duckdb {
 
 namespace {
