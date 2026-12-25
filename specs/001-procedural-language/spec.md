@@ -85,8 +85,14 @@ a dynamic statement is known only when it runs; it is a node too, and goes throu
 - From the tree each query becomes a DuckDB plan: its binder, optimizer, vectorised operators, task scheduler and
   memory limit. An expression without a query runs in DuckDB's `ExpressionExecutor`. There is no evaluator and no
   thread pool of our own.
-- A call is one operator in the caller's plan. Inside it the control flow is flat code - assign, run, jump, cursor,
-  emit, call, try, fork, transaction.
+- **The procedure plan.** The tree becomes a plan of the extension's own nodes: `BLOCK`, `ASSIGN`, `RUN`, `IF`, `LOOP`,
+  `EXIT`, `CALL`, `TRY`, `TRANSACTION`, and more as features need them. A `RUN` holds a DuckDB plan. The plan can be
+  shown, and rewritten before it runs: neighbouring `RUN` nodes merged, for one.
+- The caller's plan sees a single operator, `PROC_CALL`, that drives these nodes. They are not operators of one DuckDB
+  plan: an error stops a whole DuckDB executor, so what `TRY` guards needs its own; a plan has one transaction; an
+  `EXIT` leaves the middle of a query; a recursive CTE, DuckDB's own loop, refuses writes. A loop that only reads may
+  become DuckDB pipelines later.
+- The executor runs the nodes as flat code with jumps, so deep recursion does not use up the thread's stack.
 - **Vectorised**: the unit of work is DuckDB's `DataChunk`, a batch of up to 2048 calls. A variable is a column, a call
   is a row, and control flow splits and merges lists of rows. A query runs once for the batch where its meaning allows
   it. `CALL` is a batch of one.
