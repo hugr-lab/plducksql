@@ -79,10 +79,15 @@ void PlExecutor::Run() {
 bool PlExecutor::RunSteps() {
 	while (TakeRows()) {
 		auto &step = program.steps[current];
+		// not an empty ErrorData: that costs as much as a short step
+		optional<ErrorData> error;
 		try {
 			Execute(step);
 		} catch (std::exception &ex) {
-			ThrowAtPlace(ex, step.location, program.body);
+			error = ErrorAtPlace(ex, step.location, program.body);
+		}
+		if (error) {
+			error->Throw();
 		}
 		if (step.type == PlStepType::CALL) {
 			return true;
@@ -415,12 +420,16 @@ bool PlExecutor::CanBatch(const PlStep &step) {
 	}
 	if (!state.can_batch) {
 		state.can_batch = false;
+		ErrorData error;
 		try {
 			state.look = LookAtQuery(GetConnection().GetContext(), state.statement->Copy(),
 			                         GetParameters(step, rows.get_index(0)));
 		} catch (std::exception &ex) {
-			if (Exception::InvalidatesDatabase(ErrorData(ex).Type())) {
-				throw;
+			error = ErrorData(ex);
+		}
+		if (error.HasError()) {
+			if (Exception::InvalidatesDatabase(error.Type())) {
+				error.Throw();
 			}
 			// the first row that runs the query shows the error
 			return false;
@@ -436,13 +445,16 @@ bool PlExecutor::RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t
 		return false;
 	}
 	auto &state = *states[current];
+	ErrorData error;
 	try {
 		FillFromBatch(step, columns, counts);
 	} catch (std::exception &ex) {
-		ErrorData error(ex);
+		error = ErrorData(ex);
+	}
+	if (error.HasError()) {
 		if (error.Type() == ExceptionType::INTERRUPT || Exception::InvalidatesDatabase(error.Type()) ||
 		    PlConnection::IsAborted(error)) {
-			throw;
+			error.Throw();
 		}
 		// DuckDB cannot decorrelate the query, or it computed something for a row that no single query looks at
 		PlConnection::ForgetError(context);
@@ -1041,6 +1053,7 @@ idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argumen
 
 void PlExecutor::EndCall(PlExecutor &callee) {
 	auto &step = program.steps[current];
+	optional<ErrorData> error;
 	try {
 		// all or none: a cast may fail
 		vector<Vector> values;
@@ -1052,7 +1065,10 @@ void PlExecutor::EndCall(PlExecutor &callee) {
 			Store(states[current]->outputs[i].second, values[i]);
 		}
 	} catch (std::exception &ex) {
-		ThrowAtPlace(ex, step.location, program.body);
+		error = ErrorAtPlace(ex, step.location, program.body);
+	}
+	if (error) {
+		error->Throw();
 	}
 	Advance();
 }
