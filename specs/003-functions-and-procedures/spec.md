@@ -46,6 +46,7 @@ SELECT id, path_cost(id) FROM tree;
 | call | `f(x)` in an expression, `FROM f(x)` and `FROM t, f(t.x)`, `CALL p(..)`; arguments by place or by name |
 | call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter |
 | result | `RETURN value;` in a function, `RETURN QUERY <query>;` and `RETURN NEXT value, ..;` for rows, `RETURN n;` in a procedure |
+| table variable | `t TABLE (key BIGINT, v BIGINT);` in `DECLARE`, `SHARED t TABLE (..)`; `t := <query>;`, `INSERT INTO t ..`, `FROM t` |
 | removal | `DROP FUNCTION [IF EXISTS] f`, `DROP PROCEDURE [IF EXISTS] p` |
 
 The body is that of a block, with all its statements and rules. The rules of spec 001 for objects, `OUT`, defaults,
@@ -53,7 +54,8 @@ names and volatility hold here and are not repeated.
 
 ### Rules
 
-- **A function only reads.** DML, DDL, `COPY` and `CALL` in its body are an error of `CREATE`.
+- **A function only reads.** DML, DDL, `COPY` and `CALL` in its body are an error of `CREATE`. Its own table variables
+  are the exception.
 - **A function that ends without `RETURN`** is an error of the call, as in PL/pgSQL. A table function simply ends.
 - **Parameters** are variables of the body; `f.x` names one when a column has the same name. A new value may be assigned
   to an `IN` parameter; the caller does not see it.
@@ -98,6 +100,28 @@ calls:
 
 What remains against SQL by hand is the query repeated for every 2048 calls. Larger batches are not in this spec.
 
+### Table variables
+
+A table that lives in the call and not in the database: a work list, the rows found so far, the answers already known.
+
+- `t := <query>` replaces the rows, `INSERT INTO t <query or VALUES>` adds some, and any query of the body reads `t` as
+  a table. `UPDATE`, `DELETE` and indexes are not in this spec. A block and a procedure may use them too.
+- **Writing to one is allowed in a function**: nobody outside sees it.
+- **Where it lives.** A local one belongs to its call and is freed with it, also after an error, and recursion gives
+  each call its own. One marked `SHARED` belongs to the outermost call, and all calls of the same function or procedure
+  below it see it; two outermost calls never share.
+- **How it is kept**: DuckDB's `ColumnDataCollection`, one for the variable in all calls of the batch, with the number
+  of the call as a hidden column. It counts towards `memory_limit` and spills to disk.
+- **It is read on a batch.** In the query of a step `t` becomes the rows of the collection with the number of the call
+  at hand, so one query serves all calls. `INSERT INTO t` adds the rows of all calls at once in the same way.
+- **Names**: a table variable and a table of the database that answer to the same bare name are an error in a query, as
+  a variable and a column are. `schema.t` is the table.
+- A small lookup by key is cheaper in a `MAP` or a `LIST` variable, which needs no query.
+
+Measured in SQL written by hand on temporary tables, one thread, the same machine: 2048 calls that each read their own
+20 rows took 3 ms as one query, and 156 µs a call one by one. In one call, 5000 lookups in 1000 rows took 435 ms with a
+query each, 14 ms from a `MAP`, and 3 ms as one query for all of them.
+
 ### A function of a single `RETURN`
 
 It is stored as a plain macro and never reaches the executor, unless it is `VOLATILE`; spec 001 has the rule and its
@@ -133,7 +157,8 @@ One pull request each:
 2. Queries on a batch, with the two paths compared by every test of functions.
 3. `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code.
 4. The table function; rows from a procedure.
-5. `ANY` and `VARIADIC`.
+5. Table variables, local, then `SHARED`.
+6. `ANY` and `VARIADIC`.
 
 ## Enforcement & security
 
@@ -150,6 +175,8 @@ One pull request each:
 - C++ tests: recursion to the limit, cancellation in a batch, parallel calls with errors; AddressSanitizer and
   ThreadSanitizer.
 - Restart of a database file, `EXPORT` and `IMPORT`, DuckLake.
+- Table variables: each call sees only its rows, in a batch, in recursion and after an error; more rows than
+  `memory_limit` holds.
 - Measured: a call for one row and for a million, against a macro and against SQL by hand.
 
 ## Alternatives considered
@@ -162,4 +189,5 @@ One pull request each:
 ## Follow-ups
 
 Turns of a loop on a batch, and other rules that rewrite the procedure plan; larger batches; `EXCEPTION` and
-transactions; `SHARED` variables for recursion; code shared between connections; the contract with a platform.
+transactions; `UPDATE`, `DELETE` and lazy filling of table variables; other `SHARED` variables; code shared between
+connections; the contract with a platform.
