@@ -29,6 +29,8 @@ struct PlVisibleVariable {
 	idx_t slot;
 	//! FOUND and ROW_COUNT are not visible inside a query
 	bool in_query;
+	//! Of its block or loop, may be empty
+	Identifier label;
 };
 
 //! What the executor does at one place of a block

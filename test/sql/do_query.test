@@ -279,6 +279,58 @@ n	INTEGER
 other	INTEGER
 e	DECIMAL(9,2)
 
+# label.name is always the variable
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$
+<<b>> DECLARE a INT := 7; r STRUCT(z INT) := {'z': 5}; n INT := b.a + 1;
+BEGIN
+  n := n + b.a * 100 + b.r.z;
+  INSERT INTO log VALUES (1, b.n);
+  INSERT INTO log SELECT 2, count(*) || ' ' || b.a || ' ' || max(q.a) FROM (SELECT b.a) q;
+  CREATE OR REPLACE TABLE made AS SELECT 3 AS a, b.a AS other, b.r.z + b.n - b.n AS s, b.n FROM t WHERE t.id = 5 AND b.a = 7 AND r.z = 5;
+  <<l>> FOR id IN FROM range(2) LOOP
+    INSERT INTO log SELECT 3 + l.id, t.id || ' ' || (SELECT l.id + b.r.z) FROM t WHERE t.id = l.id;
+    IF l.id = (SELECT b.a) THEN RAISE EXCEPTION 'no'; END IF;
+  END LOOP;
+END $$;
+
+query IT
+FROM log ORDER BY id;
+----
+1	713
+2	1 7 7
+3	0 5
+4	1 6
+
+query IIII
+FROM made;
+----
+3	7	5	713
+
+# a field of a record goes before a label
+statement error
+DO $$ <<r>> DECLARE x INT := 1; r STRUCT(x INT) := {'x': 2}; n INT; BEGIN n := SELECT r.x; RAISE EXCEPTION '% %', n, r.x; END $$;
+----
+Invalid Input Error: 2 2
+
+statement error
+DO $$ <<b>> DECLARE a INT := 7; BEGIN SELECT b.a FROM t b; END $$;
+----
+"b" is both a label of the block and a column or a table of the query
+
+statement error
+DO $$ <<b>> DECLARE a INT := 7; BEGIN <<c>> BEGIN RAISE EXCEPTION '%', c.a; END; END $$;
+----
+there is no variable "c"
+
+statement error
+DO $$ BEGIN <<b>> DECLARE a INT := 7; BEGIN END; SELECT b.a; END $$;
+----
+Referenced table "b" not found
+
 # what would outlive the variable, and where DuckDB passes no parameters
 statement error
 DO $$ DECLARE v INT := 1; BEGIN CREATE VIEW w AS SELECT v; END $$;

@@ -1,5 +1,7 @@
 #include "pl_program.hpp"
 
+#include "pl_variables.hpp"
+
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
@@ -79,6 +81,17 @@ void ColumnsToSlots(unique_ptr<Expression> &expression, const vector<PlVisibleVa
 	}
 	ExpressionIterator::EnumerateChildren(*expression,
 	                                      [&](unique_ptr<Expression> &child) { ColumnsToSlots(child, visible); });
+}
+
+//! Takes the labels off: without a query there is nothing but variables
+void RemoveLabels(ParsedExpression &expression, const vector<PlQueryVariable> &variables) {
+	ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(expression, [&](ColumnRefExpression &column) {
+		auto &names = column.ColumnNamesMutable();
+		idx_t index;
+		if (FindVariable(names, variables, false, index) == 2) {
+			names.erase_at(0);
+		}
+	});
 }
 
 //! SELECT .. FROM range(..) or generate_series(..), and nothing else that could read or change anything
@@ -194,7 +207,7 @@ private:
 		}
 		if (node.declared_type) {
 			// only now: the value does not see its own variable
-			variables.push_back({name, slot, true});
+			variables.push_back({name, slot, true, scopes.back().label});
 		}
 	}
 
@@ -260,7 +273,7 @@ private:
 		open_step.visible = VisibleVariables();
 		for (auto &target : node.targets) {
 			open_step.targets.push_back(AddSlot(LogicalType(LogicalTypeId::UNKNOWN)));
-			variables.push_back({target, open_step.targets.back(), true});
+			variables.push_back({target, open_step.targets.back(), true, node.label});
 		}
 		auto targets = open_step.targets;
 		program.steps.push_back(std::move(open_step));
@@ -344,7 +357,7 @@ private:
 	}
 
 	idx_t Declare(const Identifier &name, const LogicalType &type) {
-		variables.push_back({name, AddSlot(type), true});
+		variables.push_back({name, AddSlot(type), true, Identifier()});
 		return variables.back().slot;
 	}
 
@@ -365,8 +378,8 @@ private:
 	//! With FOUND and ROW_COUNT, whose names no variable takes: CheckPlTree refuses it
 	vector<PlVisibleVariable> VisibleVariables() const {
 		auto result = variables;
-		result.push_back({Identifier("found"), program.found_slot, false});
-		result.push_back({Identifier("row_count"), program.row_count_slot, false});
+		result.push_back({Identifier("found"), program.found_slot, false, Identifier()});
+		result.push_back({Identifier("row_count"), program.row_count_slot, false, Identifier()});
 		return result;
 	}
 
@@ -396,9 +409,11 @@ private:
 		bool result = false;
 		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
 		    expression, [&](const ColumnRefExpression &column) {
+			    // the first name may be a label
+			    auto &names = column.ColumnNames();
 			    for (auto &variable : visible) {
-				    result = result || (variable.name == column.ColumnNames()[0] &&
-				                        program.slots[variable.slot].id() == LogicalTypeId::UNKNOWN);
+				    auto is_named = variable.name == names[0] || (names.size() > 1 && variable.name == names[1]);
+				    result = result || (is_named && program.slots[variable.slot].id() == LogicalTypeId::UNKNOWN);
 			    }
 		    });
 		return result;
@@ -419,10 +434,13 @@ unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<Parse
 	auto table_index = binder->GenerateTableIndex();
 	vector<Identifier> names;
 	vector<LogicalType> types;
+	vector<PlQueryVariable> variables;
 	for (auto &variable : visible) {
 		names.push_back(variable.name);
 		types.push_back(slots[variable.slot]);
+		variables.push_back({variable.name, types.back(), true, variable.label});
 	}
+	RemoveLabels(*expression, variables);
 	binder->bind_context.AddGenericBinding(table_index, Identifier(VARIABLES), names, types);
 	VariableBinder expression_binder(*binder, context, visible);
 	expression_binder.target_type = type;

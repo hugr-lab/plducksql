@@ -171,16 +171,12 @@ PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 		state = make_uniq<StepState>();
 		vector<PlQueryVariable> variables;
 		for (auto &variable : step.visible) {
-			variables.push_back({variable.name, types[variable.slot], variable.in_query});
+			variables.push_back({variable.name, types[variable.slot], variable.in_query, variable.label});
 		}
 		state->statement = step.statement->Copy();
 		auto is_expression = step.type == PlStepType::RUN && !step.sets_state;
-		for (auto &name : MarkVariables(*state->statement, variables, is_expression)) {
-			for (auto &variable : step.visible) {
-				if (variable.name == name) {
-					state->parameters.emplace_back(VariableParameter(name), variable.slot);
-				}
-			}
+		for (auto &used : MarkVariables(*state->statement, variables, is_expression)) {
+			state->parameters.emplace_back(used.parameter, step.visible[used.index].slot);
 		}
 		if (step.type == PlStepType::RUN) {
 			// the values of the targets, then FOUND and ROW_COUNT
