@@ -360,12 +360,16 @@ bool PlExecutor::CanBatch(const PlStep &step) {
 	}
 	if (!state.can_batch) {
 		state.can_batch = false;
+		ErrorData error;
 		try {
 			state.look = LookAtQuery(GetConnection().GetContext(), state.statement->Copy(),
 			                         GetParameters(step, rows.get_index(0)));
 		} catch (std::exception &ex) {
-			if (Exception::InvalidatesDatabase(ErrorData(ex).Type())) {
-				throw;
+			error = ErrorData(ex);
+		}
+		if (error.HasError()) {
+			if (Exception::InvalidatesDatabase(error.Type())) {
+				error.Throw();
 			}
 			// the first row that runs the query shows the error
 			return false;
@@ -381,13 +385,16 @@ bool PlExecutor::RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t
 		return false;
 	}
 	auto &state = *states[current];
+	ErrorData error;
 	try {
 		FillFromBatch(step, columns, counts);
 	} catch (std::exception &ex) {
-		ErrorData error(ex);
+		error = ErrorData(ex);
+	}
+	if (error.HasError()) {
 		if (error.Type() == ExceptionType::INTERRUPT || Exception::InvalidatesDatabase(error.Type()) ||
 		    PlConnection::IsAborted(error)) {
-			throw;
+			error.Throw();
 		}
 		// DuckDB cannot decorrelate the query, or it computed something for a row that no single query looks at
 		PlConnection::ForgetError(context);
