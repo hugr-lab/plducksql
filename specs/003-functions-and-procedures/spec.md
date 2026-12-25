@@ -43,6 +43,7 @@ SELECT id, path_cost(id) FROM tree;
 | scalar function | `CREATE [OR REPLACE] FUNCTION f(a type [DEFAULT value], ..) RETURNS type [IMMUTABLE \| STABLE \| VOLATILE] AS $$ .. $$` |
 | table function | the same with `RETURNS TABLE (a type, ..)` |
 | procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] AS $$ .. $$` |
+| parameter of any type, any number of values | `a ANY`, `a ANY[]`; `VARIADIC xs type[]` as the last one |
 | call | `f(x)` in an expression, `FROM f(x)` and `FROM t, f(t.x)`, `CALL p(..)`; arguments by place or by name |
 | call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter; `rc := CALL p(a, x);` takes the return code, `RETURN QUERY CALL p(a, x);` the rows |
 | result | `RETURN value;` in a function, `RETURN QUERY <query>;` and `RETURN NEXT value, ..;` for rows, `RETURN n;` in a procedure |
@@ -233,6 +234,27 @@ Measured, one thread, the same machine: a call in a body 19 µs, with an `INSERT
 - `DROP FUNCTION` is DuckDB's own. It refuses while a table depends on the function.
 - A file attached under another name keeps working: the path of the author follows the new name.
 
+### `ANY` and `VARIADIC`
+
+They stand in for overloading, which is not there.
+
+- **`x ANY`** has the type of its argument, `x ANY[]` is a list of any type. The body is compiled for the types of a
+  call: two calls with other types in one statement each have their own code. An `INOUT` parameter gives that type back.
+  An `OUT` parameter and `RETURNS` need a type.
+- `CREATE` checks what does not depend on such a parameter, the call checks the rest, as with the variable of a `FOR`.
+- **A bare `NULL`** has no type. The body may read such a parameter, but to assign to it is an error, as the value would
+  be lost: write `NULL::INTEGER` in the call.
+- **`VARIADIC xs INT[]`**, the last parameter, takes all further arguments as a list, as in PostgreSQL; none give an empty
+  list. With `ANY[]` they get the common type that DuckDB finds for a list. It has no default and is not given by name.
+- A call takes up to 100 values, a `CALL` in a body any number: a macro has a fixed list of parameters, so it has 100
+  optional ones, and the call drops those that are not given. PostgreSQL's `f(VARIADIC list)` is not there: `VARIADIC`
+  is a reserved word of DuckDB.
+- A function with one of the two is not inlined: a macro would see the literal `'1'`, which DuckDB takes for a number
+  too, and not a `VARCHAR`.
+
+Measured, one thread, the same machine: 5 million calls with two arguments take 0.24 s with `INT`, 0.25 s with `ANY` and
+0.26 s with `VARIADIC`. Planning a call takes 0.24 ms, and 0.6 ms with `VARIADIC`.
+
 ### Depth and errors
 
 - A function that calls itself runs on the stack of the thread. 48 nested contexts are the limit: 48 calls in
@@ -252,7 +274,7 @@ One pull request each:
    `plducksql_functions()`.
 4. **done** The table function; rows from a procedure; `rc := CALL p(..)`.
 5. **done** `RETURN QUERY CALL p(..)`; table variables, `SHARED` ones in a procedure. Open: `SHARED` in a function.
-6. `ANY` and `VARIADIC`.
+6. **done** `ANY` and `VARIADIC`.
 
 ## Enforcement & security
 

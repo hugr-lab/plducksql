@@ -9,6 +9,7 @@
 namespace duckdb {
 class CatalogEntry;
 class ClientContext;
+class ExtensionLoader;
 class FunctionExpression;
 } // namespace duckdb
 
@@ -24,6 +25,11 @@ constexpr const char *PL_ROWS_IMMUTABLE = "plducksql_rows_immutable";
 constexpr const char *PL_ROWS_STABLE = "plducksql_rows_stable";
 constexpr const char *PL_ROWS_VOLATILE = "plducksql_rows_volatile";
 
+//! Makes a list of the values for a VARIADIC parameter
+constexpr const char *PL_VALUES = "plducksql_values";
+//! How many a call may give, as many arguments as a function of PostgreSQL has
+constexpr const idx_t PL_MAX_VALUES = 100;
+
 //! What the macro keeps next to the body. All of it is text, to be read in the catalog and to survive an EXPORT
 struct PlHeader {
 	static constexpr const char *FUNCTION = "function";
@@ -37,7 +43,7 @@ struct PlHeader {
 	string name;
 	vector<string> parameters;
 	vector<string> types;
-	//! in, out or inout
+	//! in, out, inout or variadic
 	vector<string> modes;
 	//! RETURNS TABLE is kept as a STRUCT. Empty for a procedure without rows
 	string returns;
@@ -77,6 +83,12 @@ vector<CatalogSearchEntry> GetAuthorPath(ClientContext &context, const PlHeader 
 //! DuckDB cannot read such a list of parameters again after an EXPORT
 void AddPlParameters(MacroFunction &macro, const vector<PlParameter> &parameters,
                      const vector<unique_ptr<ParsedExpression>> &defaults);
+//! What the macro hands over for each parameter. One that is VARIADIC has PL_MAX_VALUES places in the macro, each with
+//! the mark for a default, and they go through PL_VALUES
+vector<unique_ptr<ParsedExpression>> GetPlArguments(const vector<PlParameter> &parameters);
+//! Those values as one expression
+unique_ptr<ParsedExpression> MakePlValues(vector<unique_ptr<ParsedExpression>> values);
+void RegisterPlValues(ExtensionLoader &loader);
 //! Whether this is the type of the mark
 bool IsMissingArgument(const LogicalType &type);
 

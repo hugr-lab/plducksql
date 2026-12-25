@@ -29,10 +29,13 @@ struct PlHome {
 };
 
 struct PlProcedure {
+	//! What it is found by again
+	string key;
 	PlStoredObject object;
 	//! With the types bound
 	PlSignature signature;
 	PlHome &home;
+	//! Not set as long as a parameter is ANY
 	unique_ptr<PlProgram> program;
 };
 
@@ -50,6 +53,8 @@ public:
 public:
 	//! With the names of the caller
 	shared_ptr<PlProcedure> Find(ClientContext &caller, const QualifiedName &name);
+	//! The same with the types of the arguments in place of ANY. Its defaults are not there: they are arguments by now
+	shared_ptr<PlProcedure> FindForTypes(const PlProcedure &procedure, PlSignature signature);
 
 private:
 	unordered_map<string, unique_ptr<PlHome>> homes;

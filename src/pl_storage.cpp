@@ -5,11 +5,14 @@
 #include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -51,8 +54,21 @@ LogicalType ParseType(ClientContext &context, const string &text) {
 	return type;
 }
 
+LogicalType ParseParameterType(ClientContext &context, const string &text) {
+	// a type of the author with this name would be in quotes
+	for (auto &any : {LogicalType(LogicalType::ANY), LogicalType::LIST(LogicalType::ANY)}) {
+		if (text == any.ToString()) {
+			return any;
+		}
+	}
+	return ParseType(context, text);
+}
+
 PlParameterMode ParseMode(const string &text) {
-	return text == "in" ? PlParameterMode::IN : text == "out" ? PlParameterMode::OUT : PlParameterMode::INOUT;
+	return text == "in"         ? PlParameterMode::IN
+	       : text == "out"      ? PlParameterMode::OUT
+	       : text == "variadic" ? PlParameterMode::VARIADIC
+	                            : PlParameterMode::INOUT;
 }
 
 const MacroFunction &GetMacro(const CatalogEntry &entry) {
@@ -189,7 +205,11 @@ PlSignature PlHeader::GetSignature(ClientContext &context) const {
 	PlSignature result;
 	result.name = Identifier(name);
 	for (idx_t i = 0; i < parameters.size(); i++) {
-		result.parameters.push_back({Identifier(parameters[i]), ParseType(context, types[i]), ParseMode(modes[i])});
+		result.parameters.push_back(
+		    {Identifier(parameters[i]), ParseParameterType(context, types[i]), ParseMode(modes[i])});
+		if (result.parameters.back().mode == PlParameterMode::OUT && result.parameters.back().IsAny()) {
+			throw BinderException("the header of the function \"%s\" is damaged, create it again", name);
+		}
 	}
 	result.is_procedure = kind == PROCEDURE;
 	if (kind == FUNCTION) {
@@ -290,11 +310,29 @@ bool IsMissingArgument(const LogicalType &type) {
 	       StructType::GetChildName(type, 0) == Identifier(MISSING);
 }
 
+static Identifier ValueName(const Identifier &parameter, idx_t place) {
+	return Identifier(parameter.GetIdentifierName() + "[" + to_string(place + 1) + "]");
+}
+
 void AddPlParameters(MacroFunction &macro, const vector<PlParameter> &parameters,
                      const vector<unique_ptr<ParsedExpression>> &defaults) {
+	auto missing = [](const Identifier &name) {
+		auto result = ConstantExpression::FromValue(Value::STRUCT({{Identifier(MISSING), Value::BOOLEAN(true)}}));
+		result->SetAlias(name);
+		return result;
+	};
 	bool has_default = false;
 	for (idx_t i = 0; i < parameters.size(); i++) {
 		auto &name = parameters[i].name;
+		if (parameters[i].mode == PlParameterMode::VARIADIC) {
+			for (idx_t place = 0; place < PL_MAX_VALUES; place++) {
+				auto value_name = ValueName(name, place);
+				macro.parameters.push_back(make_uniq<ColumnRefExpression>(value_name));
+				macro.types.push_back(LogicalType::UNKNOWN);
+				macro.default_parameters[value_name] = missing(value_name);
+			}
+			continue;
+		}
 		macro.parameters.push_back(make_uniq<ColumnRefExpression>(name));
 		macro.types.push_back(LogicalType::UNKNOWN);
 		unique_ptr<ParsedExpression> value;
@@ -303,7 +341,7 @@ void AddPlParameters(MacroFunction &macro, const vector<PlParameter> &parameters
 		} else if (parameters[i].mode == PlParameterMode::OUT) {
 			value = ConstantExpression::Null();
 		} else if (has_default) {
-			value = ConstantExpression::FromValue(Value::STRUCT({{Identifier(MISSING), Value::BOOLEAN(true)}}));
+			value = missing(name);
 		}
 		if (value) {
 			has_default = true;
@@ -311,6 +349,51 @@ void AddPlParameters(MacroFunction &macro, const vector<PlParameter> &parameters
 			macro.default_parameters[name] = std::move(value);
 		}
 	}
+}
+
+vector<unique_ptr<ParsedExpression>> GetPlArguments(const vector<PlParameter> &parameters) {
+	vector<unique_ptr<ParsedExpression>> result;
+	for (auto &parameter : parameters) {
+		if (parameter.mode != PlParameterMode::VARIADIC) {
+			result.push_back(make_uniq<ColumnRefExpression>(parameter.name));
+			continue;
+		}
+		vector<unique_ptr<ParsedExpression>> values;
+		for (idx_t place = 0; place < PL_MAX_VALUES; place++) {
+			values.push_back(make_uniq<ColumnRefExpression>(ValueName(parameter.name, place)));
+		}
+		result.push_back(MakePlValues(std::move(values)));
+	}
+	return result;
+}
+
+unique_ptr<ParsedExpression> MakePlValues(vector<unique_ptr<ParsedExpression>> values) {
+	return make_uniq<FunctionExpression>(
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(PL_VALUES)),
+	    std::move(values));
+}
+
+//! list_value(..) of those that the call gives
+static unique_ptr<Expression> BindValues(FunctionBindExpressionInput &input) {
+	vector<unique_ptr<Expression>> values;
+	for (auto &value : input.children) {
+		if (!IsMissingArgument(value->GetReturnType())) {
+			values.push_back(std::move(value));
+		}
+	}
+	return FunctionBinder(input.context)
+	    .BindScalarFunction(Identifier(DEFAULT_SCHEMA), Identifier("list_value"), std::move(values));
+}
+
+static void RunValues(DataChunk &, ExpressionState &, Vector &) {
+	throw InternalException("plducksql: list_value should stand here");
+}
+
+void RegisterPlValues(ExtensionLoader &loader) {
+	ScalarFunction values(PL_VALUES, {}, LogicalType::ANY, RunValues, nullptr, nullptr, nullptr, LogicalType::ANY,
+	                      FunctionStability::CONSISTENT, FunctionNullHandling::SPECIAL_HANDLING);
+	values.SetBindExpressionCallback(BindValues);
+	loader.RegisterFunction(std::move(values));
 }
 
 void TagInlined(CreateMacroInfo &info, const PlHeader &header, const string &body, const string &volatility) {

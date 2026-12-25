@@ -435,6 +435,40 @@ vector<string> SplitRaiseFormat(const string &format) {
 	return result;
 }
 
+bool PlParameter::IsAny() const {
+	return type.id() == LogicalTypeId::ANY ||
+	       (type.id() == LogicalTypeId::LIST && ListType::GetChildType(type).id() == LogicalTypeId::ANY);
+}
+
+LogicalType PlParameter::GetTargetType() const {
+	return IsAny() ? LogicalType(LogicalTypeId::INVALID) : type;
+}
+
+void PlParameter::SetArgumentType(const LogicalType &argument) {
+	if (!IsAny()) {
+		return;
+	}
+	auto given = LogicalType::NormalizeType(argument);
+	if (type.id() == LogicalTypeId::ANY || given.id() == LogicalTypeId::LIST) {
+		type = std::move(given);
+	} else if (given.id() == LogicalTypeId::ARRAY) {
+		type = LogicalType::LIST(ArrayType::GetChildType(given));
+	} else if (given.id() == LogicalTypeId::SQLNULL) {
+		type = LogicalType::LIST(LogicalType::SQLNULL);
+	} else {
+		throw BinderException("the parameter \"%s\" takes a list, not %s", name.GetIdentifierName(), given.ToString());
+	}
+}
+
+bool PlSignature::HasAny() const {
+	for (auto &parameter : parameters) {
+		if (parameter.IsAny()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void CheckPlTree(PlBlock &block, const PlSignature &signature) {
 	TreeCheck check(signature);
 	check.VisitNode(block);
