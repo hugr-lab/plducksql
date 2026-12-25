@@ -87,8 +87,8 @@ a dynamic statement is known only when it runs; it is a node too, and goes throu
   thread pool of our own.
 - A call is one operator in the caller's plan. Inside it the control flow is flat code - assign, run, jump, cursor,
   emit, call, try, fork, transaction.
-- **Vectorised**: the unit of work is DuckDB's `DataChunk`, a batch of up to 2048 calls. A variable is a column, a call is
-  a row, and control flow splits and merges lists of rows. A query runs once for the batch where its meaning allows
+- **Vectorised**: the unit of work is DuckDB's `DataChunk`, a batch of up to 2048 calls. A variable is a column, a call
+  is a row, and control flow splits and merges lists of rows. A query runs once for the batch where its meaning allows
   it. `CALL` is a batch of one.
 - The body is not one plan: a query is planned when control reaches it, since an earlier one may have created its
   table. Where the answer stays the same, parts are merged into one plan: neighbouring lazy steps, and an inlined
