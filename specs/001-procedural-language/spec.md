@@ -28,7 +28,7 @@ One language: PL/pgSQL plus extensions (parallel branches, asynchronous steps, n
   `FOR` belongs to the loop. T-SQL's `WHILE`, `BREAK`, `CONTINUE` and cursors translate to these.
 - **`FOUND` and `ROW_COUNT`** tell what the last statement did. T-SQL's `@@ROWCOUNT` and `@@FETCH_STATUS` need them
   too.
-- **Assignment** is the one way to fill variables: `x := <expression>`, `x := SELECT ..`, `a, b := SELECT ..`. No row
+- **Assignment** is how a query fills variables: `x := <expression>`, `x := SELECT ..`, `a, b := SELECT ..`. No row
   gives `NULL`, more than one is an error, and `FOUND` tells no row from a `NULL`. There is no `SELECT INTO`: a known
   difference from PL/pgSQL.
 - **Blocks** of the extensions close with their own word, as `END IF` does: `END PARALLEL`, `END ASYNC`,
@@ -36,7 +36,8 @@ One language: PL/pgSQL plus extensions (parallel branches, asynchronous steps, n
 - **Reserved in a body only**: `LOOP` and `BEGIN`. A column of that name is quoted or qualified.
 - **Names**: a variable that has the name of a column in the same statement is an error, never a silent choice.
 - **Table variables** are lazy unless the body asks for `MATERIALIZED`, `ASYNC` or `STREAM`.
-- **Dynamic SQL** is `EXECUTE <text> [INTO ..] [USING ..]`: values go through `USING`, names through `quote_ident`.
+- **Dynamic SQL** is `EXECUTE <text> [USING ..]`, alone or on the right of an assignment: values go
+  through `USING`, names through `quote_ident`.
 
 ### Objects
 
@@ -75,9 +76,9 @@ The parser gives a typed tree, and it is the contract between front ends, the co
   variable is marked as one, so nobody takes it for a column or a table.
 
 **Text is read by DuckDB's PEG parser only.** The language is a set of rules on top of DuckDB's grammar. Queries,
-expressions, types and names are DuckDB's own rules, taken as they are, and so are their transformers. No code of ours
-scans, splits or rewrites the text. The one lexical addition is the operator `..`, made in DuckDB's tokenizer class: its
-own lexer reads `1..3` as a single number.
+expressions, types and names are DuckDB's own rules and transformers, unchanged but for the two reserved words. No code of
+ours scans, splits or rewrites the text. The one lexical addition is the operator `..`, made in DuckDB's tokenizer
+class: its own lexer reads `1..3` as a single number.
 
 A platform walks the tree recursively before anything runs: it checks rights to tables and functions and replaces a
 query with its own version. A query that follows a change of the catalog or of the rights in the same block may be
