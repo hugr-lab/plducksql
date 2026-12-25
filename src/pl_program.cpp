@@ -1,5 +1,6 @@
 #include "pl_program.hpp"
 
+#include "pl_error.hpp"
 #include "pl_procedure.hpp"
 #include "pl_variables.hpp"
 
@@ -21,14 +22,14 @@
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
+#include <algorithm>
+
 namespace plducksql {
 
 namespace {
 
 //! The table DuckDB finds the variables in. No user writes a name like this
 constexpr const char *VARIABLES = "0_plducksql_variables";
-//! Goes with an error that shows its line
-constexpr const char *PLACED = "plducksql_line";
 
 //! DuckDB's own rules for names, with the variables as the only columns
 class VariableBinder : public ExpressionBinder {
@@ -214,6 +215,8 @@ private:
 			return Rows(node);
 		case PlPlanType::TABLE:
 			return Table(node);
+		case PlPlanType::TRY:
+			return Try(node);
 		}
 		throw InternalException("plducksql: unknown node of a plan");
 	}
@@ -232,6 +235,44 @@ private:
 		Leave();
 		variables.resize(variable_count);
 		visible_tables.resize(table_count);
+	}
+
+	//! The statements and a jump to the end, then the handlers, each with its jump
+	void Try(PlPlanNode &node) {
+		auto index = program.tries.size();
+		program.tries.push_back(
+		    {program.steps.size(), 0, {}, AddSlot(LogicalType::VARCHAR), AddSlot(LogicalType::VARCHAR)});
+		vector<idx_t> to_end;
+		for (idx_t i = 0; i < node.children.size(); i++) {
+			auto &block = *node.children[i];
+			if (i == 0) {
+				Nodes(block.children);
+				program.tries[index].last = program.steps.size();
+			} else {
+				program.tries[index].handlers.push_back({block.conditions, program.steps.size()});
+				Handler(block, index);
+			}
+			to_end.push_back(Jump(PlStepType::JUMP, block.location));
+		}
+		SetTargets(to_end);
+	}
+
+	void Handler(PlPlanNode &block, idx_t index) {
+		const Identifier state("sqlstate");
+		const Identifier message("sqlerrm");
+		// a handler in a handler has its own
+		auto outer_variables = variables;
+		variables.erase(std::remove_if(variables.begin(), variables.end(),
+		                               [&](const PlVisibleVariable &variable) {
+			                               return variable.name == state || variable.name == message;
+		                               }),
+		                variables.end());
+		variables.push_back({state, program.tries[index].state_slot, true, Identifier()});
+		variables.push_back({message, program.tries[index].message_slot, true, Identifier()});
+		handling.push_back(index);
+		Nodes(block.children);
+		handling.pop_back();
+		variables = std::move(outer_variables);
 	}
 
 	void Table(PlPlanNode &node) {
@@ -569,10 +610,20 @@ private:
 	}
 
 	void Raise(PlPlanNode &node) {
+		if (node.is_again) {
+			PlStep again(PlStepType::RAISE_AGAIN, node.location);
+			again.guard = handling.back();
+			program.steps.push_back(std::move(again));
+			return;
+		}
 		PlStep step(PlStepType::RAISE, node.location);
 		step.format = SplitRaiseFormat(node.format);
 		for (auto &value : node.values) {
 			AddExpression(step, std::move(value), LogicalType::VARCHAR);
+		}
+		if (node.expression) {
+			step.has_code = true;
+			AddExpression(step, std::move(node.expression), LogicalType::VARCHAR);
 		}
 		program.steps.push_back(std::move(step));
 	}
@@ -697,6 +748,8 @@ private:
 	vector<Scope> scopes;
 	//! The jumps of RETURN with a value
 	vector<idx_t> returning;
+	//! The handlers around the current place
+	vector<idx_t> handling;
 };
 
 } // namespace
@@ -726,30 +779,6 @@ unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<Parse
 	return result;
 }
 
-ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const string &body) {
-	ErrorData error(ex);
-	switch (error.Type()) {
-	case ExceptionType::INTERRUPT:
-	case ExceptionType::INTERNAL:
-	case ExceptionType::FATAL:
-		// not a mistake of the block
-		return error;
-	default:
-		break;
-	}
-	if (error.ExtraInfo().count(PLACED) > 0) {
-		// in a function that this body calls
-		return error;
-	}
-	if (error.ExtraInfo().find("position") == error.ExtraInfo().end()) {
-		error.AddQueryLocation(location);
-	}
-	error.AddErrorLocation(body);
-	auto info = error.ExtraInfo();
-	info[PLACED] = "true";
-	return ErrorData(Exception(info, error.Type(), error.RawMessage()));
-}
-
 void CheckHasType(const Identifier &variable, const LogicalType &type) {
 	if (type.id() == LogicalTypeId::SQLNULL) {
 		throw BinderException(
@@ -763,12 +792,13 @@ unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNod
                                     const PlSignature &signature) {
 	auto program = make_uniq<PlProgram>();
 	program->body = body;
+	program->name = signature.name;
 	Compiler compiler(context, *program);
 	ErrorData error;
 	try {
 		compiler.Compile(*plan, signature);
 	} catch (std::exception &ex) {
-		error = ErrorAtPlace(ex, compiler.location, body);
+		error = ErrorAtPlace(ex, compiler.location, body, signature.name);
 	}
 	if (error.HasError()) {
 		error.Throw();

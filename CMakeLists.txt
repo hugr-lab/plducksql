@@ -10,6 +10,7 @@ build_extension_library(
   plducksql
   src/pl_batch.cpp
   src/pl_connection.cpp
+  src/pl_error.cpp
   src/pl_executor.cpp
   src/pl_function.cpp
   src/pl_grammar.cpp

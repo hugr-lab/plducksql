@@ -19,6 +19,8 @@ enum class PlStepType : uint8_t {
 	JUMP_WHEN,
 	JUMP_UNLESS,
 	RAISE,
+	//! RAISE; the error of the handler again
+	RAISE_AGAIN,
 	//! FOR: run the query, take a row or jump to the end, end the loop
 	OPEN,
 	FETCH,
@@ -61,8 +63,11 @@ struct PlStep {
 	idx_t slot = 0;
 	//! JUMP*: the next step; FETCH: that after the last row
 	idx_t target = 0;
-	//! RAISE: the text around the values
+	//! RAISE: the text around the values. With a code it is the last expression
 	vector<string> format;
+	bool has_code = false;
+	//! RAISE_AGAIN: the PlTry it is in
+	idx_t guard = 0;
 	//! RUN, OPEN
 	unique_ptr<SQLStatement> statement;
 	//! RUN: the variables that take the only row. Without them the rows are dropped. OPEN, FETCH: those of the loop
@@ -96,6 +101,23 @@ struct PlStep {
 	vector<FunctionArgument> arguments;
 };
 
+struct PlCatch {
+	//! SQLSTATE codes, or PL_OTHERS
+	vector<string> conditions;
+	idx_t target;
+};
+
+//! A block with an EXCEPTION
+struct PlTry {
+	//! The steps that it guards, without the last one
+	idx_t first;
+	idx_t last;
+	vector<PlCatch> handlers;
+	//! SQLSTATE and SQLERRM
+	idx_t state_slot;
+	idx_t message_slot;
+};
+
 //! The plan of a block laid out flat: nested nodes became jumps, names became slots of the frame.
 //! It is not changed by a run
 struct PlProgram {
@@ -116,6 +138,10 @@ struct PlProgram {
 	vector<LogicalType> columns;
 	//! The table variables
 	vector<PlTable> tables;
+	//! An inner one comes after the one around it
+	vector<PlTry> tries;
+	//! Of the function or procedure, empty for a block
+	Identifier name;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;
 };
@@ -131,9 +157,5 @@ void CheckHasType(const Identifier &variable, const LogicalType &type);
 unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<ParsedExpression> expression,
                                         const LogicalType &type, const vector<PlVisibleVariable> &visible,
                                         const vector<LogicalType> &slots, StatementProperties &properties);
-
-//! The error with the line of the body. To be thrown after the catch, not in it: MSVC frees the stack below only when
-//! the catch ends, and an error goes up through all calls of a recursion
-ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const string &body);
 
 } // namespace plducksql

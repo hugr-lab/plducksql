@@ -166,9 +166,27 @@ static void TestRows() {
 	con.Rollback();
 }
 
+static void TestHandlers() {
+	DuckDB db;
+	db.LoadStaticExtension<PlducksqlExtension>();
+	Connection con(db);
+	con.BeginTransaction();
+	auto block = ParsePlBlock(*con.context, "BEGIN SELECT 1; EXCEPTION WHEN unique_violation THEN SELECT 2; RAISE; "
+	                                        "WHEN OTHERS THEN RAISE EXCEPTION '%', 3 USING ERRCODE = '50001'; END");
+	Replace replace(*con.context);
+	replace.VisitNode(*block);
+	CheckEqual(StringUtil::Join(replace.seen, " | "), "SELECT 1 | SELECT 2 | 3 | '50001'", "a walk sees handlers");
+	CheckEqual(PlanToString(*BuildPlPlan(block->CopyBlock())),
+	           "BLOCK[ TRY[ BLOCK[ RUN[SELECT 'replaced']] BLOCK[EXCEPTION WHEN SQLSTATE '23505' RUN[SELECT "
+	           "'replaced'] RAISE[]] BLOCK[EXCEPTION WHEN OTHERS RAISE['%', 7 USING ERRCODE = 7]]]]",
+	           "handlers in a plan");
+	con.Rollback();
+}
+
 void TestTree() {
 	TestConnections();
 	TestOtherGrammar();
 	TestWalk();
 	TestRows();
+	TestHandlers();
 }

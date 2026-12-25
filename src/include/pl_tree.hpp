@@ -14,6 +14,7 @@ namespace plducksql {
 using namespace duckdb; // NOLINT: the language is written in DuckDB's terms
 
 class PlNode;
+struct PlHandler;
 
 //! Walks a tree in the order of its text. An override of VisitNode calls the base to go on to the children.
 //! What a callback gets may be replaced: the compiler reads nothing but the tree
@@ -22,6 +23,8 @@ public:
 	virtual ~PlVisitor() = default;
 
 	virtual void VisitNode(PlNode &node);
+	//! Of a block, after its statements
+	virtual void VisitHandler(PlHandler &handler);
 	virtual void VisitStatement(unique_ptr<SQLStatement> &statement) {
 	}
 	//! The expression may hold queries of its own, as in (SELECT ..) + 1
@@ -81,7 +84,15 @@ struct PlVariable {
 	unique_ptr<ParsedExpression> value;
 };
 
-//! [<<label>>] [DECLARE ..] BEGIN .. END
+//! WHEN division_by_zero OR SQLSTATE '22P02' THEN ..
+struct PlHandler {
+	QueryLocation location;
+	//! SQLSTATE codes, or PL_OTHERS
+	vector<string> conditions;
+	pl_statements_t statements;
+};
+
+//! [<<label>>] [DECLARE ..] BEGIN .. [EXCEPTION ..] END
 class PlBlock : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::BLOCK;
@@ -93,6 +104,8 @@ public:
 	Identifier label;
 	vector<PlVariable> variables;
 	pl_statements_t statements;
+	//! For the errors of the statements, the first that fits runs
+	vector<PlHandler> handlers;
 
 public:
 	unique_ptr<PlNode> Copy() const override;
@@ -202,7 +215,7 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! RAISE EXCEPTION 'format %', value, ..
+//! RAISE EXCEPTION 'format %', value, .. [USING ERRCODE = code], and RAISE in a handler
 class PlRaise : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::RAISE;
@@ -212,6 +225,10 @@ public:
 
 	string format;
 	vector<unique_ptr<ParsedExpression>> values;
+	//! A SQLSTATE or the name of one, may be not set
+	unique_ptr<ParsedExpression> code;
+	//! The error of the handler again, nothing else is set
+	bool is_again = false;
 
 public:
 	unique_ptr<PlNode> Copy() const override;

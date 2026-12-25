@@ -42,6 +42,10 @@ void PlVisitor::VisitNode(PlNode &node) {
 	node.VisitChildren(*this);
 }
 
+void PlVisitor::VisitHandler(PlHandler &handler) {
+	VisitAll(*this, handler.statements);
+}
+
 unique_ptr<PlNode> PlBlock::Copy() const {
 	return CopyBlock();
 }
@@ -60,6 +64,9 @@ unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 		result->variables.push_back(std::move(copy));
 	}
 	result->statements = CopyOf(statements);
+	for (auto &handler : handlers) {
+		result->handlers.push_back({handler.location, handler.conditions, CopyOf(handler.statements)});
+	}
 	return result;
 }
 
@@ -71,6 +78,9 @@ void PlBlock::VisitChildren(PlVisitor &visitor) {
 		VisitOptional(visitor, variable.value);
 	}
 	VisitAll(visitor, statements);
+	for (auto &handler : handlers) {
+		visitor.VisitHandler(handler);
+	}
 }
 
 unique_ptr<PlNode> PlAssign::Copy() const {
@@ -152,6 +162,8 @@ unique_ptr<PlNode> PlRaise::Copy() const {
 	for (auto &value : values) {
 		result->values.push_back(value->Copy());
 	}
+	result->code = CopyOf(code);
+	result->is_again = is_again;
 	return std::move(result);
 }
 
@@ -159,6 +171,7 @@ void PlRaise::VisitChildren(PlVisitor &visitor) {
 	for (auto &value : values) {
 		visitor.VisitExpression(value);
 	}
+	VisitOptional(visitor, code);
 }
 
 unique_ptr<PlNode> PlReturnRows::Copy() const {
@@ -284,6 +297,12 @@ public:
 		scopes.resize(scope_count);
 	}
 
+	void VisitHandler(PlHandler &handler) override {
+		handler_count++;
+		PlVisitor::VisitHandler(handler);
+		handler_count--;
+	}
+
 private:
 	struct Scope {
 		Identifier label;
@@ -331,6 +350,11 @@ private:
 	void Declare(const Identifier &name, QueryLocation location, VariableKind kind) {
 		if (name == Identifier("found") || name == Identifier("row_count")) {
 			throw BinderException(location, "\"%s\" tells what the last statement did, a variable needs another name",
+			                      name.GetIdentifierName());
+		}
+		if (name == Identifier("sqlstate") || name == Identifier("sqlerrm")) {
+			throw BinderException(location,
+			                      "\"%s\" tells about the error in an EXCEPTION, a variable needs another name",
 			                      name.GetIdentifierName());
 		}
 		if (IsVariable(name)) {
@@ -405,6 +429,13 @@ private:
 	}
 
 	void CheckRaise(const PlRaise &raise) const {
+		if (raise.is_again) {
+			if (handler_count == 0) {
+				throw BinderException(raise.location,
+				                      "RAISE without an error of its own is allowed only in an EXCEPTION");
+			}
+			return;
+		}
 		auto expected = SplitRaiseFormat(raise.format).size() - 1;
 		if (raise.values.size() != expected) {
 			throw BinderException(raise.location, "the format of RAISE takes %llu values, there are %llu", expected,
@@ -417,6 +448,7 @@ private:
 	const bool is_procedure;
 	vector<Variable> variables;
 	vector<Scope> scopes;
+	idx_t handler_count = 0;
 };
 
 } // namespace

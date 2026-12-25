@@ -1,5 +1,7 @@
 #include "pl_plan.hpp"
 
+#include "pl_error.hpp"
+
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -46,7 +48,20 @@ unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
 		}
 		result->children.push_back(std::move(assign));
 	}
-	BuildAll(block.statements, *result);
+	if (block.handlers.empty()) {
+		BuildAll(block.statements, *result);
+		return result;
+	}
+	// what DECLARE computes is not guarded by the handlers
+	auto guarded = make_uniq<PlPlanNode>(PlPlanType::TRY, block.location);
+	guarded->children.push_back(make_uniq<PlPlanNode>(PlPlanType::BLOCK, block.location));
+	BuildAll(block.statements, *guarded->children.back());
+	for (auto &handler : block.handlers) {
+		guarded->children.push_back(make_uniq<PlPlanNode>(PlPlanType::BLOCK, handler.location));
+		guarded->children.back()->conditions = handler.conditions;
+		BuildAll(handler.statements, *guarded->children.back());
+	}
+	result->children.push_back(std::move(guarded));
 	return result;
 }
 
@@ -101,6 +116,8 @@ unique_ptr<PlPlanNode> BuildExit(PlExit &exit) {
 unique_ptr<PlPlanNode> BuildRaise(PlRaise &raise) {
 	auto result = make_uniq<PlPlanNode>(PlPlanType::RAISE, raise.location);
 	result->format = raise.format;
+	result->is_again = raise.is_again;
+	result->expression = std::move(raise.code);
 	result->values = std::move(raise.values);
 	return result;
 }
@@ -187,6 +204,8 @@ string PlPlanNode::TypeName() const {
 		return "ROWS";
 	case PlPlanType::TABLE:
 		return "TABLE";
+	case PlPlanType::TRY:
+		return "TRY";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }
@@ -204,6 +223,12 @@ string PlPlanNode::ToString() const {
 		if (is_else) {
 			return "ELSE";
 		}
+		if (!conditions.empty()) {
+			return "EXCEPTION WHEN " +
+			       StringUtil::Join(conditions, conditions.size(), " OR ", [](const string &condition) {
+				       return condition == PL_OTHERS ? "OTHERS" : "SQLSTATE " + SQLString::ToString(condition);
+			       });
+		}
 		return expression ? "WHEN " + expression->ToString() : LabelToString(*this);
 	case PlPlanType::ASSIGN: {
 		auto result = TargetsToString(*this, targets.size() > 1);
@@ -215,6 +240,7 @@ string PlPlanNode::ToString() const {
 	case PlPlanType::RUN:
 		return statement->ToString();
 	case PlPlanType::IF:
+	case PlPlanType::TRY:
 		return "";
 	case PlPlanType::LOOP: {
 		auto result = LabelToString(*this);
@@ -240,11 +266,14 @@ string PlPlanNode::ToString() const {
 		return expression ? result + " WHEN " + expression->ToString() : result;
 	}
 	case PlPlanType::RAISE: {
+		if (is_again) {
+			return "";
+		}
 		auto result = SQLString::ToString(format);
 		for (auto &value : values) {
 			result += ", " + value->ToString();
 		}
-		return result;
+		return expression ? result + " USING ERRCODE = " + expression->ToString() : result;
 	}
 	case PlPlanType::TABLE: {
 		auto &columns = GetColumns();

@@ -28,6 +28,8 @@ struct PlMarkedStatement {
 	vector<PlUsedVariable> used;
 	//! Whether it changes something, as WITH x AS (INSERT ..) SELECT does too. What its functions do is not known
 	bool writes = false;
+	//! .. in its WITH, as also COPY (WITH ..) TO may
+	bool has_inner_write = false;
 	//! The names of tables without a schema that it reads, those that it changes, and those of its WITH
 	identifier_set_t tables;
 	identifier_set_t changed_tables;

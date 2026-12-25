@@ -28,6 +28,8 @@ struct PlCursor {
 	unique_ptr<QueryResultStream<>> stream;
 	unique_ptr<DataChunk> chunk;
 	idx_t position = 0;
+	//! Whether the row was fetched and not taken yet: the step failed for another one
+	bool is_waiting = false;
 	idx_t turns = 0;
 	//! What a RECORD gets
 	LogicalType row_type;
@@ -95,6 +97,9 @@ private:
 	PlExecutor(unique_ptr<PlHome> own_home, const PlProgram &program, idx_t count);
 	PlExecutor(PlHome &home, const PlProgram &program, idx_t count, optional_ptr<PlCallStack> stack);
 
+	//! How far the statement of a step came
+	enum class Progress : uint8_t { NONE, SUBMITTED, RUNNING };
+
 	struct StepState {
 		//! Those of the step that had to wait for a type
 		vector<unique_ptr<Expression>> bound;
@@ -104,6 +109,9 @@ private:
 		vector<PlQueryVariable> variables;
 		vector<PlUsedVariable> used;
 		bool writes = false;
+		//! Whether it changes rows or the catalog: COPY .. TO writes, but not into the transaction
+		bool changes_data = false;
+		Progress progress = Progress::NONE;
 		//! Whether DuckDB has found no conflict of names, for a statement that gets values in place of variables
 		bool is_checked = false;
 		//! RUN: whether the query may serve all taken rows at once. Not set: nobody has looked
@@ -125,8 +133,21 @@ private:
 		DataChunk result;
 	};
 
-	//! Goes on until the end, or until a procedure is called: true. Fetch lets it stop when there are rows
-	bool RunSteps();
+	//! Goes on until the end, or until a procedure is called: true. Fetch lets it stop when there are rows. The error
+	//! is set when no handler of this body took it
+	bool RunSteps(optional<ErrorData> &error);
+	//! Runs the step for the taken rows
+	void TryStep(const PlStep &step, optional<ErrorData> &error);
+	//! After an error of the step for several rows: once more for each, and those that fail go to their handlers
+	void RunOneByOne(const PlStep &step, optional<ErrorData> &error);
+	//! Whether an EXCEPTION is around the current step
+	bool IsGuarded() const;
+	//! .. here or in a call further out
+	bool IsGuardedAnywhere() const;
+	//! Sends the taken rows to the handler for the error. False: there is none, or a write failed halfway
+	bool Handle(ErrorData &error);
+	//! After an error: whether the statement may have changed something
+	bool HasChangedData(const PlStep &step, const ErrorData &error);
 	//! Takes the rows that are furthest behind, so that those that went different ways meet again. False: all are done
 	bool TakeStep();
 	void Execute(const PlStep &step);
@@ -211,7 +232,7 @@ private:
 	//! Before it runs: whether its rows have a place
 	void CheckCalledRows(const PlStep &step, const PlProcedure &procedure) const;
 	//! The procedure has ended
-	void EndCall(PlExecutor &callee);
+	void EndCall(PlExecutor &callee, optional<ErrorData> &error);
 	//! What DuckDB does for a statement before it starts
 	void StartWrites(const StatementProperties &properties);
 	//! Of this body only. With a table variable: those that read it
@@ -238,6 +259,10 @@ private:
 	unordered_map<idx_t, vector<unique_ptr<PlCursor>>> cursors;
 	//! The table variables, each with the rows of all calls
 	vector<shared_ptr<PlRows>> tables;
+	//! For each PlTry the error that each row has in its handler
+	unordered_map<idx_t, vector<ErrorData>> handled;
+	//! Whether the rows of a step run one by one after an error
+	bool is_split = false;
 	//! Not set without RETURNS TABLE
 	unique_ptr<PlRows> returned;
 	//! Whether to stop when there are rows for a vector

@@ -1,5 +1,6 @@
 #include "pl_executor.hpp"
 
+#include "pl_error.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -15,6 +16,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -209,33 +211,46 @@ shared_ptr<PlRows> PlExecutor::GetSharedTable(idx_t index) {
 
 void PlExecutor::Run() {
 	reference<PlExecutor> top(*this);
+	optional<ErrorData> error;
 	while (true) {
-		if (top.get().RunSteps()) {
+		if (top.get().RunSteps(error)) {
 			top = *stack->calls.back();
 			continue;
 		}
-		if (RefersToSameObject(top.get(), *this)) {
-			return;
-		}
-		auto callee = std::move(stack->calls.back());
-		stack->calls.pop_back();
-		top = stack->calls.empty() ? *this : *stack->calls.back();
-		top.get().EndCall(*callee);
+		// it has ended or failed. An error goes down the calls until a handler takes it
+		do {
+			if (RefersToSameObject(top.get(), *this)) {
+				if (error) {
+					error->Throw();
+				}
+				return;
+			}
+			auto callee = std::move(stack->calls.back());
+			stack->calls.pop_back();
+			top = stack->calls.empty() ? *this : *stack->calls.back();
+			if (!error) {
+				top.get().EndCall(*callee, error);
+			}
+			if (error && top.get().Handle(*error)) {
+				error.reset();
+			}
+		} while (error);
 	}
 }
 
-bool PlExecutor::RunSteps() {
+bool PlExecutor::RunSteps(optional<ErrorData> &error) {
 	while (TakeStep()) {
 		auto &step = program.steps[current];
-		// not an empty ErrorData: that costs as much as a short step
-		optional<ErrorData> error;
-		try {
-			Execute(step);
-		} catch (std::exception &ex) {
-			error = ErrorAtPlace(ex, step.location, program.body);
+		TryStep(step, error);
+		if (error && row_count > 1 && IsGuarded() && CanBeCaught(*error)) {
+			RunOneByOne(step, error);
 		}
 		if (error) {
-			error->Throw();
+			if (!Handle(*error)) {
+				return false;
+			}
+			error.reset();
+			continue;
 		}
 		if (step.type == PlStepType::CALL) {
 			return true;
@@ -248,9 +263,131 @@ bool PlExecutor::RunSteps() {
 	return false;
 }
 
+void PlExecutor::TryStep(const PlStep &step, optional<ErrorData> &error) {
+	try {
+		Execute(step);
+	} catch (std::exception &ex) {
+		error = ErrorAtPlace(ex, step.location, program.body, program.name);
+	}
+	if (error && CanBeCaught(*error) && IsGuardedAnywhere() && HasChangedData(step, *error)) {
+		error = MarkFailedWrite(*error);
+	}
+}
+
+void PlExecutor::RunOneByOne(const PlStep &step, optional<ErrorData> &error) {
+	error.reset();
+	vector<idx_t> taken;
+	for (idx_t i = 0; i < row_count; i++) {
+		// a FETCH has sent on those that are at the end
+		if (places[rows.get_index(i)] == current) {
+			taken.push_back(rows.get_index(i));
+		}
+	}
+	is_split = true;
+	row_count = 1;
+	for (auto row : taken) {
+		PlConnection::ForgetError(context);
+		rows.set_index(0, row);
+		// a step may find that no row is left for it
+		row_count = 1;
+		TryStep(step, error);
+		if (error) {
+			row_count = 1;
+			if (!Handle(*error)) {
+				break;
+			}
+			error.reset();
+		}
+	}
+	is_split = false;
+}
+
+bool PlExecutor::IsGuarded() const {
+	return std::any_of(program.tries.begin(), program.tries.end(),
+	                   [&](const PlTry &guard) { return current >= guard.first && current < guard.last; });
+}
+
+bool PlExecutor::IsGuardedAnywhere() const {
+	if (!stack) {
+		return IsGuarded();
+	}
+	return stack->root.IsGuarded() || std::any_of(stack->calls.begin(), stack->calls.end(),
+	                                              [](const unique_ptr<PlExecutor> &call) { return call->IsGuarded(); });
+}
+
+bool PlExecutor::Handle(ErrorData &error) {
+	if (!CanBeCaught(error)) {
+		return false;
+	}
+	auto state = GetSqlState(error);
+	for (idx_t index = program.tries.size(); index > 0; index--) {
+		auto &guard = program.tries[index - 1];
+		if (current < guard.first || current >= guard.last) {
+			continue;
+		}
+		auto handler = std::find_if(guard.handlers.begin(), guard.handlers.end(), [&](const PlCatch &candidate) {
+			return std::any_of(candidate.conditions.begin(), candidate.conditions.end(),
+			                   [&](const string &condition) { return MatchesSqlState(condition, state); });
+		});
+		if (handler == guard.handlers.end()) {
+			continue;
+		}
+		if (IsFailedWrite(error)) {
+			error = AddWriteHint(error);
+			return false;
+		}
+		PlConnection::ForgetError(context);
+		auto message = GetPlMessage(error);
+		Vector states(LogicalType::VARCHAR, count);
+		Vector messages(LogicalType::VARCHAR, count);
+		auto &errors = handled[index - 1];
+		errors.resize(count);
+		for (idx_t i = 0; i < row_count; i++) {
+			states.SetValue(i, Value(state));
+			messages.SetValue(i, Value(message));
+			errors[rows.get_index(i)] = error;
+			places[rows.get_index(i)] = handler->target;
+		}
+		FlatVector::SetSize(states, count_t(row_count));
+		FlatVector::SetSize(messages, count_t(row_count));
+		Store(guard.state_slot, states);
+		Store(guard.message_slot, messages);
+		return true;
+	}
+	return false;
+}
+
+bool PlExecutor::HasChangedData(const PlStep &step, const ErrorData &error) {
+	auto &state = states[current];
+	if (!step.statement || !state || !state->changes_data || state->progress == Progress::NONE) {
+		return false;
+	}
+	if (state->progress == Progress::RUNNING) {
+		return true;
+	}
+	// DuckDB does not tell whether it failed to plan the statement or to run it. So it is planned once more
+	PlConnection::ForgetError(context);
+	auto row = rows.get_index(0);
+	auto parameters = GetParameters(step, row);
+	optional<ErrorData> again;
+	try {
+		auto statement = state->statement->Copy();
+		AddTables(step, *statement, row);
+		auto explain = make_uniq<ExplainStatement>(std::move(statement));
+		explain->named_param_map = state->statement->named_param_map;
+		auto stream = GetConnection().Start(std::move(explain), parameters);
+		while (PlConnection::Fetch(*stream)) {
+		}
+	} catch (std::exception &ex) {
+		again = ErrorData(ex);
+	}
+	return !again || again->Type() != error.Type() || WithoutPlace(again->RawMessage()) != GetPlMessage(error);
+}
+
 void PlExecutor::Fetch(DataChunk &result) {
 	D_ASSERT(count == 1 && program.is_function && returned);
 	is_stopping = true;
+	optional<ErrorData> error;
 	while (true) {
 		returned->Scan(result);
 		if (result.size() > 0) {
@@ -260,7 +397,10 @@ void PlExecutor::Fetch(DataChunk &result) {
 		if (has_ended) {
 			return;
 		}
-		RunSteps();
+		RunSteps(error);
+		if (error) {
+			error->Throw();
+		}
 	}
 }
 
@@ -314,6 +454,9 @@ void PlExecutor::Execute(const PlStep &step) {
 		return Advance();
 	case PlStepType::RAISE:
 		Raise(step);
+	case PlStepType::RAISE_AGAIN:
+		// one row is enough to fail
+		handled[step.guard][rows.get_index(0)].Throw();
 	}
 	throw InternalException("plducksql: unknown step");
 }
@@ -439,6 +582,9 @@ PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 		auto marked = MarkVariables(*state->statement, state->variables, IsExpression(step));
 		state->writes = marked.writes;
 		state->used = std::move(marked.used);
+		auto is_export = state->statement->type == StatementType::COPY_STATEMENT &&
+		                 !state->statement->Cast<CopyStatement>().info->is_from;
+		state->changes_data = is_export ? marked.has_inner_write : marked.writes;
 		if (step.type == PlStepType::RUN) {
 			vector<LogicalType> result_types;
 			for (auto target : step.targets) {
@@ -470,6 +616,7 @@ PlConnection &PlExecutor::GetConnection() {
 
 unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
 	auto &state = GetQueryState(step);
+	state.progress = Progress::NONE;
 	auto parameters = GetParameters(step, row);
 	if (state.writes) {
 		FinishStreams();
@@ -483,7 +630,10 @@ unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t
 	}
 	AddTables(step, *statement, row);
 	query_count++;
+	state.progress = Progress::SUBMITTED;
 	auto stream = connection.Start(std::move(statement), parameters);
+	state.progress = Progress::RUNNING;
+	state.changes_data = state.changes_data || !stream->GetStatementProperties().modified_databases.empty();
 	if (program.is_function && !stream->GetStatementProperties().IsReadOnly()) {
 		throw InvalidInputException("a function only reads, it cannot call nextval or another function that writes");
 	}
@@ -920,7 +1070,8 @@ void PlExecutor::AddTables(const PlStep &step, SQLStatement &statement, idx_t ro
 
 void PlExecutor::AddQueryRows(const PlStep &step) {
 	vector<int64_t> counts;
-	if (is_stopping && !step.table.IsValid()) {
+	// rows that have left cannot be taken back when the query fails under a handler
+	if (is_stopping && !step.table.IsValid() && !IsGuarded()) {
 		if (ReturnChunk(step)) {
 			// stays at this step
 			return;
@@ -1101,7 +1252,7 @@ void PlExecutor::RunQueryForRecord(const PlStep &step) {
 		for (idx_t i = 0; i < row_count; i++) {
 			auto value = RunQueryForRecordOfRow(step, rows.get_index(i), counts);
 			if (i > 0 && value.type() != type) {
-				throw NotImplementedException("the query gives a record other columns for other rows");
+				MakePlLimit("the query gives a record other columns for other rows").Throw();
 			}
 			type = value.type();
 			values.push_back(std::move(value));
@@ -1174,7 +1325,7 @@ void PlExecutor::Open(const PlStep &step) {
 			SetType(step.targets[0], cursor->row_type);
 		}
 		// a query for each of many rows would keep as many connections open
-		auto can_stream = step.is_counter || (row_count == 1 && !UsesOtherDatabases());
+		auto can_stream = step.is_counter || (row_count == 1 && !is_split && !UsesOtherDatabases());
 		if (can_stream && !step.materialize && stream->GetStatementProperties().modified_databases.empty()) {
 			cursor->stream = std::move(stream);
 			cursor->connection = std::move(home.connections.back());
@@ -1209,11 +1360,11 @@ void PlExecutor::FetchTurn(const PlStep &step) {
 	for (idx_t i = 0; i < row_count; i++) {
 		auto row = rows.get_index(i);
 		auto &cursor = *loops[row];
-		if (!cursor.Next()) {
+		if (!cursor.is_waiting && !cursor.Next()) {
 			places[row] = step.target;
 			continue;
 		}
-		cursor.turns++;
+		cursor.is_waiting = true;
 		auto &chunk = *cursor.chunk;
 		if (step.is_record || chunk.ColumnCount() != step.targets.size()) {
 			result.data[0].SetValue(going_on, RowValue(cursor.row_type, chunk, cursor.position));
@@ -1231,6 +1382,11 @@ void PlExecutor::FetchTurn(const PlStep &step) {
 	result.SetChildCardinality(row_count);
 	for (idx_t i = 0; i < step.targets.size(); i++) {
 		Store(step.targets[i], result.data[i]);
+	}
+	for (idx_t i = 0; i < row_count; i++) {
+		auto &cursor = *loops[rows.get_index(i)];
+		cursor.is_waiting = false;
+		cursor.turns++;
 	}
 	Advance();
 }
@@ -1260,7 +1416,7 @@ void PlExecutor::SetType(idx_t slot, const LogicalType &type) {
 	if (opening != cursors.end()) {
 		for (auto &loop : opening->second) {
 			if (loop) {
-				throw NotImplementedException("the query of a FOR gives other types to other rows");
+				MakePlLimit("the query of a FOR gives other types to other rows").Throw();
 			}
 		}
 	}
@@ -1269,7 +1425,7 @@ void PlExecutor::SetType(idx_t slot, const LogicalType &type) {
 		if (taken < row_count && rows.get_index(taken) == row) {
 			taken++;
 		} else if (!FlatVector::IsNull(frame.data[slot], row)) {
-			throw NotImplementedException("a record gets other columns while other rows still use it");
+			MakePlLimit("a record gets other columns while other rows still use it").Throw();
 		}
 	}
 	types[slot] = type;
@@ -1326,6 +1482,7 @@ void PlExecutor::Jump(const PlStep &step) {
 
 void PlExecutor::Raise(const PlStep &step) {
 	auto message = step.format[0];
+	string code = "P0001";
 	if (!step.expressions.empty()) {
 		auto &state = GetState(step);
 		state.result.Reset();
@@ -1333,11 +1490,19 @@ void PlExecutor::Raise(const PlStep &step) {
 		for (idx_t i = 0; i < step.expressions.size(); i++) {
 			// one row is enough to fail
 			auto value = state.result.GetValue(i, 0);
+			if (step.has_code && i + 1 == step.expressions.size()) {
+				auto name = value.IsNull() ? string() : StringValue::Get(value);
+				code = FindSqlState(name);
+				if (code.empty()) {
+					throw InvalidInputException("ERRCODE needs a SQLSTATE or the name of one, not '%s'", name);
+				}
+				break;
+			}
 			message += value.IsNull() ? "<NULL>" : StringValue::Get(value);
 			message += step.format[i + 1];
 		}
 	}
-	throw InvalidInputException(message);
+	MakePlError(message, code).Throw();
 }
 
 void PlExecutor::Call(const PlStep &step) {
@@ -1476,6 +1641,10 @@ idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argumen
 		idx_t index;
 		if (FindVariable(names, variables, true, index) == names.size()) {
 			auto &variable = step.visible[index];
+			if (variable.name == Identifier("sqlstate") || variable.name == Identifier("sqlerrm")) {
+				throw BinderException("\"%s\" tells about an error, it takes no result",
+				                      variable.name.GetIdentifierName());
+			}
 			if (variable.is_record) {
 				throw BinderException("the record \"%s\" cannot take the result \"%s\" of a procedure",
 				                      variable.name.GetIdentifierName(), parameter.GetIdentifierName());
@@ -1503,9 +1672,8 @@ void PlExecutor::CheckCalledRows(const PlStep &step, const PlProcedure &procedur
 	}
 }
 
-void PlExecutor::EndCall(PlExecutor &callee) {
+void PlExecutor::EndCall(PlExecutor &callee, optional<ErrorData> &error) {
 	auto &step = program.steps[current];
-	optional<ErrorData> error;
 	try {
 		// all or none: a cast may fail
 		vector<Vector> values;
@@ -1536,12 +1704,11 @@ void PlExecutor::EndCall(PlExecutor &callee) {
 			StoreCounts({NumericCast<int64_t>(given->Count())});
 		}
 	} catch (std::exception &ex) {
-		error = ErrorAtPlace(ex, step.location, program.body);
+		error = ErrorAtPlace(ex, step.location, program.body, program.name);
 	}
-	if (error) {
-		error->Throw();
+	if (!error) {
+		Advance();
 	}
-	Advance();
 }
 
 } // namespace plducksql

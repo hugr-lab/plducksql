@@ -271,7 +271,8 @@ public:
 	}
 
 	unique_ptr<ParsedExpression> Inline(const PlBlock &block) {
-		if (!block.variables.empty() || block.statements.size() != 1 || block.statements[0]->type != PlNodeType::EXIT) {
+		if (!block.variables.empty() || !block.handlers.empty() || block.statements.size() != 1 ||
+		    block.statements[0]->type != PlNodeType::EXIT) {
 			return nullptr;
 		}
 		auto &exit = block.statements[0]->Cast<PlExit>();
