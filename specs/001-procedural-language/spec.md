@@ -28,9 +28,9 @@ One language: PL/pgSQL plus extensions (parallel branches, asynchronous steps, n
   `FOR` belongs to the loop. T-SQL's `WHILE`, `BREAK`, `CONTINUE` and cursors translate to these.
 - **`FOUND` and `ROW_COUNT`** tell what the last statement did. T-SQL's `@@ROWCOUNT` and `@@FETCH_STATUS` need them
   too.
-- **Assignment** is how a query fills variables: `x := <expression>`, `x := SELECT ..`, `a, b := SELECT ..`. No row
-  gives `NULL`, more than one is an error, and `FOUND` tells no row from a `NULL`. There is no `SELECT INTO`: a known
-  difference from PL/pgSQL.
+- **Assignment** is how a query fills variables: `x := SELECT ..`, and `(a, b) := (SELECT ..)` for several, as in
+  SQL's `UPDATE .. SET (a, b) = (SELECT ..)`. No row gives `NULL`, more than one is an error, and
+  `FOUND` tells no row from a `NULL`. There is no `SELECT INTO`: a known difference from PL/pgSQL.
 - **Blocks** of the extensions close with their own word, as `END IF` does: `END PARALLEL`, `END ASYNC`,
   `END TRANSACTION`, `END AT`.
 - **Reserved in a body only**: `LOOP` and `BEGIN`. A column of that name is quoted or qualified.
