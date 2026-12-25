@@ -111,12 +111,12 @@ a dynamic statement is known only when it runs; it is a node too, and goes throu
 
 ### Errors and transactions
 
-- `EXCEPTION WHEN` takes PostgreSQL's condition names and `SQLSTATE` codes; `FINALLY` runs on success and on
-  error. What it may do after a cancellation is left to its own spec.
+- `EXCEPTION WHEN` takes PostgreSQL's condition names and `SQLSTATE` codes
+  ([spec 004](../004-errors-and-transactions/spec.md)). `FINALLY` is left for later.
 - A procedure runs in its caller's transaction. DuckDB has no savepoints, so a handler cannot undo part of the writes: a
   failed **read** can be caught anywhere, a failed **write** only at the border of its transaction.
-- A step that needs its own commit runs in a transaction the body names. A procedure declared
-  `WITH TRANSACTION CONTROL` commits by itself, and cannot be called inside an open transaction.
+- A step that needs its own commit runs in a transaction that the body names, on a connection of its own. Data goes in
+  with `USING` and comes out with `INTO`.
 
 ### Storage
 
