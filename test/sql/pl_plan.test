@@ -149,3 +149,11 @@ query I
 SELECT count(*) FROM duckdb_tables();
 ----
 0
+
+# a call of a procedure, which is not looked for
+query ITT
+SELECT * FROM plducksql_plan($$ DECLARE x INT; BEGIN CALL s.p(1 + 1, x, n => (SELECT 1)); END $$);
+----
+0	BLOCK	(empty)
+1	ASSIGN	x INTEGER := NULL
+1	CALL	s.p((1 + 1), x, n => (SELECT 1))

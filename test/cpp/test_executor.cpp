@@ -322,6 +322,79 @@ static void TestFailingFunctions(DuckDB &db) {
 	Check(wrong == 0, "failing functions on many threads: " + to_string(wrong.load()) + " wrong answers");
 }
 
+//! What a query leaves in the transaction may outlive the connection that ran it
+static void TestBuffers(Connection &con) {
+	con.BeginTransaction();
+	unique_ptr<ColumnDataCollection> kept;
+	{
+		PlConnection outer(*con.context);
+		PlConnection inner(outer.GetContext(), PlConnection::GetPath(outer.GetContext()));
+		auto &context = inner.GetContext();
+		kept = make_uniq<ColumnDataCollection>(context, vector<LogicalType> {LogicalType::VARCHAR});
+		DataChunk chunk;
+		chunk.Initialize(context, kept->Types(), 1);
+		chunk.data[0].SetValue(0, Value("a text that does not fit into the vector"));
+		chunk.SetChildCardinality(1);
+		kept->Append(chunk);
+	}
+	for (auto &chunk : kept->Chunks()) {
+		CheckEqual(chunk.GetValue(0, 0).ToString(), "a text that does not fit into the vector", "rows kept");
+	}
+	kept.reset();
+	con.Rollback();
+}
+
+//! What a procedure leaves in its frame: the results, and the return code that CALL does not show
+static void TestProcedure(DuckDB &db) {
+	Connection con(db);
+	con.Query("CREATE TABLE changes(i BIGINT)");
+	const string body = "BEGIN IF n < 0 THEN RETURN; END IF; d := n * 2; RETURN n + 1; END";
+	con.BeginTransaction();
+	PlSignature signature {
+	    Identifier("p"),
+	    {{Identifier("n"), LogicalType::INTEGER}, {Identifier("d"), LogicalType::INTEGER, PlParameterMode::OUT}},
+	    {},
+	    true};
+	auto program =
+	    CompilePlPlan(*con.context, BuildPlPlan(ParsePlFunctionBody(*con.context, body, signature)), body, signature);
+	for (int32_t n : {-1, 5}) {
+		PlExecutor executor(*con.context, *program, 1);
+		executor.frame.data[0].SetValue(0, Value::INTEGER(n));
+		executor.Run();
+		auto result = executor.frame.GetValue(1, 0).ToString() + " " +
+		              executor.frame.GetValue(program->result_slot, 0).ToString();
+		CheckEqual(result, n < 0 ? "NULL 0" : "10 6", "the result and the return code");
+	}
+	con.Rollback();
+
+	// a prepared CALL runs again with other values, and its rows may be read one chunk at a time
+	auto created = con.Query("CREATE PROCEDURE change(n BIGINT, OUT total BIGINT) AS $$ BEGIN "
+	                         "INSERT INTO changes VALUES (n); total := SELECT sum(i) FROM changes; END $$");
+	Check(!created->HasError(), "a procedure" + (created->HasError() ? created->GetError() : ""));
+	auto prepared = con.Prepare("CALL change($1)");
+	Check(!prepared->HasError(), "a prepared CALL" + (prepared->HasError() ? prepared->GetError() : ""));
+	CheckEqual(FirstValue(prepared->Execute(1)), "1", "a prepared CALL");
+	CheckEqual(FirstValue(prepared->Execute(5)), "6", "a prepared CALL again");
+	CheckEqual(FirstValue(con.Query("CALL change(10)")), "16", "a CALL after them");
+
+	// each connection has its own calls
+	std::atomic<idx_t> wrong {0};
+	con.Query("CREATE PROCEDURE fib(n INT, OUT f BIGINT) AS $$ DECLARE a BIGINT; b BIGINT; BEGIN "
+	          "IF n < 2 THEN f := n; RETURN; END IF; CALL fib(n - 1, a); CALL fib((SELECT n - 2), b); f := a + b; "
+	          "END $$");
+	vector<std::thread> threads;
+	for (idx_t t = 0; t < 4; t++) {
+		threads.emplace_back([&]() {
+			Connection own(db);
+			wrong += FirstValue(own.Query("CALL fib(12)")) != "144";
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	Check(wrong == 0, "procedures on many threads");
+}
+
 //! A block hears the cancellation, in a loop and in a query, and the connection lives on
 static void TestCancel(Connection &con, const string &block) {
 	std::atomic<bool> done {false};
@@ -385,4 +458,10 @@ void TestExecutor() {
 	TestCancel(con, "SELECT forever(1)");
 	TestFailingBlocks(db);
 	TestFailingFunctions(db);
+	TestProcedure(db);
+	TestBuffers(con);
+	// no loop and not deep, but it would never end
+	con.Query("CREATE PROCEDURE tree(n INT) AS $$ BEGIN IF n > 0 THEN CALL tree(n - 1); CALL tree(n - 1); END IF; "
+	          "END $$");
+	TestCancel(con, "CALL tree(60)");
 }

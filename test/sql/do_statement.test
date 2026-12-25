@@ -281,12 +281,12 @@ EXPLAIN is not allowed in a block
 statement error
 DO $$ BEGIN CALL pragma_version(); END $$;
 ----
-CALL is not allowed in a block
+pragma_version is not a procedure
 
 statement error
 DO $$ BEGIN CHECKPOINT; END $$;
 ----
-is not allowed in a block
+"checkpoint" is not a procedure
 
 statement error
 DO $$ BEGIN DO 'BEGIN END'; END $$;

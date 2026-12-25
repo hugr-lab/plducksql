@@ -1,0 +1,100 @@
+# name: test/sql/procedure_storage.test
+# description: spec 003, step 3 - procedures and defaults in a database file, under another name, and in EXPORT DATABASE
+# group: [sql]
+
+require plducksql
+
+statement ok
+ATTACH '{TEST_DIR}/procedures.db' AS first_name;
+
+statement ok
+USE first_name;
+
+statement ok
+CREATE TABLE log(i BIGINT);
+
+statement ok
+CREATE PROCEDURE save(OUT total BIGINT, "a ""b" INT DEFAULT 5, c DATE DEFAULT DATE '2026-01-01', d INT) AS $$
+BEGIN INSERT INTO log VALUES ("a ""b" + d); total := SELECT sum(i) FROM log; END $$;
+
+statement ok
+CREATE PROCEDURE twice() AS $$ DECLARE t BIGINT; BEGIN CALL save(t, d => 1); CALL save(t, d => 2); END $$;
+
+statement ok
+CREATE FUNCTION inlined(x INT DEFAULT 3) RETURNS INT IMMUTABLE AS 'BEGIN RETURN x + 1; END';
+
+statement ok
+CREATE FUNCTION called(x INT DEFAULT 3, y INT) RETURNS INT AS 'BEGIN RETURN x + y; END';
+
+query I
+CALL save(d => 1);
+----
+6
+
+statement ok
+EXPORT DATABASE '{TEST_DIR}/procedures_export';
+
+statement ok
+USE memory;
+
+statement ok
+DETACH first_name;
+
+statement ok
+ATTACH '{TEST_DIR}/procedures.db' AS second_name;
+
+statement ok
+CALL second_name.twice();
+
+query I
+SELECT list(i ORDER BY i) FROM second_name.log;
+----
+[6, 6, 7]
+
+query TTTTT
+SELECT database_name, name, kind, returns, volatility IS NULL FROM plducksql_functions() ORDER BY name;
+----
+second_name	called	function	INTEGER	false
+second_name	inlined	function	INTEGER	false
+second_name	save	procedure	NULL	true
+second_name	twice	procedure	NULL	true
+
+statement ok
+DETACH second_name;
+
+statement ok
+ATTACH '{TEST_DIR}/procedures.db' AS second_name (READ_ONLY);
+
+statement error
+CALL second_name.twice();
+----
+read-only
+
+statement ok
+DETACH second_name;
+
+# into another database. An inlined function is a plain macro from here on, and is not in the list
+statement ok
+IMPORT DATABASE '{TEST_DIR}/procedures_export';
+
+query II
+SELECT inlined(), called(y => 1);
+----
+4	4
+
+query I
+CALL save(d => 1);
+----
+12
+
+statement error
+CALL save(1);
+----
+needs the parameter "d"
+
+query TT
+SELECT name, list_transform(parameters, lambda p: p."default") FROM plducksql_functions() ORDER BY name;
+----
+called	[3, NULL]
+save	[NULL, 5, 'CAST(\'2026-01-01\' AS DATE)', NULL]
+twice	[]

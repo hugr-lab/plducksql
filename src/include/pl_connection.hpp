@@ -7,6 +7,7 @@
 
 namespace duckdb {
 class AttachedDatabase;
+class BufferManager;
 struct CatalogSearchEntry;
 } // namespace duckdb
 
@@ -47,6 +48,7 @@ private:
 	ClientContext &caller;
 	Connection connection;
 	shared_ptr<AttachedDatabase> own_temporary_objects;
+	unique_ptr<BufferManager> own_buffer_manager;
 };
 
 } // namespace plducksql

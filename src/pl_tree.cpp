@@ -159,11 +159,27 @@ void PlRaise::VisitChildren(PlVisitor &visitor) {
 	}
 }
 
+unique_ptr<PlNode> PlCall::Copy() const {
+	auto result = make_uniq<PlCall>(location);
+	result->name = name;
+	for (auto &argument : arguments) {
+		result->arguments.push_back(argument.Copy());
+	}
+	return std::move(result);
+}
+
+void PlCall::VisitChildren(PlVisitor &visitor) {
+	for (auto &argument : arguments) {
+		visitor.VisitExpression(argument.GetExpressionMutable());
+	}
+}
+
 namespace {
 
 class TreeCheck : public PlVisitor {
 public:
-	explicit TreeCheck(const PlSignature &signature) : is_function(signature.returns) {
+	explicit TreeCheck(const PlSignature &signature)
+	    : is_function(signature.returns), is_procedure(signature.is_procedure) {
 		for (auto &parameter : signature.parameters) {
 			Declare(parameter.name, QueryLocation(), false);
 		}
@@ -283,8 +299,8 @@ private:
 			if (is_function && !exit.value) {
 				throw BinderException(exit.location, "RETURN in a function needs a value");
 			}
-			if (!is_function && exit.value) {
-				throw BinderException(exit.location, "RETURN gives a value only in a function");
+			if (!is_function && !is_procedure && exit.value) {
+				throw BinderException(exit.location, "RETURN gives a value only in a function or a procedure");
 			}
 			return;
 		}
@@ -318,6 +334,7 @@ private:
 	}
 
 	const bool is_function;
+	const bool is_procedure;
 	vector<Variable> variables;
 	vector<Scope> scopes;
 };

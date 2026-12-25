@@ -1,10 +1,12 @@
 #include "pl_program.hpp"
 
+#include "pl_procedure.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
@@ -131,6 +133,9 @@ public:
 		}
 		program.found_slot = AddSlot(LogicalType::BOOLEAN);
 		program.row_count_slot = AddSlot(LogicalType::BIGINT);
+		if (signature.is_procedure) {
+			return Procedure(plan);
+		}
 		if (!signature.returns) {
 			return Node(plan);
 		}
@@ -160,6 +165,16 @@ private:
 		vector<idx_t> leaving;
 	};
 
+	void Procedure(PlPlanNode &plan) {
+		program.result_slot = AddSlot(LogicalType::INTEGER);
+		PlStep code(PlStepType::ASSIGN, plan.location);
+		code.slot = program.result_slot;
+		AddExpression(code, ConstantExpression::FromValue(Value::INTEGER(0)), LogicalType::INTEGER);
+		program.steps.push_back(std::move(code));
+		Node(plan);
+		SetTargets(returning);
+	}
+
 	void Node(PlPlanNode &node) {
 		location = node.location;
 		switch (node.type) {
@@ -177,6 +192,8 @@ private:
 			return Raise(node);
 		case PlPlanType::RUN:
 			return Run(std::move(node.statement), node.location, {}, true);
+		case PlPlanType::CALL:
+			return Call(node);
 		}
 		throw InternalException("plducksql: unknown node of a plan");
 	}
@@ -243,6 +260,45 @@ private:
 		step.targets = std::move(targets);
 		step.sets_state = sets_state;
 		step.visible = VisibleVariables();
+		program.steps.push_back(std::move(step));
+	}
+
+	void Call(PlPlanNode &node) {
+		if (program.is_function) {
+			throw BinderException(node.location, "a function only reads: CALL needs a procedure or a block");
+		}
+		// one that is not there yet may be made before the call
+		FindPlProcedure(context, node.procedure);
+		PlStep step(PlStepType::CALL, node.location);
+		step.procedure = node.procedure;
+		vector<PlVisibleVariable> results;
+		for (auto &argument : node.arguments) {
+			auto &expression = argument.GetExpressionMutable();
+			if (!expression->HasSubquery()) {
+				if (!ReadsUnknown(*expression, VisibleVariables())) {
+					// for its mistakes, the type comes with the procedure
+					BindPlExpression(context, expression->Copy(), LogicalType(LogicalTypeId::INVALID),
+					                 VisibleVariables(), program.slots, program.properties);
+				}
+				continue;
+			}
+			// a query runs before the call. Its type is not known yet, so it goes into a record of one column
+			const Identifier column("value");
+			PlVisibleVariable result {Identifier("0_plducksql_argument_" + to_string(results.size())),
+			                          AddSlot(LogicalType(LogicalTypeId::UNKNOWN)), true, Identifier(), true};
+			vector<FunctionArgument> fields;
+			fields.emplace_back(column, std::move(expression));
+			auto record = make_uniq<FunctionExpression>(
+			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("struct_pack")),
+			    std::move(fields));
+			RunExpression(std::move(record), node.location, result.slot);
+			program.steps.back().is_record = true;
+			expression = make_uniq<ColumnRefExpression>(column, result.name);
+			results.push_back(std::move(result));
+		}
+		step.arguments = std::move(node.arguments);
+		step.visible = VisibleVariables();
+		step.visible.insert(step.visible.end(), results.begin(), results.end());
 		program.steps.push_back(std::move(step));
 	}
 
@@ -438,6 +494,9 @@ private:
 	//! With FOUND and ROW_COUNT, whose names no variable takes: CheckPlTree refuses it
 	vector<PlVisibleVariable> VisibleVariables() const {
 		auto result = variables;
+		for (auto &variable : result) {
+			variable.is_record = records.count(variable.slot) > 0;
+		}
 		result.push_back({Identifier("found"), program.found_slot, false, Identifier()});
 		result.push_back({Identifier("row_count"), program.row_count_slot, false, Identifier()});
 		return result;

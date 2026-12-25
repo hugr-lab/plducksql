@@ -10,6 +10,7 @@
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/valid_checker.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/transaction/transaction_context.hpp"
 
@@ -121,7 +122,10 @@ PlConnection::PlConnection(ClientContext &caller, vector<CatalogSearchEntry> pat
 		auto &root = caller.base_context ? *caller.base_context : caller;
 		data.temporary_objects = root.registered_state->GetOrCreate<NoTemporaryObjects>(NO_TEMPORARY, root)->database;
 	}
-	// nothing may throw from here on: both contexts own the transaction until the destructor
+	// nothing may throw from here on: both contexts own these until the destructor
+	// a catalog, as that of DuckLake, may keep rows in the transaction, longer than this context lives
+	own_buffer_manager = std::move(data.client_buffer_manager);
+	data.client_buffer_manager.reset(caller_data.client_buffer_manager.get());
 	GetTransaction(context).reset(GetTransaction(caller).get());
 }
 
@@ -140,7 +144,12 @@ PlConnection::~PlConnection() {
 	optional_ptr<MetaTransaction> transaction = GetTransaction(context).release();
 	D_ASSERT(transaction.get() == GetTransaction(caller).get());
 	(void)transaction;
-	ClientData::Get(context).temporary_objects = own_temporary_objects;
+	auto &data = ClientData::Get(context);
+	data.temporary_objects = own_temporary_objects;
+	optional_ptr<BufferManager> buffer_manager = data.client_buffer_manager.release();
+	D_ASSERT(buffer_manager.get() == ClientData::Get(caller).client_buffer_manager.get());
+	(void)buffer_manager;
+	data.client_buffer_manager = std::move(own_buffer_manager);
 }
 
 unique_ptr<QueryResultStream<>> PlConnection::Start(unique_ptr<SQLStatement> statement,

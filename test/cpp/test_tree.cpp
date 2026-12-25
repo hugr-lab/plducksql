@@ -116,7 +116,7 @@ static void TestWalk() {
 	                  " IF a = 5 THEN SELECT 6; ELSIF a = 7 THEN DELETE FROM t; ELSE BEGIN SELECT 8; END; END IF;"
 	                  " WHILE a < 9 LOOP EXIT WHEN a = 10; END LOOP;"
 	                  " FOR r IN SELECT 11 LOOP RAISE EXCEPTION '% %', 12, 13; END LOOP;"
-	                  " LOOP CONTINUE; RETURN; END LOOP; END $$");
+	                  " LOOP CONTINUE; RETURN; END LOOP; CALL s.p(14, n => a); END $$");
 	Check(!GetPlBlock(*parser.statements[0]), "SELECT is not a block");
 	auto copy = parser.statements[1]->Copy();
 	auto block = GetPlBlock(*parser.statements[1]);
@@ -126,15 +126,15 @@ static void TestWalk() {
 	replace.VisitNode(*block);
 	CheckEqual(StringUtil::Join(replace.seen, " | "),
 	           "INTEGER | 1 | VARCHAR | 2 | SELECT 3, 4 | (a = 5) | SELECT 6 | (a = 7) | DELETE FROM t | SELECT 8 | "
-	           "(a < 9) | (a = 10) | SELECT 11 | 12 | 13",
+	           "(a < 9) | (a = 10) | SELECT 11 | 12 | 13 | 14 | a",
 	           "a walk sees every leaf in order");
-	Check(replace.nodes == 15, "a walk sees every node: " + to_string(replace.nodes));
+	Check(replace.nodes == 16, "a walk sees every node: " + to_string(replace.nodes));
 	CheckEqual(PlanToString(*BuildPlPlan(block->CopyBlock())),
 	           "BLOCK[ ASSIGN[a BLOB := 7] ASSIGN[b BLOB := NULL] ASSIGN[a := 7] ASSIGN[(a, b) RUN[SELECT 'replaced']]"
 	           " IF[ BLOCK[WHEN 7 RUN[SELECT 'replaced']] BLOCK[WHEN 7 RUN[SELECT 'replaced']]"
 	           " BLOCK[ELSE BLOCK[ RUN[SELECT 'replaced']]]]"
 	           " LOOP[WHILE 7 EXIT[EXIT WHEN 7]] LOOP[FOR r RUN[SELECT 'replaced'] RAISE['% %', 7, 7]]"
-	           " LOOP[ EXIT[CONTINUE] EXIT[RETURN]]]",
+	           " LOOP[ EXIT[CONTINUE] EXIT[RETURN]] CALL[s.p(7, n => 7)]]",
 	           "the plan is made of what the walk put in");
 
 	Replace untouched(*con.context);
