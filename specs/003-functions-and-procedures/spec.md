@@ -44,7 +44,7 @@ SELECT id, path_cost(id) FROM tree;
 | table function | the same with `RETURNS TABLE (a type, ..)` |
 | procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] AS $$ .. $$` |
 | call | `f(x)` in an expression, `FROM f(x)` and `FROM t, f(t.x)`, `CALL p(..)`; arguments by place or by name |
-| call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter; `rc := CALL p(a, x);` takes the return code |
+| call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter; `rc := CALL p(a, x);` takes the return code, `RETURN QUERY CALL p(a, x);` the rows |
 | result | `RETURN value;` in a function, `RETURN QUERY <query>;` and `RETURN NEXT value, ..;` for rows, `RETURN n;` in a procedure |
 | table variable | `t TABLE (key BIGINT, v BIGINT);` in `DECLARE`, `SHARED t TABLE (..)`; `t := <query>;`, `INSERT INTO t ..`, `FROM t` |
 | removal | `DROP FUNCTION [IF EXISTS] f`, `DROP PROCEDURE [IF EXISTS] p` |
@@ -147,12 +147,27 @@ A table that lives in the call and not in the database: a work list, the rows fo
 - **It is read on a batch.** In the query of a step `t` becomes the rows of the collection with the number of the call
   at hand, so one query serves all calls. `INSERT INTO t` adds the rows of all calls at once in the same way.
 - **Names**: a table variable and a table of the database that answer to the same bare name are an error in a query, as
-  a variable and a column are. `schema.t` is the table.
+  a variable and a column are. `schema.t` is the table. A `WITH t AS (..)` hides the variable, as it hides a table, but
+  cannot read it under the same name. DuckDB itself applies these rules: the variable enters the query as a `WITH`.
+- `INSERT INTO t` takes a list of columns, those not named are `NULL`; one row of `VALUES` needs no query. `RETURNING`,
+  `ON CONFLICT` and `BY NAME` are errors. `t := <query>` and `INSERT` set `FOUND` and `ROW_COUNT`.
+- A `FOR` over a table variable goes through the rows that were there when it started. A block that is entered again
+  starts with an empty table.
+- The rows never leave for an attached database: a query that reads a table variable runs in DuckDB, and only its parts
+  without one are sent.
+- **`SHARED` needs a procedure for now**, it is an error in a function and in a block. The calls of a procedure are on
+  a stack of our own, one at a time. A function calls itself through DuckDB, on several threads and with a vector of
+  calls that may belong to different outermost ones; to share a table there takes locks and gives up the batch. That
+  waits for the decision on the recursion of functions.
 - A small lookup by key is cheaper in a `MAP` or a `LIST` variable, which needs no query.
 
 Measured in SQL written by hand on temporary tables, one thread, the same machine: 2048 calls that each read their own
 20 rows took 3 ms as one query, and 156 µs a call one by one. In one call, 5000 lookups in 1000 rows took 435 ms with a
 query each, 14 ms from a `MAP`, and 3 ms as one query for all of them.
+
+Measured with the table variables, one thread, the same machine: 2048 calls that each fill a table with 20 rows and sum
+them up take 8 ms on a batch and 400 ms one by one. In one block, `INSERT INTO t VALUES (..)` takes 0.9 µs a turn of a
+loop, `INSERT INTO t SELECT ..` 55 µs, a lookup in a table of 1000 rows 0.1 ms.
 
 ### A function of a single `RETURN`
 
@@ -173,8 +188,10 @@ A function that returns a query gets its speed from the batch.
   same words in a query, a macro or the body of a function are an error and nothing is written. `EXPLAIN CALL` does not
   run the procedure.
 - A procedure with `RETURNS TABLE` runs to its end before its first row leaves, even if nobody reads them all.
-- `CALL` refuses one that has rows and `OUT` parameters: it has one result to give. In a body a `CALL` of a procedure
-  with rows is an error for now, as there is no place for them.
+- `CALL` refuses one that has rows and `OUT` parameters: it has one result to give. In a body
+  `RETURN QUERY CALL p(..)` passes the rows of `p` on as rows of the caller, with the rules of `RETURN QUERY`; `OUT`
+  parameters are set too. A plain `CALL` of a procedure with rows is an error, so that they are not lost unseen, and the
+  number of columns is checked before `p` runs.
 - An argument of a client's `CALL` cannot hold a query, and SQL's `PREPARE` does not take a `CALL`: both are rules of
   DuckDB. In a body an argument may hold a query, and a client's API may prepare a `CALL`.
 - A name that is something else than a procedure is an error of `CREATE`; one that does not exist yet is looked up when
@@ -234,7 +251,7 @@ One pull request each:
 3. **done** `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code;
    `plducksql_functions()`.
 4. **done** The table function; rows from a procedure; `rc := CALL p(..)`.
-5. Table variables, local, then `SHARED`.
+5. **done** `RETURN QUERY CALL p(..)`; table variables, `SHARED` ones in a procedure. Open: `SHARED` in a function.
 6. `ANY` and `VARIADIC`.
 
 ## Enforcement & security

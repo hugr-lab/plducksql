@@ -150,14 +150,19 @@ static void TestRows() {
 	con.BeginTransaction();
 	PlSignature signature;
 	signature.returns_rows = LogicalType::STRUCT({{Identifier("a"), LogicalType::INTEGER}});
-	auto block = ParsePlFunctionBody(
-	    *con.context, "DECLARE c INT; BEGIN RETURN NEXT 1, 2; RETURN QUERY SELECT 3; c := CALL p(4); END", signature);
+	auto block = ParsePlFunctionBody(*con.context,
+	                                 "DECLARE c INT; t TABLE (x INT); BEGIN RETURN NEXT 1, 2; RETURN QUERY SELECT 3; c "
+	                                 ":= CALL p(4); RETURN QUERY CALL p(5); END",
+	                                 signature);
 	auto copy = block->CopyBlock();
 	CheckEqual(PlanToString(*BuildPlPlan(std::move(copy))),
-	           "BLOCK[ ASSIGN[c INTEGER := NULL] ROWS[1, 2] ROWS[ RUN[SELECT 3]] CALL[c := p(4)]]", "rows in a plan");
+	           "BLOCK[ ASSIGN[c INTEGER := NULL] TABLE[t (x INTEGER)] ROWS[1, 2] ROWS[ RUN[SELECT 3]] CALL[c := p(4)] "
+	           "CALL[RETURN QUERY p(5)]]",
+	           "rows in a plan");
 	Replace replace(*con.context);
 	replace.VisitNode(*block);
-	CheckEqual(StringUtil::Join(replace.seen, " | "), "INTEGER | 1 | 2 | SELECT 3 | 4", "a walk sees returned rows");
+	CheckEqual(StringUtil::Join(replace.seen, " | "), "INTEGER | STRUCT(x INTEGER) | 1 | 2 | SELECT 3 | 4 | 5",
+	           "a walk sees returned rows");
 	con.Rollback();
 }
 

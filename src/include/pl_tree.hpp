@@ -69,6 +69,10 @@ struct PlVariable {
 	bool IsRecord() const {
 		return type.id() == RECORD;
 	}
+	//! t TABLE (..): the type is a STRUCT of the columns, there is no value
+	bool is_table = false;
+	//! SHARED: one table for the outermost call of a procedure and all its own calls below
+	bool is_shared = false;
 
 	Identifier name;
 	QueryLocation location;
@@ -96,7 +100,7 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! x := expression, x := query, (a, b) := query
+//! x := expression, x := query, (a, b) := query. A table variable takes all rows of a query
 class PlAssign : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::ASSIGN;
@@ -114,7 +118,7 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! A query, DML or DDL
+//! A query, DML or DDL. INSERT INTO a table variable is one of them
 class PlSql : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::SQL;
@@ -232,7 +236,8 @@ public:
 	void VisitChildren(PlVisitor &visitor) override;
 };
 
-//! CALL p(a, n => x), code := CALL p(..): a procedure of the language, looked up when it is reached
+//! CALL p(a, n => x), code := CALL p(..), RETURN QUERY CALL p(..): a procedure of the language, looked up when it is
+//! reached
 class PlCall : public PlNode {
 public:
 	static constexpr const PlNodeType TYPE = PlNodeType::CALL;
@@ -243,6 +248,8 @@ public:
 	QualifiedName name;
 	//! The variable that takes the return code, may be empty
 	Identifier target;
+	//! Its rows become rows of the result
+	bool returns_rows = false;
 	//! In the place of an OUT or INOUT parameter stands the name of a variable
 	vector<FunctionArgument> arguments;
 

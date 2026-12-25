@@ -207,11 +207,13 @@ private:
 		case PlPlanType::RAISE:
 			return Raise(node);
 		case PlPlanType::RUN:
-			return Run(std::move(node.statement), node.location, {}, true);
+			return Sql(node);
 		case PlPlanType::CALL:
 			return Call(node);
 		case PlPlanType::ROWS:
 			return Rows(node);
+		case PlPlanType::TABLE:
+			return Table(node);
 		}
 		throw InternalException("plducksql: unknown node of a plan");
 	}
@@ -224,14 +226,96 @@ private:
 
 	void Block(PlPlanNode &node) {
 		auto variable_count = variables.size();
+		auto table_count = visible_tables.size();
 		Enter(node, false);
 		Nodes(node.children);
 		Leave();
 		variables.resize(variable_count);
+		visible_tables.resize(table_count);
+	}
+
+	void Table(PlPlanNode &node) {
+		PlTable table;
+		table.name = node.targets[0];
+		table.is_shared = node.is_shared;
+		for (auto &column : node.GetColumns()) {
+			auto type = column.second;
+			Binder::CreateBinder(context)->BindLogicalType(type);
+			table.columns.push_back(column.first);
+			table.types.push_back(std::move(type));
+		}
+		PlStep step(PlStepType::CLEAR_TABLE, node.location);
+		step.table = program.tables.size();
+		visible_tables.push_back(program.tables.size());
+		if (!table.is_shared) {
+			program.steps.push_back(std::move(step));
+		}
+		program.tables.push_back(std::move(table));
+	}
+
+	optional_idx FindTable(const Identifier &name) const {
+		for (auto table : visible_tables) {
+			if (program.tables[table].name == name) {
+				return table;
+			}
+		}
+		return optional_idx();
+	}
+
+	void Sql(PlPlanNode &node) {
+		if (node.statement->type == StatementType::INSERT_STATEMENT) {
+			auto &insert = node.statement->Cast<InsertStatement>();
+			auto &name = insert.node->qualified_name;
+			auto table = name.Path().size() == 1 ? FindTable(name.Name()) : optional_idx();
+			if (table.IsValid()) {
+				return Insert(insert, node.location, table.GetIndex());
+			}
+		}
+		Run(std::move(node.statement), node.location, {}, true);
+	}
+
+	void Insert(InsertStatement &insert, QueryLocation location, idx_t table_index) {
+		auto &table = program.tables[table_index];
+		vector<optional_idx> columns;
+		auto row = GetSingleRow(insert);
+		auto query = TakeInsertedQuery(insert, table, columns);
+		if (!row) {
+			Run(std::move(query), location, {}, true);
+			auto &step = program.steps.back();
+			step.type = PlStepType::ADD_ROWS;
+			step.table = table_index;
+			step.columns = std::move(columns);
+			step.named_tables.push_back(table_index);
+			return;
+		}
+		// a row of values needs no query
+		auto expected = columns.empty() ? table.types.size() : insert.node->columns.size();
+		if (row->size() != expected) {
+			throw BinderException(location, "VALUES has %llu values for %llu columns of the table variable \"%s\"",
+			                      row->size(), expected, table.name.GetIdentifierName());
+		}
+		PlStep step(PlStepType::ADD_ROW, location);
+		step.table = table_index;
+		step.named_tables.push_back(table_index);
+		for (idx_t i = 0; i < table.types.size(); i++) {
+			auto place = columns.empty() ? optional_idx(i) : columns[i];
+			AddExpression(step, place.IsValid() ? std::move((*row)[place.GetIndex()]) : ConstantExpression::Null(),
+			              table.types[i]);
+		}
+		program.steps.push_back(std::move(step));
 	}
 
 	void Assign(PlPlanNode &node) {
 		if (!node.expression) {
+			auto table = FindTable(node.targets[0]);
+			if (table.IsValid()) {
+				Run(std::move(node.children[0]->statement), node.location, {}, true);
+				auto &step = program.steps.back();
+				step.type = PlStepType::ADD_ROWS;
+				step.table = table;
+				step.replaces = true;
+				return;
+			}
 			vector<idx_t> targets;
 			for (auto &target : node.targets) {
 				targets.push_back(FindSlot(target));
@@ -272,8 +356,8 @@ private:
 	}
 
 	void Run(unique_ptr<SQLStatement> statement, QueryLocation location, vector<idx_t> targets, bool sets_state) {
-		CheckReads(*statement, location);
 		PlStep step(PlStepType::RUN, location);
+		LookAtTables(step, *statement);
 		step.statement = std::move(statement);
 		step.targets = std::move(targets);
 		step.sets_state = sets_state;
@@ -289,6 +373,7 @@ private:
 		FindPlProcedure(context, node.procedure);
 		PlStep step(PlStepType::CALL, node.location);
 		step.procedure = node.procedure;
+		step.returns_rows = node.returns_rows;
 		vector<PlVisibleVariable> results;
 		for (auto &argument : node.arguments) {
 			auto &expression = argument.GetExpressionMutable();
@@ -324,9 +409,27 @@ private:
 		program.steps.push_back(std::move(step));
 	}
 
-	void CheckReads(const SQLStatement &statement, QueryLocation location) const {
-		if (program.is_function && MarkVariables(*statement.Copy(), {}, false).writes) {
-			throw BinderException(location, "a function only reads: a statement that writes needs a procedure");
+	//! Finds the table variables of a statement, and what it may not do
+	void LookAtTables(PlStep &step, const SQLStatement &statement) const {
+		auto marked = MarkVariables(*statement.Copy(), {}, false);
+		for (auto table : visible_tables) {
+			auto &name = program.tables[table].name;
+			if (marked.changed_tables.count(name) > 0) {
+				throw BinderException(step.location,
+				                      "the table variable \"%s\" is changed by %s := SELECT .. and INSERT INTO %s, and "
+				                      "read by queries: nothing else is there for it",
+				                      name.GetIdentifierName(), name.GetIdentifierName(), name.GetIdentifierName());
+			}
+			if (marked.tables.count(name) == 0) {
+				continue;
+			}
+			step.tables.push_back(table);
+			if (marked.ctes.count(name) == 0) {
+				step.named_tables.push_back(table);
+			}
+		}
+		if (program.is_function && marked.writes) {
+			throw BinderException(step.location, "a function only reads: a statement that writes needs a procedure");
 		}
 	}
 
@@ -378,7 +481,7 @@ private:
 		auto open = program.steps.size();
 		PlStep open_step(PlStepType::OPEN, node.location);
 		open_step.statement = std::move(node.children[0]->statement);
-		CheckReads(*open_step.statement, node.location);
+		LookAtTables(open_step, *open_step.statement);
 		open_step.is_counter = IsCounter(*open_step.statement);
 		open_step.by_column = node.by_column;
 		open_step.materialize = node.materialize;
@@ -432,14 +535,14 @@ private:
 	void Rows(PlPlanNode &node) {
 		if (!node.children.empty()) {
 			Run(std::move(node.children[0]->statement), node.location, {}, true);
-			program.steps.back().type = PlStepType::RETURN_QUERY;
+			program.steps.back().type = PlStepType::ADD_ROWS;
 			return;
 		}
 		if (node.values.size() != program.columns.size()) {
 			throw BinderException(node.location, "RETURN NEXT gives %llu values for %llu columns", node.values.size(),
 			                      program.columns.size());
 		}
-		PlStep step(PlStepType::RETURN_ROW, node.location);
+		PlStep step(PlStepType::ADD_ROW, node.location);
 		for (idx_t i = 0; i < node.values.size(); i++) {
 			AddExpression(step, std::move(node.values[i]), program.columns[i]);
 		}
@@ -587,6 +690,8 @@ private:
 	ClientContext &context;
 	PlProgram &program;
 	vector<PlVisibleVariable> variables;
+	//! Places in the tables of the program
+	vector<idx_t> visible_tables;
 	unordered_set<idx_t> records;
 	vector<Scope> scopes;
 	//! The jumps of RETURN with a value

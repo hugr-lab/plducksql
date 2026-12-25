@@ -185,6 +185,23 @@ optional_ptr<BlockData> GetBlockData(SQLStatement &statement) {
 //===--------------------------------------------------------------------===//
 // Parse results of the rules below -> the tree
 //===--------------------------------------------------------------------===//
+// PlReturnsTable <- 'TABLE' Parens(List(PlColumn)), and PlColumns in a body
+child_list_t<LogicalType> ReadColumns(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto &columns = PEGTransformerFactory::ExtractResultFromParens(parse_result.Cast<ListParseResult>().GetChild(1));
+	child_list_t<LogicalType> result;
+	identifier_set_t names;
+	for (auto &column : PEGTransformerFactory::ExtractParseResultsFromList(columns)) {
+		// PlColumn <- ColId Type
+		auto &parts = column.get().Cast<ListParseResult>();
+		auto name = transformer.Transform<Identifier>(parts.GetChild(0));
+		if (!names.insert(name).second) {
+			throw ParserException(parts.GetLocation(), "the column \"%s\" is there twice", name.GetIdentifierName());
+		}
+		result.emplace_back(std::move(name), transformer.Transform<LogicalType>(parts.GetChild(1)));
+	}
+	return result;
+}
+
 class TreeBuilder {
 public:
 	explicit TreeBuilder(PEGTransformer &transformer) : transformer(transformer) {
@@ -214,10 +231,21 @@ private:
 		return label.HasResult() ? Name(label.GetResult().Cast<ListParseResult>().GetChild(1)) : Identifier();
 	}
 
-	// PlVariable <- ColId PlType PlValue? ';'
-	PlVariable Variable(ParseResult &parse_result) {
+	// PlVariable <- PlSharedVariable / PlTableVariable / PlValueVariable
+	PlVariable Variable(ParseResult &choice) {
+		auto &parse_result = choice.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
 		auto &list = parse_result.Cast<ListParseResult>();
 		PlVariable result;
+		if (StringUtil::CIEquals(parse_result.Name(), "PlSharedVariable")) {
+			// PlSharedVariable <- 'SHARED' PlTableVariable
+			result = TableVariable(list.GetChild(1));
+			result.is_shared = true;
+			return result;
+		}
+		if (StringUtil::CIEquals(parse_result.Name(), "PlTableVariable")) {
+			return TableVariable(parse_result);
+		}
+		// PlValueVariable <- ColId PlType PlValue? ';'
 		result.name = Name(list.GetChild(0));
 		result.location = parse_result.GetLocation();
 		// PlType <- PlRecord / Type
@@ -229,6 +257,17 @@ private:
 			// PlValue <- ':=' Expression
 			result.value = Expression(value.GetResult().Cast<ListParseResult>().GetChild(1));
 		}
+		return result;
+	}
+
+	// PlTableVariable <- ColId PlColumns ';'
+	PlVariable TableVariable(ParseResult &parse_result) {
+		auto &list = parse_result.Cast<ListParseResult>();
+		PlVariable result;
+		result.name = Name(list.GetChild(0));
+		result.location = parse_result.GetLocation();
+		result.is_table = true;
+		result.type = LogicalType::STRUCT(ReadColumns(transformer, list.GetChild(1)));
 		return result;
 	}
 
@@ -277,6 +316,14 @@ private:
 			transformer.PivotEntryCheck("block");
 			auto call = Call(statement->Cast<CallStatement>(), location);
 			call->Cast<PlCall>().target = Name(list.GetChild(0));
+			return call;
+		}
+		if (rule("PlReturnCall")) {
+			// PlReturnCall <- 'RETURN' 'QUERY' CallStatement ';'
+			auto statement = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(2));
+			transformer.PivotEntryCheck("block");
+			auto call = Call(statement->Cast<CallStatement>(), location);
+			call->Cast<PlCall>().returns_rows = true;
 			return call;
 		}
 		if (rule("PlRaise")) {
@@ -576,21 +623,6 @@ void AddParameters(PEGTransformer &transformer, PlFunctionDefinition &definition
 	}
 }
 
-// PlReturnsTable <- 'TABLE' Parens(List(PlColumn))
-void AddColumns(PEGTransformer &transformer, PlFunctionDefinition &definition, ParseResult &parse_result) {
-	auto &columns = PEGTransformerFactory::ExtractResultFromParens(parse_result.Cast<ListParseResult>().GetChild(1));
-	identifier_set_t names;
-	for (auto &column : PEGTransformerFactory::ExtractParseResultsFromList(columns)) {
-		// PlColumn <- ColId Type
-		auto &parts = column.get().Cast<ListParseResult>();
-		auto name = transformer.Transform<Identifier>(parts.GetChild(0));
-		if (!names.insert(name).second) {
-			throw ParserException(parts.GetLocation(), "the column \"%s\" is there twice", name.GetIdentifierName());
-		}
-		definition.columns.emplace_back(std::move(name), transformer.Transform<LogicalType>(parts.GetChild(1)));
-	}
-}
-
 //! Reads the body, the last part of both statements
 arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
                                                  unique_ptr<PlFunctionDefinition> definition, ParseResult &literal) {
@@ -628,7 +660,7 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 	// PlReturns <- PlReturnsTable / Type
 	auto &returns = list.Child<ListParseResult>(6).Child<ChoiceParseResult>(0).GetResult();
 	if (StringUtil::CIEquals(returns.Name(), "PlReturnsTable")) {
-		AddColumns(transformer, *result, returns);
+		result->columns = ReadColumns(transformer, returns);
 	} else {
 		result->returns = transformer.Transform<LogicalType>(returns);
 	}
@@ -655,7 +687,7 @@ arena_ptr<TransformResultValue> FinalizeCreateProcedure(PEGTransformer &transfor
 	auto &returns = list.Child<OptionalParseResult>(5);
 	if (returns.HasResult()) {
 		// PlProcedureReturns <- 'RETURNS' PlReturnsTable
-		AddColumns(transformer, *result, returns.GetResult().Cast<ListParseResult>().GetChild(1));
+		result->columns = ReadColumns(transformer, returns.GetResult().Cast<ListParseResult>().GetChild(1));
 	}
 	return FinishDefinition(transformer, std::move(result), list.GetChild(7));
 }
@@ -731,14 +763,19 @@ public:
 //! The end of each statement is in its rule: a rule that stops halfway gives way to the next one
 constexpr const char *STATEMENT_RULE =
     "PlStatement <- PlTransaction / PlInnerBlock / PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
-    "PlReturnNext / PlReturnQuery / PlReturn / PlRaise / PlAssignCall / PlAssignQuery / PlAssignRow / "
+    "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaise / PlAssignCall / PlAssignQuery / PlAssignRow / "
     "PlAssignExpression / PlSql";
 
 //! The rules of the language. Names, types, expressions, queries and statements are DuckDB's own rules
 constexpr const char *BODY_RULES[] = {
     "PlLabel <- '<<' ColId '>>'",
     "PlDeclare <- 'DECLARE' PlVariable+",
-    "PlVariable <- ColId PlType PlValue? ';'",
+    "PlVariable <- PlSharedVariable / PlTableVariable / PlValueVariable",
+    "PlSharedVariable <- 'SHARED' PlTableVariable",
+    "PlTableVariable <- ColId PlColumns ';'",
+    "PlColumns <- 'TABLE' Parens(List(PlVariableColumn))",
+    "PlVariableColumn <- ColId Type",
+    "PlValueVariable <- ColId PlType PlValue? ';'",
     "PlType <- PlRecord / Type",
     "PlRecord <- 'RECORD'",
     "PlValue <- ':=' Expression",
@@ -761,6 +798,7 @@ constexpr const char *BODY_RULES[] = {
     "PlReturn <- 'RETURN' Expression? ';'",
     "PlReturnNext <- 'RETURN' 'NEXT' List(Expression) ';'",
     "PlReturnQuery <- 'RETURN' 'QUERY' SelectStatement ';'",
+    "PlReturnCall <- 'RETURN' 'QUERY' CallStatement ';'",
     "PlAssignCall <- ColId ':=' CallStatement ';'",
     "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* ';'",
     "PlRaiseValue <- ',' Expression",

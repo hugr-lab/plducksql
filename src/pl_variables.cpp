@@ -34,6 +34,7 @@
 #include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder.hpp"
@@ -133,6 +134,8 @@ private:
 		    [&](TableRef &ref) {
 			    if (ref.type == TableReferenceType::SUBQUERY) {
 				    Collect(*ref.Cast<SubqueryRef>().subquery->node);
+			    } else if (ref.type == TableReferenceType::BASE_TABLE) {
+				    AddBareName(result.tables, ref.Cast<BaseTableRef>().GetQualifiedName());
 			    }
 		    });
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(node, [&](unique_ptr<ParsedExpression> &expression) {
@@ -154,6 +157,18 @@ private:
 				expression->SetAlias(name);
 			}
 		});
+	}
+
+	static void AddBareName(identifier_set_t &names, const QualifiedName &name) {
+		if (name.Path().size() == 1) {
+			names.insert(name.Name());
+		}
+	}
+
+	void AddChanged(const unique_ptr<TableRef> &table) {
+		if (table && table->type == TableReferenceType::BASE_TABLE) {
+			AddBareName(result.changed_tables, table->Cast<BaseTableRef>().GetQualifiedName());
+		}
 	}
 
 	//! It gives several columns, each with its own name
@@ -183,6 +198,7 @@ private:
 			}
 		}
 		for (auto &entry : node.cte_map.map) {
+			result.ctes.insert(entry.first);
 			if (entry.second->query_node) {
 				Collect(*entry.second->query_node);
 			}
@@ -222,6 +238,7 @@ private:
 			break;
 		case QueryNodeType::INSERT_QUERY_NODE: {
 			auto &insert = node.Cast<InsertQueryNode>();
+			AddBareName(result.changed_tables, insert.qualified_name);
 			if (insert.select_statement) {
 				Collect(*insert.select_statement->node);
 			}
@@ -236,6 +253,15 @@ private:
 			}
 			break;
 		}
+		case QueryNodeType::UPDATE_QUERY_NODE:
+			AddChanged(node.Cast<UpdateQueryNode>().table);
+			break;
+		case QueryNodeType::DELETE_QUERY_NODE:
+			AddChanged(node.Cast<DeleteQueryNode>().table);
+			break;
+		case QueryNodeType::MERGE_QUERY_NODE:
+			AddChanged(node.Cast<MergeQueryNode>().target);
+			break;
 		case QueryNodeType::COPY_QUERY_NODE:
 			if (node.Cast<CopyQueryNode>().info->select_statement) {
 				Collect(*node.Cast<CopyQueryNode>().info->select_statement);
@@ -283,6 +309,9 @@ private:
 	void Copy(CopyInfo &info) {
 		if (info.select_statement) {
 			Query(*info.select_statement);
+		} else {
+			// COPY t TO reads it, but there is no query to read it with
+			AddBareName(result.changed_tables, info.GetQualifiedName());
 		}
 		if (info.file_path_expression) {
 			Expression(info.file_path_expression, true);
@@ -332,11 +361,7 @@ private:
 		} else if (!table.empty()) {
 			expression = make_uniq<ColumnRefExpression>(parameter, table);
 		} else {
-			vector<unique_ptr<ParsedExpression>> variable_argument;
-			variable_argument.push_back(std::move(expression));
-			expression = make_uniq<FunctionExpression>(
-			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(LOCAL_FUNCTION)),
-			    std::move(variable_argument));
+			expression = MakeLocalExpression(std::move(expression));
 		}
 		expression->SetQueryLocation(location);
 		for (idx_t i = matched; i < names.size(); i++) {
@@ -470,6 +495,14 @@ PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVar
 		marker.Statement(statement);
 	}
 	return std::move(marker.result);
+}
+
+unique_ptr<ParsedExpression> MakeLocalExpression(unique_ptr<ParsedExpression> expression) {
+	vector<unique_ptr<ParsedExpression>> arguments;
+	arguments.push_back(std::move(expression));
+	return make_uniq<FunctionExpression>(
+	    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(LOCAL_FUNCTION)),
+	    std::move(arguments));
 }
 
 void RegisterPlVariables(ExtensionLoader &loader) {

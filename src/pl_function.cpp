@@ -185,6 +185,9 @@ public:
 	void VisitStatement(unique_ptr<SQLStatement> &statement) override {
 		if (statement->type == StatementType::SELECT_STATEMENT) {
 			Query(*statement->Cast<SelectStatement>().node);
+		} else if (statement->type == StatementType::INSERT_STATEMENT) {
+			// into a table variable, no other is allowed in a function
+			Query(*statement->Cast<InsertStatement>().node);
 		}
 	}
 	void VisitExpression(unique_ptr<ParsedExpression> &expression) override {

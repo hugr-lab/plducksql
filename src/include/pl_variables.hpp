@@ -28,6 +28,10 @@ struct PlMarkedStatement {
 	vector<PlUsedVariable> used;
 	//! Whether it changes something, as WITH x AS (INSERT ..) SELECT does too. What its functions do is not known
 	bool writes = false;
+	//! The names of tables without a schema that it reads, those that it changes, and those of its WITH
+	identifier_set_t tables;
+	identifier_set_t changed_tables;
+	identifier_set_t ctes;
 };
 
 //! Turns the names of variables in a query into parameters of the statement and returns those that are used.
@@ -45,6 +49,9 @@ PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVar
 //! record goes before a label of the same name
 idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable> &variables, bool in_query,
                    idx_t &index);
+
+//! The same value, which keeps the query around it from being sent to an attached database
+unique_ptr<ParsedExpression> MakeLocalExpression(unique_ptr<ParsedExpression> expression);
 
 //! Lets DuckDB's binder find the marked variables
 void RegisterPlVariables(ExtensionLoader &loader);
