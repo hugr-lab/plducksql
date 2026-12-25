@@ -2,6 +2,8 @@
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
+#include "duckdb/common/constants.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
@@ -9,6 +11,7 @@
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/lambda_expression.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
@@ -47,6 +50,9 @@ namespace {
 constexpr const char *PREFIX = "0_plducksql:";
 //! .. or this, the length of the label, a colon, the label and the name
 constexpr const char *LABEL_PREFIX = "0_plducksql_label:";
+//! Around each variable in a query. DuckDB sends a whole query to an attached database as text before the names in it
+//! are bound, but not one with a function of a local database. Once bound the call is gone
+constexpr const char *LOCAL_FUNCTION = "plducksql_variable";
 
 using expression_set_t = reference_set_t<const ParsedExpression>;
 
@@ -57,10 +63,11 @@ public:
 	    : statement(statement), variables(variables) {
 	}
 
-	vector<PlUsedVariable> used;
+	PlMarkedStatement result;
 
 public:
 	void Statement(SQLStatement &part) {
+		result.writes = result.writes || part.type != StatementType::SELECT_STATEMENT;
 		switch (part.type) {
 		case StatementType::SELECT_STATEMENT:
 			return Query(*part.Cast<SelectStatement>().node);
@@ -94,6 +101,22 @@ public:
 		case ExpressionClass::SUBQUERY:
 			Query(*expression->Cast<SubqueryExpression>().SubqueryMutable()->node);
 			break;
+		case ExpressionClass::LAMBDA: {
+			auto &lambda = expression->Cast<LambdaExpression>();
+			if (lambda.GetLambdaSyntaxType() != LambdaSyntaxType::LAMBDA_KEYWORD) {
+				// the JSON operator ->
+				break;
+			}
+			// its parameters hide the variables
+			auto outer_count = lambda_parameters.size();
+			string error;
+			for (auto &parameter : lambda.ExtractColumnRefExpressions(error)) {
+				lambda_parameters.push_back(parameter.get().Cast<ColumnRefExpression>().ColumnNames()[0]);
+			}
+			Expression(lambda.RightMutable(), in_query);
+			lambda_parameters.resize(outer_count);
+			return;
+		}
 		default:
 			break;
 		}
@@ -162,6 +185,16 @@ private:
 			if (entry.second->query_node) {
 				Collect(*entry.second->query_node);
 			}
+		}
+		switch (node.type) {
+		case QueryNodeType::SELECT_NODE:
+		case QueryNodeType::SET_OPERATION_NODE:
+		case QueryNodeType::RECURSIVE_CTE_NODE:
+		case QueryNodeType::CTE_NODE:
+			break;
+		default:
+			// INSERT and the like. A kind of node DuckDB adds later counts too
+			result.writes = true;
 		}
 		switch (node.type) {
 		case QueryNodeType::SELECT_NODE: {
@@ -272,6 +305,10 @@ private:
 		if (matched == 0) {
 			return;
 		}
+		if (matched == 1 &&
+		    std::find(lambda_parameters.begin(), lambda_parameters.end(), names[0]) != lambda_parameters.end()) {
+			return;
+		}
 		auto &variable = variables[index];
 		for (auto &visible_alias : visible_aliases) {
 			if (matched == 1 && visible_alias == names[0]) {
@@ -289,6 +326,12 @@ private:
 		expression = in_do_update ? make_uniq<ColumnRefExpression>(parameter, Identifier("alias"))
 		                          : make_uniq<ColumnRefExpression>(parameter);
 		expression->SetQueryLocation(location);
+		vector<unique_ptr<ParsedExpression>> variable_argument;
+		variable_argument.push_back(std::move(expression));
+		expression = make_uniq<FunctionExpression>(
+		    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(LOCAL_FUNCTION)),
+		    std::move(variable_argument));
+		expression->SetQueryLocation(location);
 		for (idx_t i = matched; i < names.size(); i++) {
 			vector<unique_ptr<ParsedExpression>> arguments;
 			arguments.push_back(std::move(expression));
@@ -299,7 +342,7 @@ private:
 		expression->SetAlias(alias);
 		marked++;
 		if (statement.named_param_map.emplace(parameter, statement.named_param_map.size() + 1).second) {
-			used.push_back({parameter, index});
+			result.used.push_back({parameter, index});
 		}
 	}
 
@@ -313,7 +356,16 @@ private:
 	bool in_do_update = false;
 	reference_map_t<const ParsedExpression, vector<Identifier>> select_aliases;
 	vector<Identifier> visible_aliases;
+	vector<Identifier> lambda_parameters;
 };
+
+unique_ptr<Expression> TakeArgument(FunctionBindExpressionInput &input) {
+	return std::move(input.children[0]);
+}
+
+void ReturnArgument(DataChunk &args, ExpressionState &, Vector &result) {
+	result.Reference(args.data[0]);
+}
 
 bool IsVisible(Binder &binder, const Identifier &name) {
 	for (auto &binding : binder.bind_context.GetBindingsList()) {
@@ -345,8 +397,7 @@ GetSQLValueFunctionReturnType BindVariable(PlannerExtensionInput &input, const s
 	} else {
 		return GetSQLValueFunctionReturnType::CONTINUE_BINDING;
 	}
-	auto parameters = input.binder.GetParameters();
-	if (!parameters || !parameters->GetParameterData().count(Identifier(column_name))) {
+	if (!input.binder.GetParameters() || !input.binder.StatementHasParameter(Identifier(column_name))) {
 		throw BinderException("the variable \"%s\" cannot be used here", name);
 	}
 	auto conflict = IsVisible(input.binder, Identifier(first_name));
@@ -380,6 +431,10 @@ idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable
 		if (in_query && !variable.in_query) {
 			continue;
 		}
+		if (variable.name == names[0] && names.size() > 1 && variable.type.id() == LogicalTypeId::SQLNULL) {
+			throw BinderException("the record \"%s\" has no row yet, assign one first: %s := (SELECT ..)",
+			                      names[0].GetIdentifierName(), names[0].GetIdentifierName());
+		}
 		// with more names it is a field, or a column of a table with the name of the variable
 		if (variable.name == names[0] && (names.size() == 1 || variable.type.id() == LogicalTypeId::STRUCT)) {
 			index = i;
@@ -393,8 +448,7 @@ idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable
 	return matched;
 }
 
-vector<PlUsedVariable> MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables,
-                                     bool is_expression) {
+PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression) {
 	VariableMarker marker(statement, variables);
 	if (is_expression) {
 		auto &node = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
@@ -402,10 +456,13 @@ vector<PlUsedVariable> MarkVariables(SQLStatement &statement, const vector<PlQue
 	} else {
 		marker.Statement(statement);
 	}
-	return std::move(marker.used);
+	return std::move(marker.result);
 }
 
 void RegisterPlVariables(ExtensionLoader &loader) {
+	ScalarFunction local(LOCAL_FUNCTION, {LogicalType::ANY}, LogicalType::ANY, ReturnArgument);
+	local.SetBindExpressionCallback(TakeArgument);
+	loader.RegisterFunction(std::move(local));
 	PlannerExtension extension;
 	extension.get_sql_value_function = BindVariable;
 	PlannerExtension::Register(DBConfig::GetConfig(loader.GetDatabaseInstance()), std::move(extension));

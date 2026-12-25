@@ -20,7 +20,8 @@ struct PlPlanNode {
 	//! ASSIGN, LOOP over a query: the variables
 	vector<Identifier> targets;
 	bool by_column = false;
-	//! ASSIGN of a declaration: the type of the variable
+	bool materialize = false;
+	//! ASSIGN of a declaration: the type of the variable, see PlVariable::RECORD
 	optional<LogicalType> declared_type;
 	//! BLOCK in an IF: the last branch, without a condition
 	bool is_else = false;

@@ -43,7 +43,7 @@ struct PlStep {
 	QueryLocation location;
 	//! ASSIGN: the value, of the type of the variable; JUMP_*: the condition; RAISE: the values, as text
 	vector<unique_ptr<Expression>> expressions;
-	//! The same before binding, when it reads or sets a variable of a FOR: its type is known when the query has run
+	//! The same before binding, when it reads or sets a variable of a FOR or a record: the query gives its type
 	vector<unique_ptr<ParsedExpression>> unbound;
 	//! What unbound and the statement can see
 	vector<PlVisibleVariable> visible;
@@ -59,8 +59,12 @@ struct PlStep {
 	vector<idx_t> targets;
 	//! OPEN: a variable for each column, or one for the whole row
 	bool by_column = false;
-	//! OPEN: whether the rows can be read as the loop goes
+	//! ASSIGN, RUN, OPEN, FETCH: the variable is a RECORD, it gets the type of the row
+	bool is_record = false;
+	//! OPEN: it reads nothing but numbers, so no write of the body can disturb it
 	bool is_counter = false;
+	//! OPEN: MATERIALIZE
+	bool materialize = false;
 	//! FETCH, CLOSE: the place of the OPEN
 	idx_t open = 0;
 	//! RUN: whether it sets FOUND and ROW_COUNT, as a statement does and a query inside an expression does not
@@ -72,7 +76,7 @@ struct PlStep {
 struct PlProgram {
 	//! To show the line of an error
 	string body;
-	//! UNKNOWN for a variable of a FOR
+	//! UNKNOWN for a variable of a FOR and for a record
 	vector<LogicalType> slots;
 	vector<PlStep> steps;
 	idx_t found_slot = 0;

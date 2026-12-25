@@ -71,6 +71,7 @@ unique_ptr<PlPlanNode> BuildLoop(PlLoop &loop) {
 	result->expression = std::move(loop.condition);
 	result->targets = loop.targets;
 	result->by_column = loop.by_column;
+	result->materialize = loop.materialize;
 	if (loop.query) {
 		result->children.push_back(BuildRun(std::move(loop.query), loop.location));
 	}
@@ -159,7 +160,7 @@ string PlPlanNode::ToString() const {
 	case PlPlanType::ASSIGN: {
 		auto result = TargetsToString(*this, targets.size() > 1);
 		if (declared_type) {
-			result += " " + declared_type->ToString();
+			result += " " + (declared_type->id() == PlVariable::RECORD ? "RECORD" : declared_type->ToString());
 		}
 		return expression ? result + " := " + expression->ToString() : result;
 	}
@@ -173,7 +174,7 @@ string PlPlanNode::ToString() const {
 		if (expression) {
 			head = "WHILE " + expression->ToString();
 		} else if (!targets.empty()) {
-			head = "FOR " + TargetsToString(*this, by_column);
+			head = "FOR " + TargetsToString(*this, by_column) + (materialize ? " MATERIALIZE" : "");
 		}
 		return result.empty() || head.empty() ? result + head : result + " " + head;
 	}

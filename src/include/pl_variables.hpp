@@ -24,15 +24,21 @@ struct PlUsedVariable {
 	idx_t index;
 };
 
+struct PlMarkedStatement {
+	vector<PlUsedVariable> used;
+	//! Whether it changes something, as WITH x AS (INSERT ..) SELECT does too. What its functions do is not known
+	bool writes = false;
+};
+
 //! Turns the names of variables in a query into parameters of the statement and returns those that are used.
 //! Whether a column has the same name is seen when DuckDB binds the statement: that is an error then.
 //! With is_expression the statement is SELECT <expression>, where the names outside of the inner queries see all
 //! variables
-vector<PlUsedVariable> MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables,
-                                     bool is_expression);
+PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression);
 
 //! Finds the variable that the names of a column, as in label.name.field, mean. Returns how many of them are its name:
-//! 2 with the label, 0 when they are no variable. A field of a record goes before a label of the same name
+//! 2 with the label, 0 when they are no variable. Throws for a field of a record that has no row yet. A field of a
+//! record goes before a label of the same name
 idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable> &variables, bool in_query,
                    idx_t &index);
 

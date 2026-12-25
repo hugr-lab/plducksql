@@ -50,7 +50,12 @@ unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 	auto result = make_uniq<PlBlock>(location);
 	result->label = label;
 	for (auto &variable : variables) {
-		result->variables.push_back({variable.name, variable.location, variable.type, CopyOf(variable.value)});
+		PlVariable copy;
+		copy.name = variable.name;
+		copy.location = variable.location;
+		copy.type = variable.type;
+		copy.value = CopyOf(variable.value);
+		result->variables.push_back(std::move(copy));
 	}
 	result->statements = CopyOf(statements);
 	return result;
@@ -58,7 +63,9 @@ unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 
 void PlBlock::VisitChildren(PlVisitor &visitor) {
 	for (auto &variable : variables) {
-		visitor.VisitType(variable.type);
+		if (!variable.IsRecord()) {
+			visitor.VisitType(variable.type);
+		}
 		VisitOptional(visitor, variable.value);
 	}
 	VisitAll(visitor, statements);
@@ -111,6 +118,7 @@ unique_ptr<PlNode> PlLoop::Copy() const {
 	result->query = CopyOf(query);
 	result->targets = targets;
 	result->by_column = by_column;
+	result->materialize = materialize;
 	result->statements = CopyOf(statements);
 	return std::move(result);
 }
@@ -162,7 +170,7 @@ public:
 			auto &block = node.Cast<PlBlock>();
 			Enter(block.label, false, node.location);
 			for (auto &variable : block.variables) {
-				Declare(variable.name, variable.location);
+				Declare(variable.name, variable.location, variable.IsRecord());
 			}
 			break;
 		}
@@ -170,7 +178,11 @@ public:
 			auto &loop = node.Cast<PlLoop>();
 			Enter(loop.label, true, node.location);
 			for (auto &target : loop.targets) {
-				Declare(target, node.location);
+				if (!loop.by_column && IsRecord(target)) {
+					// the loop fills the one that is declared
+					continue;
+				}
+				Declare(target, node.location, false);
 			}
 			break;
 		}
@@ -209,11 +221,26 @@ private:
 		scopes.push_back({label, is_loop});
 	}
 
-	bool IsVariable(const Identifier &name) const {
-		return std::find(variables.begin(), variables.end(), name) != variables.end();
+	struct Variable {
+		Identifier name;
+		bool is_record;
+	};
+
+	vector<Variable>::const_iterator FindVariable(const Identifier &name) const {
+		return std::find_if(variables.begin(), variables.end(),
+		                    [&](const Variable &variable) { return variable.name == name; });
 	}
 
-	void Declare(const Identifier &name, QueryLocation location) {
+	bool IsVariable(const Identifier &name) const {
+		return FindVariable(name) != variables.end();
+	}
+
+	bool IsRecord(const Identifier &name) const {
+		auto entry = FindVariable(name);
+		return entry != variables.end() && entry->is_record;
+	}
+
+	void Declare(const Identifier &name, QueryLocation location, bool is_record) {
 		if (name == Identifier("found") || name == Identifier("row_count")) {
 			throw BinderException(location, "\"%s\" tells what the last statement did, a variable needs another name",
 			                      name.GetIdentifierName());
@@ -221,7 +248,7 @@ private:
 		if (IsVariable(name)) {
 			throw BinderException(location, "the variable \"%s\" is already declared", name.GetIdentifierName());
 		}
-		variables.push_back(name);
+		variables.push_back({name, is_record});
 	}
 
 	void CheckTargets(const PlAssign &assign) const {
@@ -229,6 +256,10 @@ private:
 			auto &target = assign.targets[i];
 			if (!IsVariable(target)) {
 				throw BinderException(assign.location, "there is no variable \"%s\"", target.GetIdentifierName());
+			}
+			if (assign.targets.size() > 1 && IsRecord(target)) {
+				throw BinderException(assign.location, "the record \"%s\" takes a whole row: %s := (SELECT ..)",
+				                      target.GetIdentifierName(), target.GetIdentifierName());
 			}
 			for (idx_t j = 0; j < i; j++) {
 				if (assign.targets[j] == target) {
@@ -272,7 +303,7 @@ private:
 		}
 	}
 
-	vector<Identifier> variables;
+	vector<Variable> variables;
 	vector<Scope> scopes;
 };
 

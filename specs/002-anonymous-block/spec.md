@@ -39,9 +39,10 @@ END $$;
 | --- | --- |
 | block | `[<<label>>] [DECLARE ..] BEGIN .. END`, nested |
 | variable | `x type [:= value]`; `NULL` without a value; any DuckDB type |
+| record | `r RECORD`: a row whose columns come with each assignment, `r.a` is a field |
 | assignment | `x := expression`, `x := <query>`, `(a, b) := (<query>)`; values are cast to the variables' types |
 | condition | `IF .. THEN .. ELSIF .. ELSE .. END IF`; `NULL` counts as false |
-| loops | `LOOP`, `WHILE`, `FOR x IN <query>`, `FOR (a, b) IN <query>`, labels |
+| loops | `LOOP`, `WHILE`, `FOR x IN [MATERIALIZE] <query>`, `FOR (a, b) IN [MATERIALIZE] <query>`, labels |
 | leaving | `EXIT [label] [WHEN ..]`, `CONTINUE [label] [WHEN ..]`, `RETURN` |
 | SQL | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY`, DDL |
 | state | `FOUND`, `ROW_COUNT` |
@@ -57,9 +58,17 @@ END $$;
 - **The variables of a `FOR`** belong to the loop, with the types of the query. A name that is already visible is an
   error, as in a nested `DECLARE`. The types are known when the query has run, so an expression that uses such a
   variable is checked when control first reaches it, not before the block starts.
-- **The query of a `FOR`** is finished before the body starts, so the body may write to the table it reads. The rows are
-  held within `memory_limit` and spill to disk. Only a `SELECT` from `range` or `generate_series` alone is read as it
-  goes: a list of tables from `duckdb_tables()` must not change under a body that drops them.
+- **The query of a `FOR`** is read as the loop goes, and the loop sees the data as they were when it started. Before the
+  first statement of the body that writes (anything but a `SELECT`, and a `SELECT` with DML in its `WITH`) the rest of
+  the rows is read, whatever table it writes to. They are held within `memory_limit` and spill to disk. `range` and
+  `generate_series` alone never need that. When the transaction reaches a database that is not DuckDB's, all rows are
+  read before the first turn: Postgres allows no second query beside an open one.
+- **`FOR x IN MATERIALIZE <query>`** always reads all rows before the first turn. It is needed when a function called in
+  a `SELECT` of the body changes the tables that the loop reads: DuckDB does not tell that a function writes.
+- **`RECORD`**: `r := (SELECT a, b ..)` gives `r` the columns of the query, one column too, and the next assignment may
+  give it others. No row makes it `NULL`, and so are its fields; before the first assignment a field is an error. A
+  `STRUCT` value or another record can be assigned too. A `FOR` over the name of a declared record fills that one, and
+  it keeps the last row; any other name is a variable of the loop.
 - **Assignment from a query**: one column per variable; the brackets around the query may be left out. No
   row gives `NULL` to all of them, more than one row is an error; who wants the first writes `ORDER BY` and `LIMIT 1`.
   There is no `SELECT INTO`.
@@ -69,18 +78,18 @@ END $$;
   leave them alone. A block starts with false and 0. They are read in assignments, conditions and `RAISE`, not inside a
   query: `row_count` is too common a name of a column. Copy the value to a variable first. PL/pgSQL allows `FOUND` in a
   query: a known difference.
-- **Names**: a variable and a column of the same name in one statement are an error when the statement is bound,
-  columns of outer queries included. As in PL/pgSQL, `t.x` is then the column and `label.x` the variable, with the
-  label of its block or its `FOR`; a table with the name of the label is an error. `ORDER BY x` and `GROUP BY x` always
-  mean a column, `LIMIT x` a variable. A nested `DECLARE` cannot reuse a visible name. The name of a table in the query
-  (`x` in `FROM sales x`) and that of a result in the same `SELECT` (`count(*) AS x .. HAVING x > 3`) conflict too.
-  `x.y` is a field when `x` is a `STRUCT`, and otherwise a column, unless `x` is a label. A view or a macro made in a block
-  does not see variables. `RETURNING` cannot use variables: DuckDB passes no parameters there.
+- **Names**: a variable and a column of the same name in one statement are an error when the statement is bound, columns
+  of outer queries included. As in PL/pgSQL, `t.x` is then the column and `label.x` the variable, with the label of its
+  block or its `FOR`; a table with the name of the label is an error. `ORDER BY x` and `GROUP BY x` always mean a
+  column, `LIMIT x` a variable. A nested `DECLARE` cannot reuse a visible name. The name of a table in the query (`x` in
+  `FROM sales x`) and that of a result in the same `SELECT` (`count(*) AS x .. HAVING x > 3`) conflict too. `x.y` is a
+  field when `x` is a `STRUCT`, and otherwise a column, unless `x` is a label. A view or a macro made in a block does
+  not see variables. `RETURNING` cannot use variables: DuckDB passes no parameters there.
 - **A query inside an expression**, as in `(SELECT ..) + 1` or `IF EXISTS (..)`, is allowed wherever an expression is.
   The whole expression then runs as a query.
 - **Before anything runs**: syntax, unknown and repeated variables, labels, `EXIT` outside a loop, the types of
-  variables, expressions without a query or a variable of a `FOR`. **When control reaches the statement**: the tables,
-  columns and types of a query, as an earlier statement may have created them.
+  variables, expressions without a query, a record or a variable of a `FOR`. **When control reaches the statement**: the
+  tables, columns and types of a query, as an earlier statement may have created them.
 - **`RAISE`**: `%` stands for the next value, `%%` for a percent sign, `NULL` is shown as `<NULL>`. The number of values
   is checked before anything runs. The error is an `Invalid Input Error`.
 
@@ -115,6 +124,9 @@ ended the prototype's process in 1 run of 15, and in none of 15 outside a block.
 - Names become parameters when the plan is compiled, after a walk: `x` in a query is marked, and DuckDB's binder asks
   the extension for the marked names as it does for `current_date`. All names in scope are known there, so the
   conflict is found by DuckDB's own rules.
+- In the query a variable is a node of its own, a call of `plducksql_variable`. DuckDB can send a whole query to an
+  attached database as text before its names are bound; a function of the local database keeps such a query here.
+  Binding replaces the node by the parameter, so a filter with the value can still go to that database.
 - The walk is C++ inside this extension. The contract with other extensions is a spec of its own.
 
 ### The plan and the executor
@@ -147,6 +159,7 @@ One pull request each:
 3. `RUN` in the caller's transaction, assignment from a query, `FOUND` and `ROW_COUNT`, the conflict of names,
    cancellation. **done**
 4. `FOR` over a query. **done**
+5. `FOR` as a stream over any table, `MATERIALIZE`, `RECORD`; variables in queries to attached databases. **done**
 
 Step 1 settled what was not proven, on v2.0.1:
 
@@ -163,6 +176,11 @@ in a block, an `INSERT` of a row 92 and 85, a count over 100,000 rows 118 and 10
 
 Step 4 measured on the same machine: a turn of a `FOR` over `range` costs 0.18 µs, over the rows of a table as records
 1.2 µs. 5,000,000 rows of a table went through a loop under a `memory_limit` of 150 MB.
+
+Step 5, on the same machine: a loop over 20,000,000 rows that leaves at the first one takes 7 ms, 47 ms with
+`MATERIALIZE`; a turn over the rows of a table as records 0.5 µs. Without reading the rest before a write an `UPDATE`
+of the table showed up in later turns, a `DELETE` cut the loop short and an `ALTER TABLE` in the same transaction
+crashed the process. Postgres 17 was tried by hand: reading and writing it in and beside a loop. CI has no Postgres.
 
 ## Enforcement & security
 
@@ -191,8 +209,7 @@ Step 4 measured on the same machine: a turn of a `FOR` over `range` costs 0.18 �
 - **`FOR i IN 1..3`**: DuckDB's lexer reads `1..3` as one number, so it needs a tokenizer of our own; `range`
   does the same.
 - **Checking tables before the start**: it would refuse a block that creates a table and then fills it.
-- **`FOR` as a stream**: faster to the first row, but a body that writes to the same table gives wrong answers. It can
-  come later for bodies proven not to write.
+- **`FOR` as a stream with `MATERIALIZE` as the only guard**: who forgets it gets wrong rows or a crash.
 
 ## Follow-ups
 

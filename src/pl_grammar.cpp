@@ -139,13 +139,16 @@ private:
 		return label.HasResult() ? Name(label.GetResult().Cast<ListParseResult>().GetChild(1)) : Identifier();
 	}
 
-	// PlVariable <- ColId Type PlValue? ';'
+	// PlVariable <- ColId PlType PlValue? ';'
 	PlVariable Variable(ParseResult &parse_result) {
 		auto &list = parse_result.Cast<ListParseResult>();
 		PlVariable result;
 		result.name = Name(list.GetChild(0));
 		result.location = parse_result.GetLocation();
-		result.type = transformer.Transform<LogicalType>(list.GetChild(1));
+		// PlType <- PlRecord / Type
+		auto &type = list.Child<ListParseResult>(1).Child<ChoiceParseResult>(0).GetResult();
+		result.type = StringUtil::CIEquals(type.Name(), "PlRecord") ? LogicalType(PlVariable::RECORD)
+		                                                            : transformer.Transform<LogicalType>(type);
 		auto &value = list.Child<OptionalParseResult>(2);
 		if (value.HasResult()) {
 			// PlValue <- ':=' Expression
@@ -234,11 +237,12 @@ private:
 			result->condition = Expression(list.GetChild(2));
 			body = 4;
 		} else if (!StringUtil::CIEquals(list.Name(), "PlLoop")) {
-			// PlFor <- PlLabel? 'FOR' ColId 'IN' SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'
+			// PlFor <- PlLabel? 'FOR' ColId 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'
 			result->by_column = StringUtil::CIEquals(list.Name(), "PlForRow");
 			result->targets = Names(list.GetChild(2), result->by_column);
-			result->query = Query(list.GetChild(4));
-			body = 6;
+			result->materialize = list.Child<OptionalParseResult>(4).HasResult();
+			result->query = Query(list.GetChild(5));
+			body = 7;
 		}
 		result->statements = Statements(list.GetChild(body));
 		return std::move(result);
@@ -438,7 +442,9 @@ constexpr const char *STATEMENT_RULE =
 constexpr const char *BODY_RULES[] = {
     "PlLabel <- '<<' ColId '>>'",
     "PlDeclare <- 'DECLARE' PlVariable+",
-    "PlVariable <- ColId Type PlValue? ';'",
+    "PlVariable <- ColId PlType PlValue? ';'",
+    "PlType <- PlRecord / Type",
+    "PlRecord <- 'RECORD'",
     "PlValue <- ':=' Expression",
     "PlInnerBlock <- PlBlock ';'",
     "PlTransaction <- PlTransactionWords ';'",
@@ -449,8 +455,10 @@ constexpr const char *BODY_RULES[] = {
     "PlElse <- 'ELSE' PlStatement*",
     "PlLoop <- PlLabel? 'LOOP' PlStatement* 'END' 'LOOP' ';'",
     "PlWhile <- PlLabel? 'WHILE' Expression 'LOOP' PlStatement* 'END' 'LOOP' ';'",
-    "PlFor <- PlLabel? 'FOR' ColId 'IN' SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'",
-    "PlForRow <- PlLabel? 'FOR' Parens(List(ColId)) 'IN' SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'",
+    "PlFor <- PlLabel? 'FOR' ColId 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'",
+    "PlForRow <- PlLabel? 'FOR' Parens(List(ColId)) 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' "
+    "'LOOP' ';'",
+    "PlMaterialize <- 'MATERIALIZE'",
     "PlExit <- 'EXIT' ColId? PlWhen? ';'",
     "PlContinue <- 'CONTINUE' ColId? PlWhen? ';'",
     "PlWhen <- 'WHEN' Expression",
