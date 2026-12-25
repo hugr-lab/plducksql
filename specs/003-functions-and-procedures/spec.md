@@ -1,0 +1,165 @@
+# Spec 003: functions and procedures
+
+- **Status**: draft
+- **Date**: 2026-12-25
+- **Author**: Vladimir Gribanov
+
+## Summary
+
+`CREATE FUNCTION` and `CREATE PROCEDURE` store a body of the language ([spec 001](../001-procedural-language/spec.md))
+under a name. A function is called in a query and works on a batch of rows at once, its queries included. A procedure is
+called with `CALL`, may write, and returns rows, `OUT` parameters or nothing.
+
+## Problem
+
+An anonymous block ([spec 002](../002-anonymous-block/spec.md)) has no name, no parameters and no result. A macro has
+all
+three, but holds one query: logic with branches and loops becomes a recursive CTE that few can read. And a client that
+calls such logic for each row pays for a query each time.
+
+```sql
+CREATE FUNCTION path_cost(node BIGINT) RETURNS BIGINT AS $$
+DECLARE
+  cost BIGINT := 0;
+  p    BIGINT := node;
+BEGIN
+  LOOP
+    p := SELECT parent FROM tree WHERE id = p;
+    EXIT WHEN p IS NULL;
+    cost := cost + p;
+  END LOOP;
+  RETURN cost;
+END $$;
+
+SELECT id, path_cost(id) FROM tree;
+```
+
+## Design
+
+### What is in
+
+| Part | Forms |
+| --- | --- |
+| scalar function | `CREATE [OR REPLACE] FUNCTION f(a type [DEFAULT value], ..) RETURNS type [IMMUTABLE \| STABLE \| VOLATILE] AS $$ .. $$` |
+| table function | the same with `RETURNS TABLE (a type, ..)` |
+| procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] AS $$ .. $$` |
+| call | `f(x)` in an expression, `FROM f(x)` and `FROM t, f(t.x)`, `CALL p(..)`; arguments by place or by name |
+| call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter |
+| result | `RETURN value;` in a function, `RETURN QUERY <query>;` and `RETURN NEXT value, ..;` for rows, `RETURN n;` in a procedure |
+| removal | `DROP FUNCTION [IF EXISTS] f`, `DROP PROCEDURE [IF EXISTS] p` |
+
+The body is that of a block, with all its statements and rules. The rules of spec 001 for objects, `OUT`, defaults,
+names and volatility hold here and are not repeated.
+
+### Rules
+
+- **A function only reads.** DML, DDL, `COPY` and `CALL` in its body are an error of `CREATE`.
+- **A function that ends without `RETURN`** is an error of the call, as in PL/pgSQL. A table function simply ends.
+- **Parameters** are variables of the body; `f.x` names one when a column has the same name. A new value may be assigned
+  to an `IN` parameter; the caller does not see it.
+- **`RETURNS` is required** in `CREATE FUNCTION`. Without it DuckDB takes the statement for a macro whose result is the
+  text of the body.
+- **`CREATE` checks** the syntax, names, types and refused statements. Tables are looked up when the step runs, so a
+  function may be made before its table.
+- **A procedure is not called in `FROM`**, and a function not with `CALL`. The error names the right form.
+
+### A function runs on a batch
+
+DuckDB hands a function up to 2048 calls at once. They go through the body together:
+
+- An expression is computed for all rows that are at the step. `IF` and loops split and merge lists of rows. The
+  executor of spec 002 does this already.
+- **A query runs once for these rows, not once for each.** `x := <query>` becomes
+
+  ```sql
+  SELECT batch.row, q.* FROM batch LEFT JOIN LATERAL (SELECT true AS hit, * FROM (<query>)) q ON true
+  ```
+
+  where `batch` holds the variables the query uses. DuckDB removes the correlation. A row without a hit gets `NULL`, a
+  second hit is the error of an assignment, and the number of hits gives `FOUND` and `ROW_COUNT`.
+- **Row by row** is the other path, with the same answer. It is taken for a batch of one, for a query DuckDB cannot
+  decorrelate, such as `LIMIT x` with a variable, and for a query with a volatile function: a query without variables
+  would give `random()` once for the whole batch.
+- The order in which calls reach a step is not defined. Nothing depends on it, as a function does not write.
+- An error in one call ends the query, as in any function of DuckDB.
+
+Measured with a probe on v2.0.1, one thread, Apple M4 Max; the sums agreed. "By hand" is one SQL statement for all
+calls:
+
+| Body | Calls | Row by row | Batch | By hand |
+| --- | --- | --- | --- | --- |
+| two queries, `IF`, `WHILE` | 2048 | 306 ms | 7.5 ms | 7.1 ms |
+| the walk up a tree above | 2048 | 1140 ms | 3.4 ms | 1.9 ms |
+| two queries, `IF`, `WHILE` | 98,304 | - | 310 ms | 92 ms |
+| the walk up a tree | 98,304 | - | 174 ms | 15 ms |
+
+20 of 22 bodies gave the same answer or the same error on both paths. The two others are `LIMIT x` and `OFFSET x`;
+`random()` differed in a check of its own. The probe did not look at conflicts of names in a batch.
+
+What remains against SQL by hand is the query repeated for every 2048 calls. Larger batches are not in this spec.
+
+### A function of a single `RETURN`
+
+It is stored as a plain macro and never reaches the executor, unless it is `VOLATILE`; spec 001 has the rule and its
+price.
+
+### A procedure
+
+- One call is a batch of one. Its statements run as those of a block, in the caller's transaction.
+- `CALL` gives the rows of the procedure, or one row of its `OUT` and `INOUT` parameters, or no rows.
+- In a body the values of `OUT` parameters reach the variables when the procedure returns. After an error the variables
+  are unchanged. A variable cannot stand in two `OUT` places.
+- A called procedure runs in the same executor, with a frame of its own on a stack in memory, not on the thread's stack.
+  Its depth is limited to 10,000; more is an error.
+
+### Storage
+
+- The object is a DuckDB macro whose body calls a function of this extension with the text and its header: kind,
+  parameters, result, volatility, the author's search path. It lives where macros do, in a database file or DuckLake,
+  and
+  follows transactions and `EXPORT`.
+- Names in the body are looked up on the author's search path, past the caller's temporary objects.
+- One name is one object across functions and procedures, checked at `CREATE`.
+- `plducksql_functions()` lists the objects with kind, parameters, result and the source text: `duckdb_functions()`
+  shows
+  them as macros without types.
+- The compiled code is kept per connection and compiled again when the text or the settings it depends on change.
+
+### Steps
+
+One pull request each:
+
+1. `CREATE`, `DROP` and storage; the scalar function, row by row for queries; the inlined function.
+2. Queries on a batch, with the two paths compared by every test of functions.
+3. `CREATE PROCEDURE`, `CALL` from outside and in a body, `OUT` and `INOUT`, defaults, the return code.
+4. The table function; rows from a procedure.
+5. `ANY` and `VARIADIC`.
+
+## Enforcement & security
+
+- On stock DuckDB whoever may call a macro may call a function or procedure. The body runs with the names of its author;
+  there are no users to give it other rights.
+- The caller cannot change what a name in the body means by a temporary table or a search path.
+- The extension's function behind the macro checks the header and refuses any other text.
+- A database with such objects opens without the extension; calling one is then an error, not another result.
+
+## Testing
+
+- sqllogictests per row of the tables and per rule, each function called for one row, for many and with `NULL`.
+- Every test of a function with a query runs on both paths, and the answers are compared.
+- C++ tests: recursion to the limit, cancellation in a batch, parallel calls with errors; AddressSanitizer and
+  ThreadSanitizer.
+- Restart of a database file, `EXPORT` and `IMPORT`, DuckLake.
+- Measured: a call for one row and for a million, against a macro and against SQL by hand.
+
+## Alternatives considered
+
+- **The whole function as one `SELECT`**: loops become recursive CTEs and branches a `UNION`. It is the fastest where it
+  is possible, and not every body can be written so. It belongs to an optimizer over the procedure plan.
+- **A row at a time only**: 41 and 333 times slower in the measurements above.
+- **A catalog entry of our own**: DuckDB's list of kinds is closed to extensions.
+
+## Follow-ups
+
+Turns of a loop on a batch, and other rules that rewrite the procedure plan; larger batches; `EXCEPTION` and
+transactions; `SHARED` variables for recursion; code shared between connections; the contract with a platform.
