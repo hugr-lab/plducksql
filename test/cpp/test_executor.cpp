@@ -1,10 +1,13 @@
 // The executor on many rows at once, as functions will run it, and its cancellation
+#include "pl_connection.hpp"
 #include "pl_executor.hpp"
 #include "pl_grammar.hpp"
 #include "plducksql_extension.hpp"
 #include "test.hpp"
 
 #include "core_functions_extension.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/parser.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -52,13 +55,13 @@ END)";
 		Check(different == 0, to_string(count) + " rows at once differ from the same rows one by one in " +
 		                          to_string(different) + " values");
 	}
-	// by hand, so that both ways are not wrong together
+	// the parameter, FOUND and ROW_COUNT, then the variables. By hand, so that both ways are not wrong together
 	PlExecutor executor(*con.context, *program, 2);
 	executor.frame.data[0].SetValue(0, Value::INTEGER(2));
 	executor.frame.data[0].SetValue(1, Value::INTEGER(11));
 	executor.Run();
-	CheckEqual(executor.frame.GetValue(4, 0).ToString(), "2|2|2 padding that does not fit inline |4", "row of 2");
-	CheckEqual(executor.frame.GetValue(4, 1).ToString(), "NULL", "row of 11");
+	CheckEqual(executor.frame.GetValue(6, 0).ToString(), "2|2|2 padding that does not fit inline |4", "row of 2");
+	CheckEqual(executor.frame.GetValue(6, 1).ToString(), "NULL", "row of 11");
 	con.Rollback();
 }
 
@@ -81,12 +84,132 @@ static void TestErrorOfOneRow(Connection &con) {
 	con.Rollback();
 }
 
-//! A loop without queries hears the cancellation, and the connection lives on
-static void TestCancel(Connection &con) {
+//! A query runs once for each row that gets to it, with the variables of that row
+static void TestQueryOfManyRows(Connection &con) {
+	con.BeginTransaction();
+	const string body = R"(DECLARE s VARCHAR; seen BIGINT; BEGIN
+  IF n % 3 = 0 THEN RETURN; END IF;
+  s := SELECT string_agg(i, '') FROM range(n) r(i);
+  SELECT * FROM range(n); seen := row_count;
+END)";
+	auto program = Compile(con, body, {{Identifier("n"), LogicalType::INTEGER}});
+	auto executor = make_uniq<PlExecutor>(*con.context, *program, 7);
+	for (idx_t row = 0; row < 7; row++) {
+		executor->frame.data[0].SetValue(row, Value::INTEGER(NumericCast<int32_t>(row)));
+	}
+	executor->Run();
+	string result;
+	for (idx_t row = 0; row < 7; row++) {
+		result += executor->frame.GetValue(3, row).ToString() + ":" + executor->frame.GetValue(4, row).ToString() + " ";
+	}
+	CheckEqual(result, "NULL:NULL 0:1 01:2 NULL:NULL 0123:4 01234:5 NULL:NULL ", "a query for each row");
+	executor.reset();
+	con.Rollback();
+}
+
+//! Replaces every query a block holds, those inside of expressions too
+class ReplaceQueries : public PlVisitor {
+public:
+	explicit ReplaceQueries(ClientContext &context) : context(context) {
+	}
+	void VisitStatement(unique_ptr<SQLStatement> &statement) override {
+		Parser parser(context);
+		parser.ParseQuery("SELECT 7");
+		statement = std::move(parser.statements[0]);
+	}
+	void VisitExpression(unique_ptr<ParsedExpression> &expression) override {
+		if (expression->HasSubquery()) {
+			expression = ConstantExpression::Boolean(false);
+		}
+	}
+
+	ClientContext &context;
+};
+
+//! What a platform puts in place of a query is what runs: no original is taken from anywhere else
+static void TestReplacedQueries(Connection &con) {
+	con.BeginTransaction();
+	const string body = R"(DECLARE a INT; b INT; c BOOLEAN := (SELECT error('c')); BEGIN
+  a := SELECT error('a');
+  (b) := (SELECT error('b'));
+  SELECT error('select');
+  INSERT INTO missing VALUES (1);
+  CREATE TABLE made (i INT);
+  IF (SELECT error('if')) THEN a := 0; ELSIF EXISTS (SELECT error('elsif')) THEN a := 1; END IF;
+  WHILE (SELECT error('while')) LOOP a := 2; END LOOP;
+  LOOP EXIT WHEN NOT coalesce(c, false); END LOOP;
+END)";
+	auto block = ParsePlBlock(*con.context, body);
+	ReplaceQueries replace(*con.context);
+	replace.VisitNode(*block);
+	auto program = CompilePlPlan(*con.context, BuildPlPlan(std::move(block)), body);
+	auto executor = make_uniq<PlExecutor>(*con.context, *program, 1);
+	executor->Run();
+	CheckEqual(executor->frame.GetValue(2, 0).ToString() + executor->frame.GetValue(3, 0).ToString(), "77",
+	           "the variables after replaced queries");
+	executor.reset();
+	Check(con.Query("FROM made")->HasError(), "an original statement ran");
+	con.Rollback();
+}
+
+static string FirstValue(unique_ptr<QueryResult> result) {
+	if (result->HasError()) {
+		return result->GetError();
+	}
+	auto chunk = result->Fetch();
+	return chunk ? chunk->GetValue(0, 0).ToString() : "no rows";
+}
+
+//! Blocks that fail beside a big join of another connection, and one that is always right
+static void TestFailingBlocks(DuckDB &db) {
+	std::atomic<bool> done {false};
+	std::atomic<idx_t> wrong {0};
+	std::thread join([&]() {
+		Connection con(db);
+		while (!done) {
+			wrong += FirstValue(con.Query("SELECT count(*) FROM range(300000) a(i) JOIN range(300000) b(j) "
+			                              "ON i = j")) != "300000";
+		}
+	});
+	vector<std::thread> blocks;
+	for (idx_t t = 0; t < 3; t++) {
+		blocks.emplace_back([&, t]() {
+			Connection con(db);
+			con.Query("CREATE TEMP TABLE own(i BIGINT)");
+			for (idx_t i = 0; i < 700; i++) {
+				auto failed = con.Query("DO $$ DECLARE n BIGINT; BEGIN INSERT INTO own FROM range(10); "
+				                        "n := SELECT count(*) FROM own a JOIN own b ON a.i = b.i; "
+				                        "SELECT error('stop ' || n) FROM own; END $$");
+				wrong += !failed->HasError() || !StringUtil::Contains(failed->GetError(), "stop 10");
+			}
+			wrong += FirstValue(con.Query("SELECT count(*) FROM own")) != "0";
+		});
+	}
+	for (auto &thread : blocks) {
+		thread.join();
+	}
+	done = true;
+	join.join();
+	Check(wrong == 0, "failing blocks beside a join: " + to_string(wrong.load()) + " wrong answers");
+}
+
+static void TestSource() {
+	CheckDuckDBSource(DuckDB::SourceID());
+	string error;
+	try {
+		CheckDuckDBSource("0123456789");
+	} catch (std::exception &ex) {
+		error = ex.what();
+	}
+	Check(StringUtil::Contains(error, "DO is switched off"), "another DuckDB: " + error);
+}
+
+//! A block hears the cancellation, in a loop and in a query, and the connection lives on
+static void TestCancel(Connection &con, const string &block) {
 	std::atomic<bool> done {false};
 	string error;
 	std::thread runner([&]() {
-		auto result = con.Query("DO $$ DECLARE i BIGINT := 0; BEGIN LOOP i := i + 1; END LOOP; END $$");
+		auto result = con.Query(block);
 		error = result->HasError() ? result->GetError() : "no error";
 		done = true;
 	});
@@ -97,7 +220,7 @@ static void TestCancel(Connection &con) {
 	}
 	if (!done) {
 		// the thread cannot be joined
-		std::cerr << "FAILED: a loop does not hear the cancellation\n";
+		std::cerr << "FAILED: not cancelled: " << block << "\n";
 		std::exit(1);
 	}
 	runner.join();
@@ -112,5 +235,11 @@ void TestExecutor() {
 	Connection con(db);
 	TestManyRows(con);
 	TestErrorOfOneRow(con);
-	TestCancel(con);
+	TestQueryOfManyRows(con);
+	TestReplacedQueries(con);
+	TestSource();
+	TestCancel(con, "DO $$ DECLARE i BIGINT := 0; BEGIN LOOP i := i + 1; END LOOP; END $$");
+	TestCancel(con, "DO $$ BEGIN SELECT sum(sin(i)) FROM range(100000000000) r(i); END $$");
+	TestCancel(con, "DO $$ DECLARE n INT; BEGIN LOOP n := SELECT 1; END LOOP; END $$");
+	TestFailingBlocks(db);
 }

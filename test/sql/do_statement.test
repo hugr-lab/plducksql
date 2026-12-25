@@ -15,9 +15,9 @@ DO 'BEGIN RAISE EXCEPTION ''x''; END;';
 Invalid Input Error: x
 
 statement error
-DO $tag$ BEGIN SELECT $$x$$; END $tag$;
+DO $tag$ DECLARE s VARCHAR; BEGIN s := SELECT $$x$$; RAISE EXCEPTION '%', s; END $tag$;
 ----
-a query in a block is not implemented yet
+Invalid Input Error: x
 
 statement error
 DO e'BEGIN END';

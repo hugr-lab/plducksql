@@ -10,7 +10,12 @@ class ClientContext;
 
 namespace plducksql {
 
-enum class PlStepType : uint8_t { ASSIGN, JUMP, JUMP_WHEN, JUMP_UNLESS, RAISE };
+enum class PlStepType : uint8_t { ASSIGN, RUN, JUMP, JUMP_WHEN, JUMP_UNLESS, RAISE };
+
+struct PlQueryParameter {
+	Identifier name;
+	idx_t slot;
+};
 
 //! What the executor does at one place of a block
 struct PlStep {
@@ -28,6 +33,13 @@ struct PlStep {
 	idx_t target = 0;
 	//! RAISE: the text around the values
 	vector<string> format;
+	//! RUN: the statement and the variables it reads
+	unique_ptr<SQLStatement> statement;
+	vector<PlQueryParameter> parameters;
+	//! RUN: the variables that take the only row. Without them the rows are dropped
+	vector<idx_t> targets;
+	//! RUN: whether it sets FOUND and ROW_COUNT, as a statement does and a query inside an expression does not
+	bool sets_state = false;
 };
 
 //! The plan of a block laid out flat: nested nodes became jumps, names became slots of the frame.
@@ -37,6 +49,8 @@ struct PlProgram {
 	string body;
 	vector<LogicalType> slots;
 	vector<PlStep> steps;
+	idx_t found_slot = 0;
+	idx_t row_count_slot = 0;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;
 };

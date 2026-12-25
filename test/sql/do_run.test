@@ -232,26 +232,6 @@ endloop
 # --- not yet -----------------------------------------------------------------------------------------
 
 statement error
-DO $$ BEGIN SELECT 1; END $$;
-----
-<REGEX>:.*Not implemented Error.*a query in a block.*
-
-statement error
-DO $$ DECLARE a INT; BEGIN a := SELECT 1; END $$;
-----
-assignment from a query is not implemented yet
-
-statement error
-DO $$ DECLARE a INT; BEGIN a := (SELECT 1) + 1; END $$;
-----
-a query inside an expression is not implemented yet
-
-statement error
 DO $$ BEGIN FOR i IN FROM range(3) LOOP END LOOP; END $$;
 ----
 FOR is not implemented yet
-
-statement error
-DO $$ BEGIN IF found THEN END IF; END $$;
-----
-FOUND and ROW_COUNT are not implemented yet

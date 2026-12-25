@@ -36,7 +36,8 @@ build/release/extension/plducksql/plducksql_cpp_test    # what SQL cannot reach:
 scripts/ci/smoke_load.sh                    # the loadable, out of tree
 find src test/cpp \( -name '*.cpp' -o -name '*.hpp' \) | xargs clang-format -i   # pin: clang_format==11.0.1 (pip)
 make format-check                           # duckdb's format.py over src + test
-make tidy-check                             # clang-tidy over src; what the distribution's code-quality job runs
+make tidy-check                             # finds no files: its pattern wants folders below src, in CI too. After it:
+clang-tidy -p build/tidy --quiet --config-file=duckdb/.clang-tidy --header-filter="$PWD/src/" src/*.cpp
 ```
 
 **Test rules**: a `.test` file's `# group:` equals its directory name (`[sql]`). `require <ext>` resolves only statically

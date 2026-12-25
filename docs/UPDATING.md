@@ -11,6 +11,9 @@ as follows:
   - `duckdb_version` in both jobs of `distribution.yml` and in `release.yml` should be set to the tag
   - the reusable workflows (`_extension_distribution.yml`, `_extension_code_quality.yml`) and `ci_tools_version` in
     both files should be set to the extension-ci-tools branch above
+- `src/pl_connection.cpp` uses a private field of DuckDB and names the commit it was checked with: read
+  `TransactionContext` and `ClientContext` of the new version, run the tests with the sanitizers, then change
+  `CHECKED_SOURCE_ID`. Until then `DO` is an error
 - Update the pin table in `CLAUDE.md` in the same commit: everything moves together.
 
 # API changes

@@ -93,7 +93,7 @@ jobs:
       - name: Unit suites
         run: |
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 4 370
+          scripts/ci/assert_ran.sh suite.log 5 610
 
       - name: C++ tests
         run: build/release/extension/plducksql/plducksql_cpp_test
@@ -152,7 +152,7 @@ jobs:
       - name: Unit suites
         run: |
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 4 370
+          scripts/ci/assert_ran.sh suite.log 5 610
 
       - name: C++ tests
         run: build/release/extension/plducksql/plducksql_cpp_test

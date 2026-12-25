@@ -1,5 +1,6 @@
 #pragma once
 
+#include "pl_connection.hpp"
 #include "pl_program.hpp"
 
 #include "duckdb/common/types/data_chunk.hpp"
@@ -9,6 +10,7 @@ namespace plducksql {
 
 //! Runs a program for up to a vector of rows at once: each row has variables and a place of its own, and the rows that
 //! are at the same step take it together. A block is one row
+//! Lives inside one transaction
 class PlExecutor {
 public:
 	PlExecutor(ClientContext &context, const PlProgram &program, idx_t count);
@@ -32,6 +34,14 @@ private:
 	//! The variables of the taken rows
 	DataChunk &GetInput();
 	void Assign(const PlStep &step);
+	//! Sets the variable of the taken rows
+	void Store(idx_t slot, Vector &value);
+	//! The taken rows go on to the next step
+	void Advance();
+	//! Runs the query of the step for each of the taken rows
+	void RunQuery(const PlStep &step);
+	//! Runs it for one row: the values of the targets go to the result. Returns ROW_COUNT, nothing for DDL
+	optional_idx RunQueryForRow(const PlStep &step, idx_t row, DataChunk &result, idx_t position);
 	void Jump(const PlStep &step);
 	[[noreturn]] void Raise(const PlStep &step);
 
@@ -48,6 +58,8 @@ private:
 	vector<unique_ptr<StepState>> states;
 	DataChunk slice;
 	SelectionVector true_rows;
+	//! Made by the first query
+	unique_ptr<PlConnection> connection;
 };
 
 } // namespace plducksql

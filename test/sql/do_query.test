@@ -1,0 +1,422 @@
+# name: test/sql/do_query.test
+# description: spec 002, step 3 - queries in a block: assignment, FOUND, ROW_COUNT, names, the caller's transaction
+# group: [sql]
+
+require plducksql
+
+statement ok
+SET memory_limit = '4GB';
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads};
+
+statement ok
+CREATE OR REPLACE TABLE log(id INT, m VARCHAR);
+
+statement ok
+CREATE OR REPLACE TABLE t(id INT PRIMARY KEY, a INT, s VARCHAR);
+
+statement ok
+INSERT INTO t SELECT i, i % 3, 'v' || i FROM range(10) r(i);
+
+# --- assignment --------------------------------------------------------------------------------------
+
+statement ok
+DO $$
+DECLARE n BIGINT; x INT; y VARCHAR; f VARCHAR; r STRUCT(p INT, q STRUCT(z VARCHAR)); l INT[];
+BEGIN
+  n := SELECT count(*) FROM t WHERE a = 1;
+  INSERT INTO log VALUES (1, 'one ' || n);
+  (x, y) := (SELECT '5', 6);
+  INSERT INTO log VALUES (2, 'two ' || (x + 1) || y);
+  (x, y) := SELECT id, s FROM t WHERE false;
+  f := (x IS NULL AND y IS NULL) || found || row_count;
+  INSERT INTO log VALUES (3, 'none ' || f);
+  r := SELECT {'p': 4, 'q': {'z': 'deep'}};
+  INSERT INTO log SELECT 4, r.q.z || r.p;
+  l := SELECT list(id ORDER BY id) FROM t WHERE id < 3;
+  INSERT INTO log VALUES (5, l::VARCHAR || l[2]);
+END $$;
+
+query IT
+FROM log ORDER BY id;
+----
+1	one 3
+2	two 66
+3	none truefalse0
+4	deep4
+5	[0, 1, 2]1
+
+statement error
+DO $$ DECLARE x INT; BEGIN x := SELECT id FROM t; END $$;
+----
+<REGEX>:.*Invalid Input Error.*more than one row for the variables.*LINE 1.*
+
+# it stops at the second row
+statement error
+DO $$ DECLARE x BIGINT; BEGIN x := FROM range(1000000000000000); END $$;
+----
+more than one row for the variables
+
+statement error
+DO $$ DECLARE x INT; BEGIN x := SELECT 1, 2; END $$;
+----
+the query gives 2 columns for 1 variables
+
+statement error
+DO $$ DECLARE x INT; BEGIN x := SELECT 'abc'; END $$;
+----
+Conversion Error: Could not convert string 'abc' to INT32
+
+# --- a query inside an expression --------------------------------------------------------------------
+
+statement error
+DO $$
+DECLARE x INT := (SELECT 1) + 1;
+BEGIN
+  WHILE x < (SELECT 5) LOOP x := x + (SELECT 1); CONTINUE WHEN x = (SELECT 3); END LOOP;
+  IF x = (SELECT 1) THEN RAISE EXCEPTION 'one';
+  ELSIF EXISTS (SELECT 1 WHERE x = 5) AND NOT found THEN RAISE EXCEPTION 'x % %', (SELECT x), row_count;
+  END IF;
+END $$;
+----
+Invalid Input Error: x 5 0
+
+# --- FOUND and ROW_COUNT -----------------------------------------------------------------------------
+
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$
+DECLARE n INT := 100;
+BEGIN
+  INSERT INTO log VALUES (1, 'start ' || n);
+  n := row_count; IF found THEN INSERT INTO log VALUES (2, 'insert ' || n); END IF;
+  DELETE FROM t WHERE id = n + 1000;
+  n := row_count; IF NOT found THEN INSERT INTO log VALUES (3, 'delete ' || n); END IF;
+  UPDATE t SET a = 7 WHERE id < 4;
+  n := row_count; INSERT INTO log VALUES (4, 'update ' || n);
+  UPDATE t SET a = 1 WHERE id < 3 RETURNING *;
+  n := row_count; INSERT INTO log VALUES (5, 'returning ' || n);
+  SELECT * FROM range(5000);
+  n := row_count; INSERT INTO log VALUES (6, 'select ' || n);
+  CREATE TEMP TABLE IF NOT EXISTS other(i INT);
+  n := row_count; INSERT INTO log VALUES (7, 'ddl leaves it ' || n);
+  n := (SELECT count(*) FROM t) + 0; n := row_count;
+  INSERT INTO log VALUES (8, 'an expression leaves it ' || n);
+  MERGE INTO t USING (SELECT 2 AS k UNION ALL SELECT 500) q ON t.id = k
+    WHEN MATCHED THEN UPDATE SET a = n WHEN NOT MATCHED THEN INSERT VALUES (k, n, 'm');
+  n := row_count; INSERT INTO log VALUES (9, 'merge ' || n);
+END $$;
+
+query IT
+FROM log ORDER BY id;
+----
+1	start 100
+2	insert 1
+3	delete 0
+4	update 4
+5	returning 3
+6	select 5000
+7	ddl leaves it 1
+8	an expression leaves it 1
+9	merge 2
+
+# not inside a query
+statement error
+DO $$ BEGIN SELECT found; END $$;
+----
+Referenced column "found" was not found
+
+statement error
+DO $$ BEGIN found := true; END $$;
+----
+there is no variable "found"
+
+# --- names -------------------------------------------------------------------------------------------
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT a FROM t; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN DELETE FROM t WHERE a = a; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN UPDATE t SET a = a; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT (SELECT a) FROM t; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT * FROM t WHERE EXISTS (SELECT 1 WHERE id = a); END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT * FROM t, LATERAL (SELECT a + 1); END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT max(id) FROM t HAVING a > 1; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT id FROM t ORDER BY a + 1; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT id FROM t LIMIT 1 OFFSET (SELECT max(a) FROM t); END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN INSERT INTO log SELECT id, a FROM t; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN SELECT a FROM range(3) a(i); END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN WITH q AS (SELECT a FROM t) SELECT 1 FROM q; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN INSERT INTO t VALUES (1, 1, '') ON CONFLICT (id) DO UPDATE SET a = a + 1; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE a INT := 1; BEGIN MERGE INTO t USING (SELECT 1 AS k) q ON t.id = k WHEN MATCHED THEN UPDATE SET s = a; END $$;
+----
+"a" is both a variable and a column or a table of the query
+
+statement error
+DO $$ DECLARE n INT := 1; BEGIN SELECT a, count(*) AS n FROM t GROUP BY a HAVING n > 3; END $$;
+----
+"n" is both a variable and a result of the SELECT
+
+statement error
+DO $$ DECLARE n INT := 1; BEGIN SELECT a AS n, n + 1 FROM t; END $$;
+----
+"n" is both a variable and a result of the SELECT
+
+statement error
+DO $$ DECLARE n INT := 1; BEGIN SELECT a AS n FROM t WHERE n = 1; END $$;
+----
+"n" is both a variable and a result of the SELECT
+
+statement error
+DO $$ DECLARE n INT := 1; BEGIN SELECT a AS n FROM t ORDER BY n + 1; END $$;
+----
+"n" is both a variable and a result of the SELECT
+
+# the column with its table, ORDER BY and GROUP BY, LIMIT, the arguments of a function, a lambda, the names of results
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$
+DECLARE a INT := 1; n INT := 2; m INT; path VARCHAR := '{TEST_DIR}/plducksql_{threads}.csv'; e DECIMAL(9,2) := 1.5;
+BEGIN
+  m := SELECT count(*) FROM t WHERE t.a = 1;
+  INSERT INTO log VALUES (1, m);
+  m := SELECT t.a FROM t WHERE t.a > n GROUP BY a ORDER BY a DESC LIMIT a;
+  INSERT INTO log VALUES (2, m);
+  m := SELECT count(*) FROM (SELECT t.id FROM t LIMIT n OFFSET n);
+  INSERT INTO log VALUES (3, m);
+  m := SELECT sum(i) FROM range(n + 2) r(i);
+  INSERT INTO log VALUES (4, m);
+  INSERT INTO log SELECT 5, list_transform([1, 2], lambda n: n * 10)::VARCHAR || list_transform([1, 2], lambda q: q + n)::VARCHAR;
+  COPY (SELECT n AS c FROM range(3)) TO (path);
+  m := row_count;
+  INSERT INTO log SELECT 6, m || ' ' || sum(c) FROM read_csv(path);
+  INSERT INTO t VALUES (1, 0, '') ON CONFLICT (id) DO UPDATE SET a = n + 70;
+  m := SELECT t.a FROM t WHERE id = 1;
+  INSERT INTO log VALUES (7, m);
+  m := WITH RECURSIVE r AS (SELECT n AS i UNION ALL SELECT i + n FROM r WHERE i < 10) SELECT count(*) FROM r;
+  INSERT INTO log VALUES (8, m);
+  m := SELECT count(*) FROM t n WHERE n.id > 100;
+  INSERT INTO log VALUES (9, m);
+  CREATE OR REPLACE TABLE made AS SELECT n, n + 1, m AS other, e;
+END $$;
+
+query IT
+FROM log ORDER BY id;
+----
+1	6
+2	7
+3	2
+4	6
+5	[10, 20][3, 4]
+6	3 6
+7	72
+8	5
+9	1
+
+query TT
+SELECT column_name, column_type FROM (DESCRIBE made);
+----
+n	INTEGER
+(n + 1)	INTEGER
+other	INTEGER
+e	DECIMAL(9,2)
+
+# what would outlive the variable, and where DuckDB passes no parameters
+statement error
+DO $$ DECLARE v INT := 1; BEGIN CREATE VIEW w AS SELECT v; END $$;
+----
+Referenced column "v" was not found
+
+statement error
+DO $$ DECLARE v INT := 1; BEGIN INSERT INTO log VALUES (1, '') RETURNING v; END $$;
+----
+the variable "v" cannot be used here
+
+# --- when things are checked -------------------------------------------------------------------------
+
+statement ok
+DO $$ BEGIN CREATE OR REPLACE TABLE fresh(i INT); INSERT INTO fresh VALUES (1); ALTER TABLE fresh ADD COLUMN j INT DEFAULT 5; UPDATE fresh SET j = j + 1; END $$;
+
+query II
+FROM fresh;
+----
+1	6
+
+statement error
+DO $$ BEGIN
+  INSERT INTO log VALUES (100, 'gone');
+  SELECT nope FROM fresh;
+END $$;
+----
+<REGEX>:.*Binder Error.*Referenced column "nope" not found.*LINE 3:   SELECT nope FROM fresh.*
+
+# --- the transaction ---------------------------------------------------------------------------------
+
+# nothing of a failed block stays
+query I
+SELECT count(*) FROM log WHERE id = 100;
+----
+0
+
+statement ok
+BEGIN;
+
+statement ok
+CREATE TEMP TABLE mine AS SELECT 1 AS i;
+
+statement ok
+DO $$ BEGIN INSERT INTO mine VALUES (2); INSERT INTO log VALUES (200, ''); CREATE TEMP TABLE mine2 AS FROM mine; END $$;
+
+query II
+SELECT (SELECT count(*) FROM mine2), (SELECT count(*) FROM log WHERE id = 200);
+----
+2	1
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT (SELECT count(*) FROM log WHERE id = 200) + (SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'mine%');
+----
+0
+
+statement ok
+BEGIN;
+
+statement error
+DO $$ BEGIN SELECT error('boom'); END $$;
+----
+Invalid Input Error: boom
+
+statement error
+SELECT 1;
+----
+Current transaction is aborted
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN READ ONLY;
+
+statement error
+DO $$ BEGIN INSERT INTO log VALUES (1, ''); END $$;
+----
+read-only
+
+statement ok
+ROLLBACK;
+
+# --- the caller's connection -------------------------------------------------------------------------
+
+statement ok
+CREATE SCHEMA IF NOT EXISTS side;
+
+statement ok
+CREATE OR REPLACE TABLE side.only_there(i INT);
+
+statement ok
+SET search_path = 'side,main';
+
+statement ok
+SET VARIABLE v = 9;
+
+statement ok
+DO $$ BEGIN INSERT INTO only_there SELECT getvariable('v'); END $$;
+
+query I
+FROM side.only_there;
+----
+9
+
+statement ok
+RESET search_path;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE numbers(x DOUBLE);
+
+loop i 0 2
+
+statement ok
+SELECT setseed(0.5);
+
+statement ok
+DO $$ BEGIN INSERT INTO numbers SELECT random(); END $$;
+
+endloop
+
+query I
+SELECT count(DISTINCT x) FROM numbers;
+----
+1
+
+statement ok
+SET max_execution_time = 200;
+
+statement error
+DO $$ BEGIN SELECT sum(sin(i)) FROM range(100000000000) r(i); END $$;
+----
+<REGEX>:.*INTERRUPT.*
+
+statement ok
+RESET max_execution_time;
+
+endloop
