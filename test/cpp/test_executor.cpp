@@ -107,6 +107,49 @@ END)";
 	con.Rollback();
 }
 
+static string FirstValue(unique_ptr<QueryResult> result) {
+	if (result->HasError()) {
+		return result->GetError();
+	}
+	auto chunk = result->Fetch();
+	return chunk ? chunk->GetValue(0, 0).ToString() : "no rows";
+}
+
+//! A loop of its own for each row, with a different number of turns
+static void TestLoopOfManyRows(Connection &con) {
+	con.BeginTransaction();
+	const string body = R"(DECLARE s VARCHAR := ''; turns BIGINT; BEGIN
+  <<l>> FOR i IN FROM range(n) LOOP
+    CONTINUE WHEN i = 1;
+    FOR r IN SELECT q AS a, q * n AS b FROM (VALUES (1), (2)) v(q) LOOP s := s || r.b; EXIT l WHEN i = 3; END LOOP;
+  END LOOP;
+  turns := row_count;
+END)";
+	auto program = Compile(con, body, {{Identifier("n"), LogicalType::INTEGER}});
+	auto executor = make_uniq<PlExecutor>(*con.context, *program, 6);
+	for (idx_t row = 0; row < 6; row++) {
+		executor->frame.data[0].SetValue(row, Value::INTEGER(NumericCast<int32_t>(row)));
+	}
+	executor->Run();
+	string result;
+	for (idx_t row = 0; row < 6; row++) {
+		result += executor->frame.GetValue(3, row).ToString() + ":" + executor->frame.GetValue(4, row).ToString() + " ";
+	}
+	CheckEqual(result, ":0 12:1 24:2 3636:3 48484:4 5105105:4 ", "a loop for each row");
+	executor.reset();
+	con.Rollback();
+}
+
+//! The rows of range are read while the body writes in the same transaction
+static void TestCounterBesideWrites(Connection &con) {
+	con.Query("CREATE TABLE written(i BIGINT)");
+	auto block = con.Query("DO $$ BEGIN FOR i IN SELECT i FROM range(3000000) r(i) LOOP EXIT WHEN i = 400000; "
+	                       "IF i % 1000 = 0 THEN INSERT INTO written VALUES (i); END IF; END LOOP; END $$");
+	Check(!block->HasError(), "a counter beside writes" + (block->HasError() ? block->GetError() : ""));
+	CheckEqual(FirstValue(con.Query("SELECT count(*) || ' ' || max(i) FROM written")), "400 399000",
+	           "the rows written");
+}
+
 //! Replaces every query a block holds, those inside of expressions too
 class ReplaceQueries : public PlVisitor {
 public:
@@ -150,14 +193,6 @@ END)";
 	executor.reset();
 	Check(con.Query("FROM made")->HasError(), "an original statement ran");
 	con.Rollback();
-}
-
-static string FirstValue(unique_ptr<QueryResult> result) {
-	if (result->HasError()) {
-		return result->GetError();
-	}
-	auto chunk = result->Fetch();
-	return chunk ? chunk->GetValue(0, 0).ToString() : "no rows";
 }
 
 //! Blocks that fail beside a big join of another connection, and one that is always right
@@ -236,6 +271,8 @@ void TestExecutor() {
 	TestManyRows(con);
 	TestErrorOfOneRow(con);
 	TestQueryOfManyRows(con);
+	TestLoopOfManyRows(con);
+	TestCounterBesideWrites(con);
 	TestReplacedQueries(con);
 	TestSource();
 	TestCancel(con, "DO $$ DECLARE i BIGINT := 0; BEGIN LOOP i := i + 1; END LOOP; END $$");

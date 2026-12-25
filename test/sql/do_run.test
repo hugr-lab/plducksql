@@ -228,10 +228,3 @@ statement ok
 RESET max_execution_time;
 
 endloop
-
-# --- not yet -----------------------------------------------------------------------------------------
-
-statement error
-DO $$ BEGIN FOR i IN FROM range(3) LOOP END LOOP; END $$;
-----
-FOR is not implemented yet

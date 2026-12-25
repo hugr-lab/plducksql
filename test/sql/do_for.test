@@ -1,0 +1,217 @@
+# name: test/sql/do_for.test
+# description: spec 002, step 4 - FOR over a query
+# group: [sql]
+
+require plducksql
+
+statement ok
+SET memory_limit = '4GB';
+
+foreach threads 1 4
+
+statement ok
+SET threads = {threads};
+
+statement ok
+CREATE OR REPLACE TABLE log(id INT, m VARCHAR);
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i AS id, 'v' || i AS s, i % 2 = 0 AS even FROM range(5) r(i);
+
+# a value, a record, a variable for each column; types come from the query
+statement ok
+DO $$
+DECLARE total BIGINT := 0; parts VARCHAR := ''; n BIGINT;
+BEGIN
+  FOR i IN FROM range(1, 4) LOOP total := total + i; END LOOP;
+  INSERT INTO log VALUES (1, total);
+  FOR r IN SELECT id, s, {'deep': id * 10} AS q FROM t ORDER BY id DESC LOOP
+    parts := parts || r.s || ':' || r.q.deep || ' ';
+    CONTINUE WHEN r.id % 2 = 1;
+    INSERT INTO log SELECT 2, r.s || count(*) FROM t WHERE t.id < r.id;
+  END LOOP;
+  INSERT INTO log VALUES (3, parts || '|');
+  FOR (a, b) IN (SELECT s, even FROM t WHERE id < 2 ORDER BY id) LOOP
+    INSERT INTO log VALUES (4, a || CASE WHEN b THEN ' even' ELSE ' odd' END);
+  END LOOP;
+  FOR (only_one) IN SELECT {'x': 7} LOOP INSERT INTO log VALUES (5, only_one.x); END LOOP;
+  FOR d IN SELECT DATE '2026-01-30' + i::INT FROM range(3) r(i) LOOP
+    d := d + 1;
+    INSERT INTO log VALUES (6, strftime(d, '%m-%d'));
+  END LOOP;
+END $$;
+
+query IT
+FROM log ORDER BY id, rowid;
+----
+1	6
+2	v44
+2	v22
+2	v00
+3	v4:40 v3:30 v2:20 v1:10 v0:0 |
+4	v0 even
+4	v1 odd
+5	7
+6	01-31
+6	02-01
+6	02-02
+
+# FOUND and ROW_COUNT at the end: the turns that were made. Those of the body are gone
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$
+DECLARE n BIGINT; f BOOLEAN;
+BEGIN
+  FOR i IN SELECT id FROM t LOOP SELECT * FROM range(100); END LOOP;
+  n := row_count; f := found; INSERT INTO log VALUES (1, n || ' ' || f);
+  FOR i IN SELECT id FROM t WHERE false LOOP RAISE EXCEPTION 'never'; END LOOP;
+  n := row_count; f := found; INSERT INTO log VALUES (2, n || ' ' || f);
+  FOR i IN SELECT id FROM t ORDER BY id LOOP EXIT WHEN i = 2; END LOOP;
+  n := row_count; f := found; INSERT INTO log VALUES (3, n || ' ' || f);
+  <<outer_loop>> FOR i IN FROM range(1000000000000) LOOP
+    FOR j IN FROM generate_series(1, 3) LOOP
+      CONTINUE outer_loop WHEN i < 2 AND j = 2;
+      EXIT outer_loop WHEN i = 2 AND j = 3;
+    END LOOP;
+  END LOOP;
+  n := row_count; f := found; INSERT INTO log VALUES (4, n || ' ' || f);
+END $$;
+
+query IT
+FROM log ORDER BY id;
+----
+1	5 true
+2	0 false
+3	3 true
+4	3 true
+
+# the query ends before the body starts: the body may write to the table it reads, or drop it
+statement ok
+DO $$ BEGIN
+  CREATE OR REPLACE TABLE grows AS FROM range(3000) g(i);
+  FOR i IN SELECT i FROM grows LOOP
+    IF i % 1000 = 0 THEN INSERT INTO grows SELECT g.i FROM grows g; END IF;
+  END LOOP;
+  FOR name IN SELECT table_name FROM duckdb_tables() WHERE table_name = 'grows' LOOP
+    INSERT INTO log SELECT 5, count(*) FROM grows;
+    DROP TABLE grows;
+  END LOOP;
+END $$;
+
+query T
+SELECT m FROM log WHERE id = 5;
+----
+24000
+
+# a table that the block makes; another type at the second turn
+statement ok
+DO $$
+DECLARE text VARCHAR := '';
+BEGIN
+  FOR turn IN FROM range(3) LOOP
+    IF turn = 1 THEN CREATE OR REPLACE TABLE shape AS SELECT 'a' AS c; ELSE CREATE OR REPLACE TABLE shape AS SELECT 5 AS c; END IF;
+    FOR x IN SELECT c FROM shape LOOP
+      text := text || typeof(x) || ' ' || (x || '!') || ' ';
+      INSERT INTO log SELECT 6, typeof(x);
+    END LOOP;
+  END LOOP;
+  INSERT INTO log VALUES (7, text || '|');
+END $$;
+
+query IT
+FROM log WHERE id > 5 ORDER BY ALL;
+----
+6	INTEGER
+6	INTEGER
+6	VARCHAR
+7	INTEGER 5! VARCHAR a! INTEGER 5! |
+
+# a query inside an expression over the variable, a declaration, a nested query over it
+statement error
+DO $$
+DECLARE total INT := 0;
+BEGIN
+  FOR i IN FROM range(4) LOOP
+    DECLARE twice INT := i * 2; more INT := (SELECT i + 1);
+    BEGIN
+      i := (SELECT max(id) FROM t WHERE id <= i) + 0;
+      WHILE twice > (SELECT i) LOOP twice := twice - 1; total := total + 1; END LOOP;
+      IF EXISTS (SELECT 1 WHERE i = 3) THEN RAISE EXCEPTION '% % % %', i, more, total, (SELECT i * 2); END IF;
+    END;
+  END LOOP;
+END $$;
+----
+Invalid Input Error: 3 4 6 6
+
+# --- errors ------------------------------------------------------------------------------------------
+
+statement error
+DO $$ BEGIN FOR (a, b) IN FROM range(3) LOOP END LOOP; END $$;
+----
+the query gives 1 columns for 2 variables
+
+statement error
+DO $$ BEGIN FOR r IN SELECT 1 AS a, 2 AS A LOOP END LOOP; END $$;
+----
+two columns "A"
+
+statement error
+DO $$ BEGIN
+  FOR r IN SELECT 1 AS a, 2 AS b LOOP
+    RAISE EXCEPTION '%', r.c;
+  END LOOP; END $$;
+----
+<REGEX>:.*Binder Error.*Could not find key "c" in struct.*LINE 3.*
+
+statement error
+DO $$ BEGIN FOR id IN SELECT id FROM t LOOP SELECT id FROM t; END LOOP; END $$;
+----
+"id" is both a variable and a column
+
+statement error
+DO $$ BEGIN FOR i IN FROM range(3) LOOP END LOOP; RAISE EXCEPTION '%', i; END $$;
+----
+there is no variable "i"
+
+# before anything runs, when it does not depend on the loop
+statement error
+DO $$ DECLARE d DATE; BEGIN SELECT error('ran'); FOR i IN FROM range(3) LOOP d := d + true; END LOOP; END $$;
+----
+<REGEX>:.*Binder Error.*
+
+statement error
+DO $$ BEGIN FOR i IN SELECT error('in the query') LOOP END LOOP; END $$;
+----
+in the query
+
+statement error
+DO $$ BEGIN FOR i IN SELECT CASE WHEN i = 5000 THEN error('late') ELSE i END FROM range(10000) r(i) LOOP END LOOP; END $$;
+----
+late
+
+# nextval in the body is a write
+statement ok
+CREATE OR REPLACE SEQUENCE sq;
+
+statement ok
+DO $$ DECLARE n BIGINT; BEGIN FOR i IN FROM range(3) LOOP n := nextval('sq') + i; END LOOP; FOR k IN SELECT nextval('sq') FROM range(3) LOOP END LOOP; END $$;
+
+query I
+SELECT nextval('sq');
+----
+7
+
+statement ok
+SET max_execution_time = 200;
+
+statement error
+DO $$ BEGIN FOR i IN FROM range(1000000000000) LOOP END LOOP; END $$;
+----
+<REGEX>:.*INTERRUPT.*
+
+statement ok
+RESET max_execution_time;
+
+endloop
