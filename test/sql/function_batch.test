@@ -1,0 +1,275 @@
+# name: test/sql/function_batch.test
+# description: spec 003, step 2 - a query of a function runs once for a batch of calls, with the answers of a query for each
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE k AS SELECT i, i % 100 AS g, i * 7 % 1000 AS v, 'text ' || i AS s, [i, i + 1] AS l FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE args AS SELECT CASE WHEN i % 10 = 9 THEN NULL ELSE i * 3 % 5500 END AS n FROM range(3000) r(i);
+
+query II
+SELECT name, value FROM duckdb_settings() WHERE name = 'plducksql_batch_rows';
+----
+plducksql_batch_rows	8
+
+foreach batch 0 2 8
+
+statement ok
+SET plducksql_batch_rows = {batch};
+
+# --- against the same query written by hand -----------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ DECLARE a VARCHAR; b BIGINT; c BIGINT[]; BEGIN
+  (a, b, c) := SELECT s, v, l FROM k WHERE k.i = n;
+  RETURN concat_ws('|', a, b, c, found, row_count);
+END $$;
+
+query II
+SELECT count(*), count(*) FILTER (f(n) IS DISTINCT FROM
+  concat_ws('|', s, v, l, i IS NOT NULL, CASE WHEN i IS NULL THEN 0 ELSE 1 END)) FROM args LEFT JOIN k ON k.i = n;
+----
+3000	0
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ DECLARE r RECORD; BEGIN
+  r := SELECT s, v AS w, l FROM k WHERE k.i = n;
+  RETURN concat_ws('|', r.s, r.w, r.l, found, row_count);
+END $$;
+
+query II
+SELECT count(*), count(*) FILTER (f(n) IS DISTINCT FROM
+  concat_ws('|', s, v, l, i IS NOT NULL, CASE WHEN i IS NULL THEN 0 ELSE 1 END)) FROM args LEFT JOIN k ON k.i = n;
+----
+3000	0
+
+# an expression with queries inside, and the state it leaves alone
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ DECLARE r RECORD; a VARCHAR; BEGIN
+  IF EXISTS (FROM k WHERE k.i = n) AND NOT found THEN a := 'yes'; ELSE a := 'no'; END IF;
+  r := {x: (SELECT max(v) FROM k WHERE g = n % 100), y: n};
+  RETURN a || ' ' || coalesce(r.x, -1) || ' ' || found || ' ' || row_count;
+END $$;
+
+query II
+SELECT count(*), count(*) FILTER (f(n) IS DISTINCT FROM
+  (CASE WHEN n < 5000 THEN 'yes ' ELSE 'no ' END) || coalesce(m, -1) || ' false 0')
+FROM args LEFT JOIN (SELECT g, max(v) AS m FROM k GROUP BY g) ON g = n % 100;
+----
+3000	0
+
+# rows are dropped, only their number stays; no variable in the query; some rows take another way
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS BIGINT AS $$ DECLARE a BIGINT; BEGIN
+  IF n % 2 = 0 THEN SELECT * FROM k WHERE g = n; a := row_count; ELSE a := SELECT count(*) FROM k; END IF;
+  RETURN a;
+END $$;
+
+query II
+SELECT count(*), count(*) FILTER (f(n) IS DISTINCT FROM CASE WHEN n % 2 = 0 THEN CASE WHEN n < 100 THEN 50 ELSE 0 END ELSE 5000 END)
+FROM args;
+----
+3000	0
+
+# --- kinds of queries. The last call has NULL -----------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ BEGIN
+  RETURN (SELECT i FROM k WHERE g = n ORDER BY i DESC LIMIT 1); END $$;
+
+query T
+SELECT list(f(i) ORDER BY i) FROM (VALUES (0), (1), (2), (3), (NULL)) t(i);
+----
+[4900, 4901, 4902, 4903, NULL]
+
+# DuckDB cannot run these for all rows at once
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ BEGIN
+  RETURN (SELECT string_agg(i, ' ' ORDER BY i) FROM (SELECT i FROM k WHERE g = 3 ORDER BY i LIMIT n)); END $$;
+
+query T
+SELECT list(f(i) ORDER BY i) FROM (VALUES (0), (1), (2), (3)) t(i);
+----
+[NULL, 3, 3 103, 3 103 203]
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS BIGINT AS $$ BEGIN
+  RETURN (SELECT i FROM k WHERE g = 3 ORDER BY i LIMIT 1 OFFSET n); END $$;
+
+query T
+SELECT list(f(i) ORDER BY i) FROM range(3) t(i);
+----
+[3, 103, 203]
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ DECLARE a BIGINT; b BIGINT; c BIGINT; d BIGINT; BEGIN
+  a := SELECT sum(x) FROM (SELECT n AS x UNION ALL SELECT i FROM k WHERE g = n);
+  b := WITH c AS MATERIALIZED (FROM k WHERE g = n) SELECT count(*) + (SELECT max(i) FROM c) FROM c;
+  c := WITH RECURSIVE w AS (SELECT n AS p UNION ALL SELECT p + 1 FROM w WHERE p < 5) SELECT sum(p) FROM w;
+  d := SELECT max(r) FROM (SELECT row_number() OVER (ORDER BY i) AS r FROM k WHERE k.v = n * 7 AND i IN (FROM range(n + 1)));
+  RETURN concat_ws(' ', a, b, c, d);
+END $$;
+
+query T
+SELECT list(f(i) ORDER BY i) FROM range(3) t(i);
+----
+[122500 4950 15 1, 122551 4951 15 1, 122602 4952 14 1]
+
+# FOUND and ROW_COUNT after a query that failed for all rows at once
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ DECLARE a BIGINT; BEGIN
+  a := SELECT i FROM k WHERE k.i < 1 ORDER BY i LIMIT n; RETURN concat_ws(' ', a, found, row_count); END $$;
+
+query T
+SELECT list(f(i % 2) ORDER BY i) FROM range(4) t(i);
+----
+[false 0, 0 true 1, false 0, 0 true 1]
+
+# a record that gets other columns with each turn, and one with a column that is only NULL
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS VARCHAR AS $$ DECLARE r RECORD; q RECORD; i INT := 0; BEGIN
+  r := SELECT n AS x; q := SELECT NULL AS e, n AS x;
+  WHILE i < 2 LOOP r := SELECT r AS x; i := i + 1; END LOOP;
+  RETURN concat_ws(' ', r, typeof(r), q, typeof(q)); END $$;
+
+query T
+SELECT f(i) FROM range(2) t(i) ORDER BY i;
+----
+{'x': {'x': {'x': 0}}} STRUCT(x STRUCT(x STRUCT(x BIGINT))) {'e': NULL, 'x': 0} STRUCT(e "NULL", x BIGINT)
+{'x': {'x': {'x': 1}}} STRUCT(x STRUCT(x STRUCT(x BIGINT))) {'e': NULL, 'x': 1} STRUCT(e "NULL", x BIGINT)
+
+# --- names --------------------------------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION f(i BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = i); END $$;
+
+statement error
+SELECT sum(f(n)) FROM args;
+----
+"i" is both a variable and a column or a table of the query
+
+statement ok
+CREATE OR REPLACE FUNCTION f(i BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = f.i); END $$;
+
+query I
+SELECT sum(f(n)) = (SELECT sum(v) FROM args JOIN k ON k.i = n) FROM args;
+----
+true
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS BIGINT AS $$ DECLARE r RECORD; BEGIN r := SELECT n AS a, 1 AS a; RETURN 1; END $$;
+
+statement error
+SELECT sum(f(n)) FROM args;
+----
+the query has two columns "a"
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS BIGINT AS $$ DECLARE a INT; BEGIN a := SELECT 1, 2; RETURN a; END $$;
+
+statement error
+SELECT sum(f(n)) FROM args;
+----
+the query gives 2 columns for 1 variables
+
+# --- errors -------------------------------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS BIGINT AS $$ DECLARE a BIGINT; BEGIN
+  a := SELECT i FROM k WHERE k.i = n OR (n = 1500 AND k.i = 3); RETURN a; END $$;
+
+statement error
+SELECT sum(f(n)) FROM args;
+----
+the query gives more than one row for the variables
+
+query II
+SELECT count(TRY(f(i))), count(f(CASE WHEN i = 1500 THEN 0 ELSE i END)) FROM range(2000) r(i);
+----
+1999	2000
+
+# a value that only another call would look at is no error
+statement ok
+CREATE OR REPLACE TABLE texts AS SELECT i, CASE WHEN i < 100 THEN i::VARCHAR ELSE 'no number' END AS t FROM range(200) r(i);
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT t::BIGINT FROM texts WHERE i = n); END $$;
+
+query I
+SELECT sum(f(i)) FROM range(100) r(i);
+----
+4950
+
+statement error
+SELECT sum(f(i)) FROM range(200) r(i);
+----
+Could not convert string 'no number' to INT64
+
+# --- what each call has for itself ----------------------------------------------------------------------
+
+statement ok
+CREATE OR REPLACE VIEW dice AS SELECT random() AS x;
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS DOUBLE AS $$ BEGIN RETURN (SELECT x FROM dice); END $$;
+
+query I
+SELECT count(DISTINCT f(i)) FROM range(100) r(i);
+----
+100
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS DOUBLE AS $$ BEGIN RETURN (SELECT max(i + random()) FROM k); END $$;
+
+query I
+SELECT count(DISTINCT f(i)) FROM range(100) r(i);
+----
+100
+
+# a function in the query of a function
+statement ok
+CREATE OR REPLACE FUNCTION inner_one(n BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT v FROM k WHERE k.i = n); END $$;
+
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS BIGINT AS $$ BEGIN RETURN (SELECT sum(inner_one(k.i)) FROM k WHERE g = n); END $$;
+
+query I
+SELECT sum(f(i)) = (SELECT sum(v) FROM k WHERE g < 20) FROM range(20) r(i);
+----
+true
+
+# --- writes of the open transaction, a parallel query ------------------------------------------------------
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO k SELECT 6000 + i, 0, 1, 'new', [] FROM range(50) r(i);
+
+query I
+SELECT sum(inner_one(6000 + i)) FROM range(100) r(i);
+----
+50
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT sum(inner_one(i % 5000)) = (SELECT sum(v) * 20 FROM k) FROM range(100000) r(i);
+----
+true
+
+endloop
+
+statement error
+SET plducksql_batch_rows = -1;
+----
+<REGEX>:.*

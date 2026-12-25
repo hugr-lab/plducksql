@@ -117,6 +117,22 @@ static string FirstValue(unique_ptr<QueryResult> result) {
 	return chunk ? chunk->GetValue(0, 0).ToString() : "no rows";
 }
 
+//! One query serves all rows, but not when it has to run for each of them
+static void TestQueryCount(Connection &con, const string &query, idx_t expected) {
+	con.BeginTransaction();
+	{
+		auto program =
+		    Compile(con, "DECLARE s VARCHAR; BEGIN s := " + query + "; END", {{Identifier("n"), LogicalType::INTEGER}});
+		PlExecutor executor(*con.context, *program, 100);
+		for (idx_t row = 0; row < 100; row++) {
+			executor.frame.data[0].SetValue(row, Value::INTEGER(NumericCast<int32_t>(row)));
+		}
+		executor.Run();
+		Check(executor.query_count == expected, query + ": " + to_string(executor.query_count) + " queries");
+	}
+	con.Rollback();
+}
+
 //! A loop of its own for each row, with a different number of turns
 static void TestLoopOfManyRows(Connection &con) {
 	con.BeginTransaction();
@@ -338,6 +354,20 @@ void TestExecutor() {
 	TestManyRows(con);
 	TestErrorOfOneRow(con);
 	TestQueryOfManyRows(con);
+	TestQueryCount(con, "SELECT max(i) FROM range(200) r(i) WHERE i <= n", 1);
+	TestQueryCount(con, "(SELECT max(i) FROM range(200) r(i) WHERE i <= n)", 1);
+	TestQueryCount(con, "SELECT 1", 1);
+	TestQueryCount(con, "SELECT error('no') WHERE n < 0", 1);
+	TestQueryCount(con, "SELECT random()", 100);
+	TestQueryCount(con, "SELECT list_transform([n], lambda x: x + random())", 100);
+	TestQueryCount(con, "SELECT max(i) FROM (FROM range(9) r(i) USING SAMPLE 3 ROWS)", 100);
+	// tried once, then row by row
+	TestQueryCount(con, "SELECT string_agg(i, ',') FROM (FROM range(9) r(i) LIMIT n)", 101);
+	con.Query("SET plducksql_batch_rows = 101");
+	TestQueryCount(con, "SELECT 1", 100);
+	con.Query("SET plducksql_batch_rows = 0");
+	TestQueryCount(con, "SELECT 1", 100);
+	con.Query("RESET plducksql_batch_rows");
 	TestLoopOfManyRows(con);
 	TestCounterBesideWrites(con);
 	TestReplacedQueries(con);

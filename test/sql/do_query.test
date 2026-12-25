@@ -472,3 +472,16 @@ statement ok
 RESET max_execution_time;
 
 endloop
+
+# a variable that is NULL keeps its type in a query
+statement ok
+CREATE OR REPLACE TABLE types_of_null(a VARCHAR, b VARCHAR, c VARCHAR);
+
+statement ok
+DO $$ DECLARE n BIGINT; l INT[]; r RECORD; BEGIN
+  r := SELECT n AS n, l AS l; INSERT INTO types_of_null VALUES (typeof(n), typeof(n + 1), typeof(r)); END $$;
+
+query III
+FROM types_of_null;
+----
+BIGINT	BIGINT	STRUCT(n BIGINT, l INTEGER[])

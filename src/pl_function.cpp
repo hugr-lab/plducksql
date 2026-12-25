@@ -604,6 +604,10 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 	CompilePlPlan(home_context, BuildPlPlan(std::move(block)), definition.body, signature);
 }
 
+bool IsRepeatableCall(const Identifier &function) {
+	return function == Identifier(CALL_IMMUTABLE) || function == Identifier(CALL_STABLE);
+}
+
 void RegisterPlFunctions(ExtensionLoader &loader) {
 	RegisterCall(loader, FunctionStability::CONSISTENT);
 	RegisterCall(loader, FunctionStability::CONSISTENT_WITHIN_QUERY);

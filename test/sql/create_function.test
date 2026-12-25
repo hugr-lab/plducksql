@@ -17,8 +17,14 @@ CREATE TABLE tree AS SELECT i AS id, CASE WHEN i > 0 THEN (i - 1) // 4 END AS pa
 
 foreach threads 1 4
 
+foreach batch 0 2
+
 statement ok
 SET threads = {threads};
+
+# both ways to run a query of a body, see function_batch.test
+statement ok
+SET plducksql_batch_rows = {batch};
 
 # --- calls -------------------------------------------------------------------------------------------
 
@@ -187,6 +193,8 @@ query I
 SELECT down(2);
 ----
 2
+
+endloop
 
 endloop
 

@@ -31,6 +31,9 @@ public:
 //! Stores the function as a macro of DuckDB, in the transaction of the caller
 void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &definition);
 
+//! Whether it is what the macro of a function calls that is not volatile, though DuckDB is told so inside of a function
+bool IsRepeatableCall(const Identifier &function);
+
 //! The functions that such a macro calls
 void RegisterPlFunctions(ExtensionLoader &loader);
 

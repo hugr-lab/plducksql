@@ -60,8 +60,8 @@ using expression_set_t = reference_set_t<const ParsedExpression>;
 class VariableMarker {
 public:
 	VariableMarker(SQLStatement &statement, const vector<PlQueryVariable> &variables,
-	               optional_ptr<const vector<Value>> values)
-	    : statement(statement), variables(variables), values(values) {
+	               optional_ptr<const vector<Value>> values, const Identifier &table)
+	    : statement(statement), variables(variables), values(values), table(table) {
 	}
 
 	PlMarkedStatement result;
@@ -329,6 +329,8 @@ private:
 		expression->SetQueryLocation(location);
 		if (values) {
 			expression = ConstantExpression::FromValue((*values)[index]);
+		} else if (!table.empty()) {
+			expression = make_uniq<ColumnRefExpression>(parameter, table);
 		} else {
 			vector<unique_ptr<ParsedExpression>> variable_argument;
 			variable_argument.push_back(std::move(expression));
@@ -357,6 +359,7 @@ private:
 	SQLStatement &statement;
 	const vector<PlQueryVariable> &variables;
 	optional_ptr<const vector<Value>> values;
+	const Identifier &table;
 	idx_t marked = 0;
 	//! Expressions with rules of their own, see Collect
 	expression_set_t columns;
@@ -458,8 +461,8 @@ idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable
 }
 
 PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression,
-                                optional_ptr<const vector<Value>> values) {
-	VariableMarker marker(statement, variables, values);
+                                optional_ptr<const vector<Value>> values, const Identifier &table) {
+	VariableMarker marker(statement, variables, values, table);
 	if (is_expression) {
 		auto &node = statement.Cast<SelectStatement>().node->Cast<SelectNode>();
 		marker.Expression(node.select_list[0], false);
@@ -472,6 +475,8 @@ PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVar
 void RegisterPlVariables(ExtensionLoader &loader) {
 	ScalarFunction local(LOCAL_FUNCTION, {LogicalType::ANY}, LogicalType::ANY, ReturnArgument);
 	local.SetBindExpressionCallback(TakeArgument);
+	// else a variable that is NULL would become a NULL without a type
+	local.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	loader.RegisterFunction(std::move(local));
 	PlannerExtension extension;
 	extension.get_sql_value_function = BindVariable;

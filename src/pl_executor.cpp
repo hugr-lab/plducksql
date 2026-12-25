@@ -39,6 +39,10 @@ PlExecutor::PlExecutor(ClientContext &context, const PlProgram &program, idx_t c
 	}
 	frame.SetChildCardinality(count);
 	slice.InitializeEmpty(types);
+	Value setting;
+	if (context.TryGetCurrentSetting(Identifier(PL_BATCH_SETTING), setting) && !setting.IsNull()) {
+		batch_rows = UBigIntValue::Get(setting);
+	}
 }
 
 void PlExecutor::Run() {
@@ -206,39 +210,49 @@ PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 		state->writes = marked.writes;
 		state->used = std::move(marked.used);
 		if (step.type == PlStepType::RUN) {
-			// the values of the targets, then FOUND and ROW_COUNT
 			vector<LogicalType> result_types;
 			for (auto target : step.targets) {
 				result_types.push_back(types[target]);
 			}
-			result_types.push_back(LogicalType::BOOLEAN);
-			result_types.push_back(LogicalType::BIGINT);
-			state->result.Initialize(context, result_types, count);
+			if (!result_types.empty()) {
+				state->result.Initialize(context, result_types, count);
+			}
 		}
 	}
 	return *state;
 }
 
-unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
-	auto &state = GetQueryState(step);
+identifier_map_t<BoundParameterData> PlExecutor::GetParameters(const PlStep &step, idx_t row) {
 	identifier_map_t<BoundParameterData> parameters;
-	for (auto &used : state.used) {
+	for (auto &used : GetQueryState(step).used) {
 		auto slot = step.visible[used.index].slot;
 		parameters.emplace(used.parameter, BoundParameterData(frame.data[slot].GetValue(row), types[slot]));
 	}
-	if (state.writes) {
-		FinishStreams();
-	}
+	return parameters;
+}
+
+PlConnection &PlExecutor::GetConnection() {
 	if (connections.empty()) {
 		connections.push_back(make_uniq<PlConnection>(context));
 	}
+	return *connections.back();
+}
+
+unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
+	auto &state = GetQueryState(step);
+	auto parameters = GetParameters(step, row);
+	if (state.writes) {
+		FinishStreams();
+	}
+	auto &connection = GetConnection();
 	auto statement = InsertValues(step, row, parameters);
 	if (statement) {
 		parameters.clear();
 	} else {
 		statement = state.statement->Copy();
 	}
-	auto stream = connections.back()->Start(std::move(statement), parameters);
+	query_count++;
+	auto stream = connection.Start(std::move(statement), parameters);
 	if (program.is_function && !stream->GetStatementProperties().IsReadOnly()) {
 		throw InvalidInputException("a function only reads, it cannot call nextval or another function that writes");
 	}
@@ -333,32 +347,170 @@ void PlExecutor::CloseCursor(unique_ptr<PlCursor> &cursor) {
 	cursor.reset();
 }
 
+bool PlExecutor::CanBatch(const PlStep &step) {
+	auto &state = GetQueryState(step);
+	if (batch_rows == 0 || row_count < MaxValue<idx_t>(batch_rows, 2) || state.writes ||
+	    state.statement->type != StatementType::SELECT_STATEMENT) {
+		return false;
+	}
+	if (!state.can_batch) {
+		state.can_batch = false;
+		try {
+			state.look = LookAtQuery(GetConnection().GetContext(), state.statement->Copy(),
+			                         GetParameters(step, rows.get_index(0)));
+		} catch (std::exception &ex) {
+			if (Exception::InvalidatesDatabase(ErrorData(ex).Type())) {
+				throw;
+			}
+			// the first row that runs the query shows the error
+			return false;
+		}
+		state.can_batch = state.look.can_batch &&
+		                  (step.is_record || step.targets.empty() || state.look.types.size() == step.targets.size());
+	}
+	return *state.can_batch;
+}
+
+bool PlExecutor::RunBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts) {
+	if (!CanBatch(step)) {
+		return false;
+	}
+	auto &state = *states[current];
+	try {
+		FillFromBatch(step, columns, counts);
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::INTERRUPT || Exception::InvalidatesDatabase(error.Type()) ||
+		    PlConnection::IsAborted(error)) {
+			throw;
+		}
+		// DuckDB cannot decorrelate the query, or it computed something for a row that no single query looks at
+		PlConnection::ForgetError(context);
+		state.can_batch = false;
+		counts.clear();
+		return false;
+	}
+	for (auto seen : counts) {
+		if (seen > 1 && !step.targets.empty()) {
+			state.can_batch = false;
+			counts.clear();
+			return false;
+		}
+	}
+	return true;
+}
+
+void PlExecutor::FillFromBatch(const PlStep &step, DataChunk &columns, vector<int64_t> &counts) {
+	auto &state = *states[current];
+	auto query = step.statement->Copy();
+	auto used = MarkVariables(*query, state.variables, IsExpression(step), nullptr, Identifier(PL_BATCH)).used;
+	query->named_param_map.clear();
+	vector<LogicalType> batch_types {LogicalType::BIGINT};
+	vector<Identifier> names;
+	for (auto &variable : used) {
+		batch_types.push_back(types[step.visible[variable.index].slot]);
+		names.push_back(variable.parameter);
+	}
+	DataChunk batch;
+	batch.Initialize(context, batch_types, row_count);
+	auto numbers = FlatVector::GetDataMutable<int64_t>(batch.data[0]);
+	for (idx_t i = 0; i < row_count; i++) {
+		numbers[i] = NumericCast<int64_t>(i);
+	}
+	for (idx_t i = 0; i < used.size(); i++) {
+		VectorOperations::Copy(frame.data[step.visible[used[i].index].slot], batch.data[i + 1], rows, row_count, 0, 0);
+	}
+	batch.SetChildCardinality(row_count);
+	auto collection = make_uniq<ColumnDataCollection>(context, batch_types);
+	collection->Append(batch);
+
+	vector<LogicalType> column_types;
+	for (auto target : step.targets) {
+		column_types.push_back(types[target]);
+	}
+	if (step.is_record) {
+		column_types = state.look.types;
+	}
+	columns.Destroy();
+	if (!column_types.empty()) {
+		columns.Initialize(context, column_types, count);
+	}
+	for (auto &column : columns.data) {
+		for (idx_t i = 0; i < row_count; i++) {
+			column.SetValue(i, Value(column.GetType()));
+		}
+	}
+	counts.assign(row_count, 0);
+	identifier_map_t<BoundParameterData> no_parameters;
+	query_count++;
+	auto stream = GetConnection().Start(
+	    MakeBatchQuery(unique_ptr_cast<SQLStatement, SelectStatement>(std::move(query)), std::move(collection), names),
+	    no_parameters);
+	while (auto chunk = PlConnection::Fetch(*stream)) {
+		auto size = chunk->size();
+		chunk->Flatten();
+		auto row_numbers = FlatVector::GetData<int64_t>(chunk->data[0]);
+		for (idx_t i = 0; i < size; i++) {
+			// the second column is true for a row of the query, NULL when the join found none
+			counts[NumericCast<idx_t>(row_numbers[i])] += FlatVector::IsNull(chunk->data[1], i) ? 0 : 1;
+		}
+		for (idx_t column = 0; column < columns.ColumnCount(); column++) {
+			auto &target = columns.data[column];
+			Vector value(target.GetType(), size);
+			VectorOperations::Cast(context, chunk->data[column + 2], value, size);
+			for (idx_t i = 0; i < size; i++) {
+				VectorOperations::Copy(value, target, i + 1, i, NumericCast<idx_t>(row_numbers[i]));
+			}
+		}
+	}
+	columns.SetChildCardinality(row_count);
+}
+
 void PlExecutor::RunQuery(const PlStep &step) {
 	if (step.is_record) {
 		return RunQueryForRecord(step);
 	}
+	DataChunk columns;
+	vector<int64_t> counts;
+	if (RunBatch(step, columns, counts)) {
+		for (idx_t i = 0; i < step.targets.size(); i++) {
+			Store(step.targets[i], columns.data[i]);
+		}
+		if (step.sets_state) {
+			StoreCounts(counts);
+		}
+		return Advance();
+	}
 	auto &result = GetQueryState(step).result;
 	result.Reset();
-	auto found = step.targets.size();
 	bool sets_state = step.sets_state;
 	for (idx_t i = 0; i < row_count; i++) {
 		auto rows_seen = RunQueryForRow(step, rows.get_index(i), result, i);
 		// the statement is the same for all rows, and so is this
 		sets_state = sets_state && rows_seen.IsValid();
-		if (sets_state) {
-			result.data[found].SetValue(i, Value::BOOLEAN(rows_seen.GetIndex() > 0));
-			result.data[found + 1].SetValue(i, Value::BIGINT(NumericCast<int64_t>(rows_seen.GetIndex())));
-		}
+		counts.push_back(sets_state ? NumericCast<int64_t>(rows_seen.GetIndex()) : 0);
 	}
 	result.SetChildCardinality(row_count);
 	for (idx_t i = 0; i < step.targets.size(); i++) {
 		Store(step.targets[i], result.data[i]);
 	}
 	if (sets_state) {
-		Store(program.found_slot, result.data[found]);
-		Store(program.row_count_slot, result.data[found + 1]);
+		StoreCounts(counts);
 	}
 	Advance();
+}
+
+void PlExecutor::StoreCounts(const vector<int64_t> &counts) {
+	Vector found(LogicalType::BOOLEAN, count);
+	Vector row_counts(LogicalType::BIGINT, count);
+	for (idx_t i = 0; i < row_count; i++) {
+		found.SetValue(i, Value::BOOLEAN(counts[i] > 0));
+		row_counts.SetValue(i, Value::BIGINT(counts[i]));
+	}
+	FlatVector::SetSize(found, count_t(row_count));
+	FlatVector::SetSize(row_counts, count_t(row_count));
+	Store(program.found_slot, found);
+	Store(program.row_count_slot, row_counts);
 }
 
 optional_idx PlExecutor::RunQueryForRow(const PlStep &step, idx_t row, DataChunk &result, idx_t position) {
@@ -423,9 +575,7 @@ bool PlCursor::Next() {
 }
 
 //! The type of a variable that takes a whole row
-static LogicalType RowType(const QueryResultStream<> &stream) {
-	auto &names = stream.GetNames();
-	auto &column_types = stream.GetTypes();
+static LogicalType RowType(const vector<Identifier> &names, const vector<LogicalType> &column_types) {
 	child_list_t<LogicalType> fields;
 	identifier_set_t seen;
 	for (idx_t i = 0; i < names.size(); i++) {
@@ -451,49 +601,59 @@ void PlExecutor::RunQueryForRecord(const PlStep &step) {
 	vector<Value> values;
 	vector<int64_t> counts;
 	LogicalType type;
-	for (idx_t i = 0; i < row_count; i++) {
-		auto stream = StartQuery(step, rows.get_index(i));
+	DataChunk columns;
+	if (RunBatch(step, columns, counts)) {
 		// an expression gives the row itself
-		auto row_type = step.sets_state ? RowType(*stream) : stream->GetTypes()[0];
-		CheckRecordType(row_type);
-		if (i > 0 && row_type != type) {
-			throw NotImplementedException("the query gives a record other columns for other rows");
+		type = step.sets_state ? RowType(states[current]->look.names, states[current]->look.types)
+		                       : columns.data[0].GetType();
+		CheckRecordType(type);
+		for (idx_t i = 0; i < row_count; i++) {
+			values.push_back(counts[i] == 0    ? Value(type)
+			                 : step.sets_state ? RowValue(type, columns, i)
+			                                   : columns.GetValue(0, i));
 		}
-		type = row_type;
-		Value value(type);
-		idx_t rows_seen = 0;
-		while (auto chunk = PlConnection::Fetch(*stream)) {
-			if (chunk->size() == 0) {
-				continue;
+	} else {
+		for (idx_t i = 0; i < row_count; i++) {
+			auto value = RunQueryForRecordOfRow(step, rows.get_index(i), counts);
+			if (i > 0 && value.type() != type) {
+				throw NotImplementedException("the query gives a record other columns for other rows");
 			}
-			rows_seen += chunk->size();
-			if (rows_seen > 1) {
-				throw InvalidInputException("the query gives more than one row for the record: use LIMIT 1 or an "
-				                            "aggregate");
-			}
-			value = step.sets_state ? RowValue(type, *chunk, 0) : chunk->GetValue(0, 0);
+			type = value.type();
+			values.push_back(std::move(value));
 		}
-		values.push_back(std::move(value));
-		counts.push_back(NumericCast<int64_t>(rows_seen));
 	}
 	SetType(step.targets[0], type);
 	Vector result(type, count);
-	Vector found(LogicalType::BOOLEAN, count);
-	Vector row_counts(LogicalType::BIGINT, count);
 	for (idx_t i = 0; i < row_count; i++) {
 		result.SetValue(i, values[i]);
-		found.SetValue(i, Value::BOOLEAN(counts[i] > 0));
-		row_counts.SetValue(i, Value::BIGINT(counts[i]));
 	}
-	for (auto vector : {&result, &found, &row_counts}) {
-		FlatVector::SetSize(*vector, count_t(row_count));
-	}
+	FlatVector::SetSize(result, count_t(row_count));
 	Store(step.targets[0], result);
 	if (step.sets_state) {
-		Store(program.found_slot, found);
-		Store(program.row_count_slot, row_counts);
+		StoreCounts(counts);
 	}
 	Advance();
+}
+
+Value PlExecutor::RunQueryForRecordOfRow(const PlStep &step, idx_t row, vector<int64_t> &counts) {
+	auto stream = StartQuery(step, row);
+	auto type = step.sets_state ? RowType(stream->GetNames(), stream->GetTypes()) : stream->GetTypes()[0];
+	CheckRecordType(type);
+	Value value(type);
+	idx_t rows_seen = 0;
+	while (auto chunk = PlConnection::Fetch(*stream)) {
+		if (chunk->size() == 0) {
+			continue;
+		}
+		rows_seen += chunk->size();
+		if (rows_seen > 1) {
+			throw InvalidInputException("the query gives more than one row for the record: use LIMIT 1 or an "
+			                            "aggregate");
+		}
+		value = step.sets_state ? RowValue(type, *chunk, 0) : chunk->GetValue(0, 0);
+	}
+	counts.push_back(NumericCast<int64_t>(rows_seen));
+	return value;
 }
 
 bool PlExecutor::UsesOtherDatabases() const {
@@ -525,7 +685,7 @@ void PlExecutor::Open(const PlStep &step) {
 		} else {
 			// a variable that is not declared as a record is the value of a single column
 			auto is_value = !step.is_record && stream->ColumnCount() == 1;
-			cursor->row_type = is_value ? stream->GetTypes()[0] : RowType(*stream);
+			cursor->row_type = is_value ? stream->GetTypes()[0] : RowType(stream->GetNames(), stream->GetTypes());
 			SetType(step.targets[0], cursor->row_type);
 		}
 		// a query for each of many rows would keep as many connections open
@@ -650,6 +810,8 @@ void PlExecutor::SetType(idx_t slot, const LogicalType &type) {
 	for (idx_t i = 0; i < states.size(); i++) {
 		if (i != current) {
 			states[i].reset();
+		} else if (states[i]) {
+			states[i]->can_batch.reset();
 		}
 	}
 }
