@@ -13,16 +13,28 @@ struct PlQueryVariable {
 	LogicalType type;
 	//! FOUND and ROW_COUNT are not visible inside a query
 	bool in_query;
+	//! Of its block or loop, may be empty: label.name is always the variable
+	Identifier label;
+};
+
+struct PlUsedVariable {
+	//! The parameter of the statement
+	Identifier parameter;
+	//! The place in the list of variables
+	idx_t index;
 };
 
 //! Turns the names of variables in a query into parameters of the statement and returns those that are used.
 //! Whether a column has the same name is seen when DuckDB binds the statement: that is an error then.
 //! With is_expression the statement is SELECT <expression>, where the names outside of the inner queries see all
 //! variables
-vector<Identifier> MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables, bool is_expression);
+vector<PlUsedVariable> MarkVariables(SQLStatement &statement, const vector<PlQueryVariable> &variables,
+                                     bool is_expression);
 
-//! The parameter of a variable, a name no user has a reason to write
-Identifier VariableParameter(const Identifier &name);
+//! Finds the variable that the names of a column, as in label.name.field, mean. Returns how many of them are its name:
+//! 2 with the label, 0 when they are no variable. A field of a record goes before a label of the same name
+idx_t FindVariable(const vector<Identifier> &names, const vector<PlQueryVariable> &variables, bool in_query,
+                   idx_t &index);
 
 //! Lets DuckDB's binder find the marked variables
 void RegisterPlVariables(ExtensionLoader &loader);

@@ -63,23 +63,24 @@ END $$;
 - **Assignment from a query**: one column per variable; the brackets around the query may be left out. No
   row gives `NULL` to all of them, more than one row is an error; who wants the first writes `ORDER BY` and `LIMIT 1`.
   There is no `SELECT INTO`.
-- **`FOUND` and `ROW_COUNT`** are set by a query, by DML and by the end of a `FOR`, `EXIT` from it included: the number of rows (of turns for a `FOR`), and
-  whether there was one. For DML that is the number of changed rows, or of returned ones with `RETURNING`; `COPY` and
-  `CREATE TABLE .. AS` count too. Other statements and a query inside an expression leave them alone. A block starts
-  with false and 0. They are read in assignments, conditions and `RAISE`, not
-  inside a query: `row_count` is too common a name of a column. Copy the value to a variable first.
-  PL/pgSQL allows `FOUND` in a query: a known difference.
+- **`FOUND` and `ROW_COUNT`** are set by a query, by DML and by the end of a `FOR`, `EXIT` from it included: the number
+  of rows (of turns for a `FOR`), and whether there was one. For DML that is the number of changed rows, or of returned
+  ones with `RETURNING`; `COPY` and `CREATE TABLE .. AS` count too. Other statements and a query inside an expression
+  leave them alone. A block starts with false and 0. They are read in assignments, conditions and `RAISE`, not inside a
+  query: `row_count` is too common a name of a column. Copy the value to a variable first. PL/pgSQL allows `FOUND` in a
+  query: a known difference.
 - **Names**: a variable and a column of the same name in one statement are an error when the statement is bound,
-  columns of outer queries included. `ORDER BY x` and `GROUP BY x` always mean a column, `LIMIT x` a variable. A
-  nested `DECLARE` cannot reuse a visible name. The name of a table in the query (`x` in `FROM sales x`) and that of a
-  result in the same `SELECT` (`count(*) AS x .. HAVING x > 3`) conflict too. `x.y` is a field when the variable is a
-  `STRUCT`, and otherwise always a column. A view or a macro made in a block does not see variables. `RETURNING`
-  cannot use variables: DuckDB passes no parameters there.
+  columns of outer queries included. As in PL/pgSQL, `t.x` is then the column and `label.x` the variable, with the
+  label of its block or its `FOR`; a table with the name of the label is an error. `ORDER BY x` and `GROUP BY x` always
+  mean a column, `LIMIT x` a variable. A nested `DECLARE` cannot reuse a visible name. The name of a table in the query
+  (`x` in `FROM sales x`) and that of a result in the same `SELECT` (`count(*) AS x .. HAVING x > 3`) conflict too.
+  `x.y` is a field when `x` is a `STRUCT`, and otherwise a column, unless `x` is a label. A view or a macro made in a block
+  does not see variables. `RETURNING` cannot use variables: DuckDB passes no parameters there.
 - **A query inside an expression**, as in `(SELECT ..) + 1` or `IF EXISTS (..)`, is allowed wherever an expression is.
   The whole expression then runs as a query.
 - **Before anything runs**: syntax, unknown and repeated variables, labels, `EXIT` outside a loop, the types of
-  variables, expressions without a query or a variable of a `FOR`. **When control reaches the statement**: the tables, columns and types of a
-  query, as an earlier statement may have created them.
+  variables, expressions without a query or a variable of a `FOR`. **When control reaches the statement**: the tables,
+  columns and types of a query, as an earlier statement may have created them.
 - **`RAISE`**: `%` stands for the next value, `%%` for a percent sign, `NULL` is shown as `<NULL>`. The number of values
   is checked before anything runs. The error is an `Invalid Input Error`.
 
