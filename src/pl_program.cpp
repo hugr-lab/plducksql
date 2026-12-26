@@ -138,6 +138,7 @@ public:
 	void Compile(PlPlanNode &plan, const PlSignature &signature) {
 		for (auto &parameter : signature.parameters) {
 			variables.push_back({parameter.name, AddSlot(parameter.type), signature.name});
+			variables.back().is_input = signature.is_text && !parameter.GivesResult();
 		}
 		program.found_slot = AddSlot(LogicalType::BOOLEAN);
 		program.row_count_slot = AddSlot(LogicalType::BIGINT);
@@ -148,6 +149,11 @@ public:
 		}
 		if (signature.is_procedure) {
 			return Procedure(plan);
+		}
+		if (signature.is_text) {
+			program.is_function = signature.only_reads;
+			Node(plan);
+			return signature.only_reads ? CheckFunction() : void();
 		}
 		if (signature.returns_rows) {
 			program.is_function = true;
@@ -243,6 +249,8 @@ private:
 			return AddTransactionStep(PlStepType::COMMIT_TRANSACTION, node.location, FindTransaction(node));
 		case PlPlanType::ROLLBACK:
 			return AddTransactionStep(PlStepType::ROLLBACK_TRANSACTION, node.location, FindTransaction(node));
+		case PlPlanType::EXECUTE:
+			return Execute(node, PlStepType::EXECUTE);
 		}
 		throw InternalException("plducksql: unknown node of a plan");
 	}
@@ -498,7 +506,7 @@ private:
 		if (!node.expression) {
 			auto table = FindTable(node.targets[0]);
 			if (table.IsValid()) {
-				Run(std::move(node.children[0]->statement), node.location, {}, true);
+				RunChild(*node.children[0], node.location);
 				auto &step = program.steps.back();
 				step.type = PlStepType::ADD_ROWS;
 				step.table = table;
@@ -510,7 +518,8 @@ private:
 				targets.push_back(FindSlot(target));
 			}
 			auto is_record = records.count(targets[0]) > 0;
-			Run(std::move(node.children[0]->statement), node.location, std::move(targets), true);
+			RunChild(*node.children[0], node.location);
+			program.steps.back().targets = std::move(targets);
 			program.steps.back().is_record = is_record;
 			return;
 		}
@@ -529,19 +538,71 @@ private:
 		} else {
 			slot = FindSlot(name);
 		}
-		if (node.expression->HasSubquery()) {
-			RunExpression(std::move(node.expression), node.location, slot);
-		} else {
-			PlStep step(PlStepType::ASSIGN, node.location);
-			step.slot = slot;
-			AddExpression(step, std::move(node.expression), program.slots[slot]);
-			program.steps.push_back(std::move(step));
-		}
+		SetSlot(slot, std::move(node.expression), node.location);
 		program.steps.back().is_record = records.count(slot) > 0;
 		if (node.declared_type) {
 			// only now: the value does not see its own variable
 			variables.push_back({name, slot, scopes.back().label});
 		}
+	}
+
+	void SetSlot(idx_t slot, unique_ptr<ParsedExpression> expression, QueryLocation location) {
+		if (expression->HasSubquery()) {
+			return RunExpression(std::move(expression), location, slot);
+		}
+		PlStep step(PlStepType::ASSIGN, location);
+		step.slot = slot;
+		AddExpression(step, std::move(expression), program.slots[slot]);
+		program.steps.push_back(std::move(step));
+	}
+
+	//! The query that a node gets its rows from: a RUN or an EXECUTE
+	void RunChild(PlPlanNode &child, QueryLocation location) {
+		if (child.type == PlPlanType::EXECUTE) {
+			Execute(child, PlStepType::RUN);
+			program.steps.back().sets_state = true;
+			return;
+		}
+		Run(std::move(child.statement), location, {}, true);
+	}
+
+	void Execute(PlPlanNode &node, PlStepType type) {
+		auto dynamic = TakeDynamic(*node.dynamic);
+		PlStep step(type, node.location);
+		step.dynamic = std::move(dynamic);
+		program.steps.push_back(std::move(step));
+	}
+
+	//! The text and the values are computed before the step. What types the values have may be known only then
+	PlDynamicStep TakeDynamic(PlDynamicSql &dynamic) {
+		program.has_dynamic = true;
+		PlDynamicStep result;
+		result.text_slot = AddSlot(LogicalType::VARCHAR);
+		SetSlot(result.text_slot, std::move(dynamic.text), dynamic.location);
+		vector<FunctionArgument> fields;
+		for (auto &input : dynamic.inputs) {
+			fields.emplace_back(Identifier("v" + to_string(fields.size() + 1)), std::move(input.value));
+			result.names.push_back(input.name);
+		}
+		if (!fields.empty()) {
+			result.values_slot = SetRecord(std::move(fields), dynamic.location);
+		}
+		for (auto &output : dynamic.outputs) {
+			result.outputs.emplace_back(output, FindSlot(output));
+		}
+		return result;
+	}
+
+	//! Returns the slot of a new record with these fields
+	idx_t SetRecord(vector<FunctionArgument> fields, QueryLocation location) {
+		auto slot = AddSlot(LogicalType(LogicalTypeId::UNKNOWN));
+		SetSlot(slot,
+		        make_uniq<FunctionExpression>(
+		            QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("struct_pack")),
+		            std::move(fields)),
+		        location);
+		program.steps.back().is_record = true;
+		return slot;
 	}
 
 	void Run(unique_ptr<SQLStatement> statement, QueryLocation location, vector<idx_t> targets, bool sets_state) {
@@ -576,15 +637,10 @@ private:
 			}
 			// a query runs before the call. Its type is not known yet, so it goes into a record of one column
 			const Identifier column("value");
-			PlVisibleVariable result {Identifier("0_plducksql_argument_" + to_string(results.size())),
-			                          AddSlot(LogicalType(LogicalTypeId::UNKNOWN)), Identifier(), true};
 			vector<FunctionArgument> fields;
 			fields.emplace_back(column, std::move(expression));
-			auto record = make_uniq<FunctionExpression>(
-			    QualifiedName(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier("struct_pack")),
-			    std::move(fields));
-			RunExpression(std::move(record), node.location, result.slot);
-			program.steps.back().is_record = true;
+			PlVisibleVariable result {Identifier("0_plducksql_argument_" + to_string(results.size())),
+			                          SetRecord(std::move(fields), node.location), Identifier(), true};
 			expression = make_uniq<ColumnRefExpression>(column, MarkVariableName(result.name));
 			results.push_back(std::move(result));
 		}
@@ -669,11 +725,16 @@ private:
 	//! OPEN, then for each turn FETCH, the body and a jump to the FETCH, then CLOSE
 	void For(PlPlanNode &node) {
 		auto variable_count = variables.size();
-		auto open = program.steps.size();
 		PlStep open_step(PlStepType::OPEN, node.location);
-		open_step.statement = std::move(node.children[0]->statement);
-		LookAtTables(open_step, *open_step.statement);
-		open_step.is_counter = IsCounter(*open_step.statement);
+		auto &query = *node.children[0];
+		if (query.type == PlPlanType::EXECUTE) {
+			open_step.dynamic = TakeDynamic(*query.dynamic);
+		} else {
+			open_step.statement = std::move(query.statement);
+			LookAtTables(open_step, *open_step.statement);
+			open_step.is_counter = IsCounter(*open_step.statement);
+		}
+		auto open = program.steps.size();
 		open_step.by_column = node.by_column;
 		open_step.materialize = node.materialize;
 		open_step.visible = VisibleVariables();
@@ -725,7 +786,7 @@ private:
 
 	void Rows(PlPlanNode &node) {
 		if (!node.children.empty()) {
-			Run(std::move(node.children[0]->statement), node.location, {}, true);
+			RunChild(*node.children[0], node.location);
 			program.steps.back().type = PlStepType::ADD_ROWS;
 			return;
 		}
@@ -748,14 +809,7 @@ private:
 			    make_uniq<CastExpression>(LogicalType::INTEGER, std::move(node.values[0])),
 			    ConstantExpression::FromValue(Value::INTEGER(0)));
 		}
-		if (node.values[0]->HasSubquery()) {
-			RunExpression(std::move(node.values[0]), node.location, program.result_slot);
-		} else {
-			PlStep step(PlStepType::ASSIGN, node.location);
-			step.slot = program.result_slot;
-			AddExpression(step, std::move(node.values[0]), program.slots[program.result_slot]);
-			program.steps.push_back(std::move(step));
-		}
+		SetSlot(program.result_slot, std::move(node.values[0]), node.location);
 		returning.push_back(Jump(PlStepType::JUMP, node.location));
 	}
 

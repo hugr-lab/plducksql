@@ -8,6 +8,9 @@
 #include "pl_table_function.hpp"
 #include "pl_variables.hpp"
 
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector_operations/unary_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -20,8 +23,29 @@ void VersionFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.Reference(Value(PlducksqlExtension().Version()), count_t(args.size()));
 }
 
+//! Always with quotes: which words need them depends on the grammars in use
+void QuoteIdent(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, [&](string_t name) {
+		return StringVector::AddString(result, SQLQuotedIdentifier::ToString(name.GetString()));
+	});
+}
+
+void QuoteLiteral(DataChunk &args, ExpressionState &, Vector &result) {
+	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, [&](string_t value) {
+		return StringVector::AddString(result, SQLString::ToString(value.GetString()));
+	});
+}
+
 void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(ScalarFunction("plducksql_version", {}, LogicalType::VARCHAR, VersionFunction));
+	// for the text of an EXECUTE
+	loader.RegisterFunction(ScalarFunction("quote_ident", {LogicalType::VARCHAR}, LogicalType::VARCHAR, QuoteIdent));
+	ScalarFunction quote_literal("quote_literal", {LogicalType::ANY}, LogicalType::VARCHAR, QuoteLiteral);
+	quote_literal.SetResolveTypesCallback([](ResolveScalarFunctionTypesInput &input) {
+		// of any type: DuckDB casts it
+		input.GetBoundFunction().GetArguments()[0] = LogicalType::VARCHAR;
+	});
+	loader.RegisterFunction(std::move(quote_literal));
 	RegisterPlPlanFunction(loader);
 	RegisterPlVariables(loader);
 	RegisterPlFunctions(loader);

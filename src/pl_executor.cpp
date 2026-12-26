@@ -2,6 +2,7 @@
 
 #include "pl_error.hpp"
 #include "pl_function.hpp"
+#include "pl_grammar.hpp"
 #include "pl_marks.hpp"
 #include "pl_variables.hpp"
 
@@ -171,6 +172,11 @@ PlExecutor::PlExecutor(const PlProcedure &procedure, PlCallStack &stack)
     : PlExecutor(procedure.home, *procedure.program, 1, stack) {
 }
 
+PlExecutor::PlExecutor(PlHome &home, shared_ptr<PlProgram> program_p, PlCallStack &stack)
+    : PlExecutor(home, *program_p, 1, stack) {
+	own_program = std::move(program_p);
+}
+
 PlExecutor::PlExecutor(PlHome &home, const PlProgram &program, idx_t count, optional_ptr<PlCallStack> stack)
     : home(home), context(home.context), program(program), count(count), types(program.slots), places(count, 0),
       rows(count), states(program.steps.size()), transactions(program.transactions.size()), true_rows(count),
@@ -225,6 +231,10 @@ void PlExecutor::Run() {
 	// what the expressions write, as nextval() does. DuckDB takes a COMMIT of a write that it was not told about for a
 	// broken database, and closes it
 	StartWrites(program.properties);
+	RunCalls();
+}
+
+void PlExecutor::RunCalls() {
 	reference<PlExecutor> top(*this);
 	optional<ErrorData> error;
 	while (true) {
@@ -267,7 +277,7 @@ bool PlExecutor::RunSteps(optional<ErrorData> &error) {
 			error.reset();
 			continue;
 		}
-		if (step.type == PlStepType::CALL) {
+		if (step.type == PlStepType::CALL || step.type == PlStepType::EXECUTE) {
 			return true;
 		}
 		if (is_stopping && returned->Count() >= STANDARD_VECTOR_SIZE) {
@@ -376,7 +386,7 @@ bool PlExecutor::Handle(ErrorData &error) {
 
 bool PlExecutor::HasChangedData(const PlStep &step, const ErrorData &error) {
 	auto &state = states[current];
-	if (!step.statement || !state || !state->changes_data || state->progress == Progress::NONE) {
+	if ((!step.statement && !step.dynamic) || !state || !state->changes_data || state->progress == Progress::NONE) {
 		return false;
 	}
 	if (state->progress == Progress::RUNNING) {
@@ -404,7 +414,6 @@ bool PlExecutor::HasChangedData(const PlStep &step, const ErrorData &error) {
 void PlExecutor::Fetch(DataChunk &result) {
 	D_ASSERT(count == 1 && program.is_function && returned);
 	is_stopping = true;
-	optional<ErrorData> error;
 	while (true) {
 		returned->Scan(result);
 		if (result.size() > 0) {
@@ -414,10 +423,7 @@ void PlExecutor::Fetch(DataChunk &result) {
 		if (has_ended) {
 			return;
 		}
-		RunSteps(error);
-		if (error) {
-			error->Throw();
-		}
+		RunCalls();
 	}
 }
 
@@ -462,6 +468,8 @@ void PlExecutor::Execute(const PlStep &step) {
 		return Jump(step);
 	case PlStepType::CALL:
 		return Call(step);
+	case PlStepType::EXECUTE:
+		return CallText(step);
 	case PlStepType::ADD_ROW:
 		return AddRow(step);
 	case PlStepType::ADD_ROWS:
@@ -601,16 +609,13 @@ PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 	auto &state = states[current];
 	if (!state) {
 		state = make_uniq<StepState>();
-		for (auto &variable : step.visible) {
-			state->variables.push_back({variable.name, types[variable.slot], variable.label});
+		if (step.statement) {
+			vector<PlQueryVariable> variables;
+			for (auto &variable : step.visible) {
+				variables.push_back({variable.name, types[variable.slot], variable.label});
+			}
+			SetStatement(*state, std::move(variables), *step.statement);
 		}
-		state->statement = step.statement->Copy();
-		auto marked = MarkVariables(*state->statement, state->variables);
-		state->writes = marked.writes;
-		state->used = std::move(marked.used);
-		auto is_export = state->statement->type == StatementType::COPY_STATEMENT &&
-		                 !state->statement->Cast<CopyStatement>().info->is_from;
-		state->changes_data = is_export ? marked.has_inner_write : marked.writes;
 		if (step.type == PlStepType::RUN) {
 			vector<LogicalType> result_types;
 			for (auto target : step.targets) {
@@ -624,11 +629,100 @@ PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 	return *state;
 }
 
+void PlExecutor::SetStatement(StepState &state, vector<PlQueryVariable> variables, const SQLStatement &source) const {
+	state.variables = std::move(variables);
+	state.statement = source.Copy();
+	auto marked = MarkVariables(*state.statement, state.variables);
+	state.writes = marked.writes;
+	state.used = std::move(marked.used);
+	state.is_checked = false;
+	auto is_export =
+	    state.statement->type == StatementType::COPY_STATEMENT && !state.statement->Cast<CopyStatement>().info->is_from;
+	state.changes_data = is_export ? marked.has_inner_write : marked.writes;
+}
+
+static const PlDynamicStep &GetDynamic(const PlStep &step) {
+	if (!step.dynamic) {
+		throw InternalException("plducksql: EXECUTE without a text");
+	}
+	return *step.dynamic;
+}
+
+PlSignature PlExecutor::ReadText(const PlStep &step, string &text, vector<Value> &values) const {
+	D_ASSERT(count == 1);
+	auto &dynamic = GetDynamic(step);
+	auto given = frame.data[dynamic.text_slot].GetValue(0);
+	if (given.IsNull()) {
+		MakePlError("the text of EXECUTE is NULL", "22004").Throw();
+	}
+	text = StringValue::Get(given);
+	PlSignature result;
+	result.is_text = true;
+	result.only_reads = program.is_function;
+	if (dynamic.values_slot.IsValid()) {
+		auto row = frame.data[dynamic.values_slot.GetIndex()].GetValue(0);
+		auto &fields = StructValue::GetChildren(row);
+		for (idx_t i = 0; i < fields.size(); i++) {
+			vector<Identifier> names {Identifier("$" + to_string(i + 1))};
+			if (!dynamic.names[i].empty()) {
+				names.emplace_back("$" + dynamic.names[i].GetIdentifierName());
+				names.push_back(dynamic.names[i]);
+			}
+			for (auto &name : names) {
+				result.parameters.push_back({name, fields[i].type(), PlParameterMode::IN});
+				values.push_back(fields[i]);
+			}
+		}
+	}
+	for (auto &output : dynamic.outputs) {
+		result.parameters.push_back({output.first, types[output.second], PlParameterMode::OUT});
+	}
+	return result;
+}
+
+void PlExecutor::SetText(const PlStep &step, StepState &state) const {
+	state.values.clear();
+	auto signature = ReadText(step, state.text, state.values);
+	auto block = ParsePlFunctionBody(context, state.text, signature);
+	MarkPlNames(*block, state.text, signature);
+	auto is_query = block->statements.size() == 1 && block->statements[0]->type == PlNodeType::SQL;
+	if (is_query) {
+		state.query = std::move(block->statements[0]->Cast<PlSql>().statement);
+	}
+	if (!is_query || state.query->type != StatementType::SELECT_STATEMENT) {
+		throw BinderException("the text of EXECUTE has to be a single query here: only EXECUTE as a statement of its "
+		                      "own takes something else");
+	}
+	vector<PlQueryVariable> variables;
+	for (auto &parameter : signature.parameters) {
+		variables.push_back({parameter.name, parameter.type, Identifier()});
+	}
+	optional<ErrorData> error;
+	try {
+		SetStatement(state, std::move(variables), *state.query);
+	} catch (std::exception &ex) {
+		error = ErrorAtPlace(ex, QueryLocation(0, 0), state.text, Identifier());
+	}
+	if (error) {
+		error->Throw();
+	}
+	if (program.is_function && state.writes) {
+		throw BinderException("a function only reads: a statement that writes needs a procedure");
+	}
+}
+
+Value PlExecutor::GetVariable(const PlStep &step, const StepState &state, idx_t index, idx_t row) const {
+	return step.dynamic ? state.values[index] : frame.data[step.visible[index].slot].GetValue(row);
+}
+
 identifier_map_t<BoundParameterData> PlExecutor::GetParameters(const PlStep &step, idx_t row) {
 	identifier_map_t<BoundParameterData> parameters;
-	for (auto &used : GetQueryState(step).used) {
-		auto slot = step.visible[used.index].slot;
-		parameters.emplace(used.parameter, BoundParameterData(frame.data[slot].GetValue(row), types[slot]));
+	auto &state = GetQueryState(step);
+	for (auto &used : state.used) {
+		// a record may have another type than when the statement was marked
+		auto value = GetVariable(step, state, used.index, row);
+		auto type = value.type();
+		parameters.emplace(used.parameter, BoundParameterData(std::move(value), type));
 	}
 	return parameters;
 }
@@ -640,9 +734,12 @@ PlConnection &PlExecutor::GetConnection() {
 	return *home.connections.back();
 }
 
-unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
+unique_ptr<PlStream> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
 	auto &state = GetQueryState(step);
 	state.progress = Progress::NONE;
+	if (step.dynamic) {
+		SetText(step, state);
+	}
 	auto parameters = GetParameters(step, row);
 	if (state.writes) {
 		FinishStreams();
@@ -657,7 +754,7 @@ unique_ptr<QueryResultStream<>> PlExecutor::StartQuery(const PlStep &step, idx_t
 	AddTables(step, *statement, row);
 	query_count++;
 	state.progress = Progress::SUBMITTED;
-	auto stream = connection.Start(std::move(statement), parameters);
+	auto stream = connection.Start(std::move(statement), parameters, state.text);
 	state.progress = Progress::RUNNING;
 	state.changes_data = state.changes_data || !stream->GetStatementProperties().modified_databases.empty();
 	if (program.is_function && !stream->GetStatementProperties().IsReadOnly()) {
@@ -695,11 +792,11 @@ unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
 	if (state.used.empty() || DatabaseManager::Get(context).GetRemoteCatalogCount() == 0) {
 		return nullptr;
 	}
-	vector<Value> values(step.visible.size());
+	vector<Value> values(state.variables.size());
 	for (auto &used : state.used) {
-		values[used.index] = frame.data[step.visible[used.index].slot].GetValue(row);
+		values[used.index] = GetVariable(step, state, used.index, row);
 	}
-	auto result = step.statement->Copy();
+	auto result = (step.dynamic ? state.query : step.statement)->Copy();
 	try {
 		MarkVariables(*result, state.variables, values);
 	} catch (const NotImplementedException &) {
@@ -711,7 +808,7 @@ unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
 		AddTables(step, *checked, row);
 		auto explain = make_uniq<ExplainStatement>(std::move(checked));
 		explain->named_param_map = state.statement->named_param_map;
-		auto stream = home.connections.back()->Start(std::move(explain), parameters);
+		auto stream = home.connections.back()->Start(std::move(explain), parameters, state.text);
 		while (PlConnection::Fetch(*stream)) {
 		}
 		state.is_checked = true;
@@ -765,7 +862,7 @@ void PlExecutor::FinishOwnStreams(optional_ptr<PlRows> table) {
 	}
 }
 
-void PlExecutor::ReadAhead(PlCursor &cursor, QueryResultStream<> &stream) {
+void PlExecutor::ReadAhead(PlCursor &cursor, PlStream &stream) {
 	cursor.rows = make_uniq<ColumnDataCollection>(BufferManager::GetBufferManager(context), stream.GetTypes());
 	while (auto chunk = PlConnection::Fetch(stream)) {
 		cursor.rows->Append(*chunk);
@@ -782,7 +879,7 @@ void PlExecutor::CloseCursor(unique_ptr<PlCursor> &cursor) {
 
 bool PlExecutor::CanBatch(const PlStep &step) {
 	auto &state = GetQueryState(step);
-	if (batch_rows == 0 || row_count < MaxValue<idx_t>(batch_rows, 2) || state.writes ||
+	if (step.dynamic || batch_rows == 0 || row_count < MaxValue<idx_t>(batch_rows, 2) || state.writes ||
 	    state.statement->type != StatementType::SELECT_STATEMENT) {
 		return false;
 	}
@@ -858,7 +955,7 @@ static void CallNumbers(const SelectionVector &rows, idx_t row_count, Vector &re
 	FlatVector::SetSize(result, count_t(row_count));
 }
 
-unique_ptr<QueryResultStream<>> PlExecutor::StartBatch(const PlStep &step) {
+unique_ptr<PlStream> PlExecutor::StartBatch(const PlStep &step) {
 	auto &state = *states[current];
 	auto query = step.statement->Copy();
 	auto used = MarkVariables(*query, state.variables, nullptr, Identifier(PL_BATCH)).used;
@@ -1746,7 +1843,7 @@ void PlExecutor::Raise(const PlStep &step) {
 	MakePlError(message, code).Throw();
 }
 
-void PlExecutor::Call(const PlStep &step) {
+void PlExecutor::PrepareCall() {
 	// a procedure that calls itself twice runs long without a loop
 	context.BlockingInterruptCheck();
 	if (!stack) {
@@ -1756,6 +1853,37 @@ void PlExecutor::Call(const PlStep &step) {
 	if (stack->calls.size() >= PL_MAX_CALLS) {
 		throw InvalidInputException("the calls are nested too deep: %llu procedures", PL_MAX_CALLS);
 	}
+}
+
+void PlExecutor::CallText(const PlStep &step) {
+	PrepareCall();
+	string text;
+	vector<Value> values;
+	auto signature = ReadText(step, text, values);
+	auto block = ParsePlFunctionBody(context, text, signature);
+	shared_ptr<PlProgram> called = CompilePlBlock(context, std::move(block), text, signature);
+	auto callee = make_uniq<PlExecutor>(home, called, *stack);
+	callee->StartWrites(called->properties);
+	for (idx_t i = 0; i < values.size(); i++) {
+		callee->frame.data[i].SetValue(0, values[i]);
+	}
+	// a text without a statement that sets them leaves them as they are
+	callee->frame.data[called->found_slot].SetValue(0, frame.data[program.found_slot].GetValue(0));
+	callee->frame.data[called->row_count_slot].SetValue(0, frame.data[program.row_count_slot].GetValue(0));
+	callee->frame.SetChildCardinality(1);
+	auto state = make_uniq<StepState>();
+	auto &outputs = GetDynamic(step).outputs;
+	for (idx_t i = 0; i < outputs.size(); i++) {
+		state->outputs.emplace_back(values.size() + i, outputs[i].second);
+	}
+	state->outputs.emplace_back(called->found_slot, program.found_slot);
+	state->outputs.emplace_back(called->row_count_slot, program.row_count_slot);
+	states[current] = std::move(state);
+	stack->calls.push_back(std::move(callee));
+}
+
+void PlExecutor::Call(const PlStep &step) {
+	PrepareCall();
 	auto &state = GetCallState(step);
 	CheckCalledRows(step, *state.callee);
 	auto callee = make_uniq<PlExecutor>(*state.callee, *stack);
@@ -1889,8 +2017,10 @@ idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argumen
 				                      variable.name.GetIdentifierName());
 			}
 			if (variable.is_input) {
-				throw BinderException("\"%s\" came in through USING and cannot be set: take a result out with INTO",
-				                      variable.name.GetIdentifierName());
+				throw BinderException(
+				    "\"%s\" came in through USING and cannot be set: take a result out with INTO, from "
+				    "EXECUTE with OUT",
+				    variable.name.GetIdentifierName());
 			}
 			if (variable.is_record) {
 				throw BinderException("the record \"%s\" cannot take the result \"%s\" of a procedure",

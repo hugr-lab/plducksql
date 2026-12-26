@@ -22,7 +22,9 @@ enum class PlPlanType : uint8_t {
 	AT,
 	COMMIT,
 	ROLLBACK,
-	WHOLE_TRANSACTION
+	WHOLE_TRANSACTION,
+	//! A RUN whose text is made at run time
+	EXECUTE
 };
 
 //! A step of the procedure plan: control flow is ours, a RUN holds a query for DuckDB to plan
@@ -58,19 +60,22 @@ struct PlPlanNode {
 	vector<string> conditions;
 	//! RAISE: the error of the handler once more
 	bool is_again = false;
-	//! ASSIGN: the value, without it the child RUN gives it; BLOCK in an IF, LOOP, EXIT: the condition; RAISE: the code
+	//! ASSIGN: the value, without it the child RUN or EXECUTE gives it; BLOCK in an IF, LOOP, EXIT: the condition;
+	//! RAISE: the code
 	unique_ptr<ParsedExpression> expression;
 	//! RAISE; the only value of a RETURN; ROWS: a row, without it the child RUN gives them
 	string format;
 	vector<unique_ptr<ParsedExpression>> values;
 	//! RUN
 	unique_ptr<SQLStatement> statement;
+	//! EXECUTE
+	unique_ptr<PlDynamicSql> dynamic;
 	//! CALL
 	QualifiedName procedure;
 	vector<FunctionArgument> arguments;
 	bool returns_rows = false;
 	//! TRY: a BLOCK of the statements, then one for each handler. IF: a BLOCK for each branch. LOOP over a query: its
-	//! RUN, then the body
+	//! RUN or EXECUTE, then the body
 	vector<unique_ptr<PlPlanNode>> children;
 
 public:

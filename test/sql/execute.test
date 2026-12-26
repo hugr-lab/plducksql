@@ -1,0 +1,702 @@
+# name: test/sql/execute.test
+# description: EXECUTE: SQL whose text is made at run time
+# group: [sql]
+
+require plducksql
+
+statement ok
+CREATE TABLE t (day INT, v INT);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+
+statement ok
+CREATE TABLE log (what VARCHAR, value VARCHAR);
+
+# each form
+statement ok
+DO $$
+DECLARE
+  name TEXT := 't';
+  n INT;
+  s INT := 0;
+  d INT := 2;
+  r RECORD;
+  rows TABLE (day INT, v INT);
+BEGIN
+  EXECUTE 'DELETE FROM ' || quote_ident(name) || ' WHERE day = $1' USING d;
+  n := EXECUTE 'SELECT count(*) FROM ' || quote_ident(name);
+  INSERT INTO log VALUES ('count', n);
+  FOR x IN EXECUTE 'SELECT * FROM t WHERE day >= $1' USING d LOOP s := s + x.v; END LOOP;
+  INSERT INTO log VALUES ('loop', s);
+  FOR (a, b) IN MATERIALIZE EXECUTE 'SELECT day, v FROM t ORDER BY day' LOOP s := s + a + b; END LOOP;
+  INSERT INTO log VALUES ('columns', s);
+  (n, s) := EXECUTE 'SELECT 7, 8';
+  INSERT INTO log VALUES ('row', n * 10 + s);
+  r := EXECUTE 'SELECT $1 AS a, $2 AS b' USING 1.5, (SELECT max(v) FROM t);
+  INSERT INTO log VALUES ('record', r);
+  rows := EXECUTE 'FROM t';
+  n := SELECT count(*) FROM rows;
+  INSERT INTO log VALUES ('table', n);
+  EXECUTE 'n := SELECT sum(v) FROM t; IF n > 10 THEN n := n + k; END IF' USING k => 5, OUT n;
+  INSERT INTO log VALUES ('out', n);
+END $$;
+
+query II
+FROM log;
+----
+count	2
+loop	30
+columns	74
+row	78
+record	{'a': 1.5, 'b': 30}
+table	2
+out	45
+
+query II
+SELECT * FROM t ORDER BY day;
+----
+1	10
+3	30
+
+# whatever a body holds: DECLARE, loops, CALL, another EXECUTE, DDL
+statement ok
+CREATE PROCEDURE note(what VARCHAR, value INT, OUT twice INT) AS $$
+BEGIN INSERT INTO log VALUES (what, value); twice := value * 2; END $$;
+
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$ BEGIN
+  EXECUTE 'DECLARE i INT := 0; o INT; BEGIN
+    WHILE i < 2 LOOP i := i + 1; CALL note(''i'', i, o); END LOOP;
+    EXECUTE ''CALL note($1, $2, o)'' USING ''inner'', o, OUT o;
+    CALL note(''after'', o, o);
+  END';
+  EXECUTE 'CREATE TABLE made AS SELECT $1 AS a, b AS b2; ALTER TABLE made ADD COLUMN c INT' USING 5, b => 'x';
+END $$;
+
+query II
+FROM log;
+----
+i	1
+i	2
+inner	4
+after	8
+
+query III
+FROM made;
+----
+5	x	NULL
+
+# the last semicolon, a comment at the end, nothing at all
+statement ok
+DO $$ BEGIN
+  EXECUTE ''; EXECUTE ' ;; '; EXECUTE '-- nothing'; EXECUTE 'SELECT 1; -- c'; EXECUTE 'SELECT 1;; SELECT 2';
+END $$;
+
+# a variable of the text and not of the body
+statement error
+DO $$ DECLARE n INT := 1; BEGIN EXECUTE 'IF n = 1 THEN SELECT 1; END IF'; END $$;
+----
+there is no variable "n"
+
+statement error
+DO $$ DECLARE n INT := 1; r INT; BEGIN r := EXECUTE 'SELECT n'; END $$;
+----
+Referenced column "n" was not found
+
+# $day is never a column, a bare day may be both: that is an error as everywhere
+statement ok
+DO $$ DECLARE n INT; BEGIN
+  n := EXECUTE 'SELECT count(*) FROM t WHERE t.day = $day' USING day => 1;
+  IF n <> 1 THEN RAISE EXCEPTION 'n is %', n; END IF;
+END $$;
+
+statement error
+DO $$ DECLARE n INT; BEGIN n := EXECUTE 'SELECT count(*) FROM t WHERE day = day' USING day => 1; END $$;
+----
+"day" is both a variable and a column or a table of the query
+
+statement ok
+CREATE TABLE u (k INT PRIMARY KEY, v INT);
+
+statement ok
+DO $$ BEGIN
+  EXECUTE 'INSERT INTO u VALUES ($1, 1); INSERT INTO u VALUES ($1, 1) ON CONFLICT (k) DO UPDATE SET v = $2 + u.v'
+    USING 1, 41;
+END $$;
+
+query II
+FROM u;
+----
+1	42
+
+# DuckDB takes one kind of parameter in a text
+statement error
+DO $$ BEGIN EXECUTE 'SELECT $1, $a' USING a => 1; END $$;
+----
+Mixing named and positional parameters is not supported yet
+
+# the values: any type, NULL, a row
+statement ok
+DO $$ DECLARE r RECORD; v INT[] := [1, 2]; n INT; BEGIN
+  r := SELECT 3 AS a, 'it''s' AS b;
+  n := EXECUTE 'SELECT len($1) + ($2).a + coalesce($3, 10) + len($4)' USING v, r, NULL, '';
+  IF n <> 15 THEN RAISE EXCEPTION 'n is %', n; END IF;
+  EXECUTE 'IF $1 IS NOT NULL OR r.b <> ''it''''s'' THEN RAISE EXCEPTION ''wrong''; END IF' USING NULL, r => r;
+END $$;
+
+# other columns and types at each turn
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$ DECLARE r RECORD; q TEXT; BEGIN
+  FOR i IN FROM range(3) LOOP
+    q := CASE WHEN i = 1 THEN 'SELECT 1 AS a' ELSE 'SELECT ''x'' AS b, $1 AS c' END;
+    r := EXECUTE q USING i;
+    FOR x IN EXECUTE q USING i LOOP INSERT INTO log VALUES (r, x); END LOOP;
+  END LOOP;
+END $$;
+
+query II
+FROM log;
+----
+{'b': x, 'c': 0}	{'b': x, 'c': 0}
+{'a': 1}	1
+{'b': x, 'c': 2}	{'b': x, 'c': 2}
+
+# FOUND and ROW_COUNT
+statement ok
+DO $$ DECLARE n INT; BEGIN
+  EXECUTE 'UPDATE t SET v = v; DELETE FROM t WHERE day = 100';
+  IF found OR row_count <> 0 THEN RAISE EXCEPTION 'delete %', row_count; END IF;
+  EXECUTE 'UPDATE t SET v = v';
+  IF NOT found OR row_count <> 2 THEN RAISE EXCEPTION 'update %', row_count; END IF;
+  EXECUTE 'CREATE TABLE empty (i INT)';
+  IF row_count <> 2 THEN RAISE EXCEPTION 'create %', row_count; END IF;
+  n := EXECUTE 'SELECT 1 WHERE false';
+  IF found OR n IS NOT NULL THEN RAISE EXCEPTION 'query'; END IF;
+END $$;
+
+# what a query of a body may not give
+statement error
+DO $$ DECLARE n INT; BEGIN n := EXECUTE 'FROM t'; END $$;
+----
+the query gives 2 columns for 1 variables
+
+statement error
+DO $$ DECLARE n INT; BEGIN n := EXECUTE 'SELECT day FROM t'; END $$;
+----
+the query gives more than one row for the variables
+
+# a query is all that stands in the place of one
+statement error
+DO $$ DECLARE n INT; BEGIN n := EXECUTE 'SELECT 1; SELECT 2'; END $$;
+----
+has to be a single query here
+
+statement error
+DO $$ BEGIN FOR x IN EXECUTE 'DELETE FROM t' LOOP END LOOP; END $$;
+----
+has to be a single query here
+
+statement error
+DO $$ DECLARE n INT; BEGIN n := EXECUTE ''; END $$;
+----
+has to be a single query here
+
+statement error
+DO $$ DECLARE n INT; BEGIN n := EXECUTE 'SELECT 1' USING OUT n; END $$;
+----
+a query sets no variable: OUT needs EXECUTE as a statement of its own
+
+# what goes in is not set
+statement error
+DO $$ BEGIN EXECUTE 'a := 2' USING a => 1; END $$;
+----
+"a" came in through USING and cannot be set: take a result out with INTO, from EXECUTE with OUT
+
+statement error
+DO $$ BEGIN EXECUTE 'CALL note(''x'', 1, a)' USING a => 1; END $$;
+----
+"a" came in through USING and cannot be set: take a result out with INTO, from EXECUTE with OUT
+
+statement error
+DO $$ BEGIN EXECUTE 'SELECT $2' USING 1; END $$;
+----
+there is no value $2: EXECUTE gives it with USING
+
+statement error
+DO $$ BEGIN EXECUTE 'SELECT x' USING x => 1, x => 2; END $$;
+----
+"x" is given twice to the text of EXECUTE
+
+statement error
+DO $$ DECLARE n INT; BEGIN EXECUTE 'n := 1' USING OUT n, OUT n; END $$;
+----
+"n" is given twice to the text of EXECUTE
+
+statement error
+DO $$ BEGIN EXECUTE 'SELECT 1' USING found => 1; END $$;
+----
+"found" tells what the last statement did
+
+statement error
+DO $$ BEGIN EXECUTE 'n := 1' USING OUT n; END $$;
+----
+there is no variable "n"
+
+statement error
+DO $$ DECLARE r RECORD; BEGIN EXECUTE 'r := SELECT 1' USING OUT r; END $$;
+----
+OUT gives a value, "r" takes rows: r := EXECUTE ..
+
+statement error
+DO $$ DECLARE r TABLE (a INT); BEGIN EXECUTE 'r := SELECT 1' USING OUT r; END $$;
+----
+OUT gives a value, "r" takes rows: r := EXECUTE ..
+
+# a variable that is given out is set only when all of the text has succeeded
+statement ok
+DO $$ DECLARE n INT := 1; BEGIN
+  BEGIN
+    EXECUTE 'n := 2; RAISE EXCEPTION ''stop''' USING OUT n;
+  EXCEPTION WHEN raise_exception THEN
+    IF n <> 1 OR sqlerrm <> 'stop' THEN RAISE EXCEPTION 'n is %, %', n, sqlerrm; END IF;
+  END;
+END $$;
+
+# nothing leaves the text
+statement error
+DO $$ BEGIN EXECUTE 'RETURN'; END $$;
+----
+RETURN cannot leave the text of an EXECUTE
+
+statement error
+DO $$ BEGIN LOOP EXECUTE 'EXIT'; END LOOP; END $$;
+----
+EXIT without a label is allowed only in a loop
+
+statement error
+CREATE OR REPLACE PROCEDURE p() RETURNS TABLE (a INT) AS $$ BEGIN EXECUTE 'RETURN NEXT 1'; END $$; CALL p();
+----
+RETURN NEXT cannot leave the text of an EXECUTE: use RETURN QUERY EXECUTE
+
+statement error
+DO $$ BEGIN EXECUTE 'COMMIT'; END $$;
+----
+a block runs in the transaction of its caller
+
+statement error
+DO $$ BEGIN EXECUTE 'DO ''BEGIN END'''; END $$;
+----
+DO and statements of other extensions are not allowed in a block
+
+statement error
+DO $$ BEGIN EXECUTE 'PRAGMA version'; END $$;
+----
+is not allowed in a block
+
+statement error
+DO $$ DECLARE x TRANSACTION; BEGIN BEGIN x; EXECUTE 'COMMIT x'; END $$;
+----
+there is no transaction "x"
+
+# errors: they show the text and can be caught
+statement error
+DO $$ BEGIN
+  EXECUTE NULL; END $$;
+----
+<REGEX>:.*the text of EXECUTE is NULL.*LINE 2:   EXECUTE NULL.*
+
+statement error
+DO $$ BEGIN
+  EXECUTE 'SELECT
+  FROM WHERE'; END $$;
+----
+<REGEX>:.*syntax error at or near "WHERE".*LINE 2:   FROM WHERE.*
+
+statement error
+DO $$ DECLARE n INT; BEGIN
+  n := EXECUTE 'SELECT 1 +'; END $$;
+----
+<REGEX>:.*syntax error at the end of the text.*LINE 1: SELECT 1 \+.*
+
+statement error
+DO $$ DECLARE n INT; BEGIN
+  n := EXECUTE 'SELECT
+  CAST(''x'' || v AS INT) FROM t'; END $$;
+----
+<REGEX>:.*Could not convert string.*LINE 2:   CAST\(.*
+
+statement error
+DO $$ BEGIN
+  FOR x IN EXECUTE 'SELECT
+  CAST(''x'' || v AS INT) FROM t' LOOP END LOOP; END $$;
+----
+<REGEX>:.*Could not convert string.*LINE 2:   CAST\(.*
+
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$ DECLARE n INT; BEGIN
+  BEGIN EXECUTE 'SELECT 1 +'; EXCEPTION WHEN syntax_error THEN INSERT INTO log VALUES (sqlstate, sqlerrm); END;
+  BEGIN n := EXECUTE 'SELECT FROM WHERE';
+  EXCEPTION WHEN syntax_error THEN INSERT INTO log VALUES (sqlstate, 'query'); END;
+  BEGIN EXECUTE NULL; EXCEPTION WHEN null_value_not_allowed THEN INSERT INTO log VALUES (sqlstate, sqlerrm); END;
+  BEGIN EXECUTE 'INSERT INTO log VALUES (''kept'', 1); FROM nowhere';
+  EXCEPTION WHEN undefined_table THEN INSERT INTO log VALUES (sqlstate, 'table'); END;
+  -- not planned, so nothing was written
+  BEGIN n := EXECUTE 'WITH x AS (INSERT INTO nowhere VALUES (1) RETURNING *) SELECT count(*) FROM x';
+  EXCEPTION WHEN undefined_table THEN INSERT INTO log VALUES (sqlstate, 'write'); END;
+END $$;
+
+query II
+FROM log;
+----
+42601	syntax error at the end of the text
+42601	query
+22004	the text of EXECUTE is NULL
+kept	1
+42P01	table
+42P01	write
+
+# a write that has failed halfway is not caught, as in the body
+statement error
+DO $$ BEGIN
+  BEGIN EXECUTE 'INSERT INTO u VALUES (5, 5), (1, 1)'; EXCEPTION WHEN OTHERS THEN SELECT 1; END;
+END $$;
+----
+The EXCEPTION around it did not run
+
+statement error
+DO $$ DECLARE n INT; BEGIN
+  BEGIN n := EXECUTE 'WITH x AS (INSERT INTO u VALUES (5, 5), (1, 1) RETURNING k) SELECT count(*) FROM x';
+  EXCEPTION WHEN OTHERS THEN SELECT 1; END;
+END $$;
+----
+The EXCEPTION around it did not run
+
+query II
+FROM u;
+----
+1	42
+
+# the transaction is that of the caller, or a named one
+statement ok
+BEGIN;
+
+statement ok
+DO $$ BEGIN EXECUTE 'INSERT INTO u VALUES (2, 2)'; EXECUTE 'UPDATE u SET v = 3 WHERE k = 2'; END $$;
+
+query I
+SELECT v FROM u WHERE k = 2;
+----
+3
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM u;
+----
+1
+
+statement ok
+DO $$ DECLARE a TRANSACTION; n INT; k INT := 7; BEGIN
+  BEGIN a;
+  AT a USING k EXECUTE 'INSERT INTO u VALUES ($1, 7)' USING k;
+  n := EXECUTE 'SELECT count(*) FROM u';
+  IF n <> 1 THEN RAISE EXCEPTION 'seen'; END IF;
+  AT a INTO n n := EXECUTE 'SELECT count(*) FROM u';
+  IF n <> 2 THEN RAISE EXCEPTION 'not seen'; END IF;
+  ROLLBACK a;
+  EXECUTE 'DECLARE own TRANSACTION; BEGIN
+    TRANSACTION own USING k DO INSERT INTO log VALUES (''own'', k); END TRANSACTION; END' USING k => k;
+END $$;
+
+query I
+SELECT value FROM log WHERE what = 'own';
+----
+7
+
+query I
+SELECT count(*) FROM u;
+----
+1
+
+# in a loop over the table that it changes
+statement ok
+DO $$ BEGIN
+  FOR x IN EXECUTE 'SELECT day FROM t' LOOP EXECUTE 'INSERT INTO t VALUES ($1 + 10, 0)' USING x; END LOOP;
+END $$;
+
+query I
+SELECT count(*) FROM t;
+----
+4
+
+statement ok
+DELETE FROM t WHERE day > 10;
+
+# a procedure: with the names of its author
+statement ok
+CREATE SCHEMA other;
+
+statement ok
+CREATE TABLE other.t AS SELECT 1 AS day, 1000 AS v;
+
+statement ok
+CREATE OR REPLACE PROCEDURE p(tab VARCHAR) RETURNS TABLE (a INT, b INT) AS $$
+BEGIN RETURN QUERY EXECUTE 'SELECT * FROM ' || quote_ident(tab) || ' WHERE day = $1' USING 1; END $$;
+
+statement ok
+USE other;
+
+query II
+CALL main.p('t');
+----
+1	10
+
+statement ok
+USE main;
+
+# calls below each other, without the stack of the thread
+statement ok
+CREATE PROCEDURE down(n INT) AS $$ BEGIN IF n > 0 THEN EXECUTE 'CALL down($1 - 1)' USING n; END IF; END $$;
+
+statement ok
+CALL down(2000);
+
+statement error
+CALL down(6000);
+----
+the calls are nested too deep: 10000
+
+statement error
+DO $$ DECLARE q TEXT := 'EXECUTE $1 USING $1'; BEGIN EXECUTE q USING q; END $$;
+----
+the calls are nested too deep: 10000
+
+# functions: only reads, one call after the other, VOLATILE unless the author knows better
+statement ok
+CREATE FUNCTION total(tab VARCHAR, d INT) RETURNS INT AS $$
+DECLARE n INT;
+BEGIN
+  n := EXECUTE 'SELECT sum(v) FROM ' || quote_ident(tab) || ' WHERE day <= $1' USING d;
+  EXECUTE 'n := $1 * 2' USING n, OUT n;
+  RETURN n;
+END $$;
+
+query II
+SELECT i, total('t', i) FROM range(4) r(i) ORDER BY i;
+----
+0	NULL
+1	20
+2	20
+3	80
+
+query I
+SELECT sum(total('t', (i % 4)::INT)) FROM range(5000) r(i);
+----
+150000
+
+query II
+SELECT name, volatility FROM plducksql_functions() WHERE name = 'total';
+----
+total	VOLATILE
+
+statement ok
+CREATE FUNCTION known(tab VARCHAR) RETURNS BIGINT STABLE AS $$
+DECLARE n BIGINT; BEGIN n := EXECUTE 'SELECT count(*) FROM ' || quote_ident(tab); RETURN n; END $$;
+
+query I
+SELECT known('t');
+----
+2
+
+statement ok
+CREATE FUNCTION rows_of(tab VARCHAR) RETURNS TABLE (a INT, b INT) AS $$
+DECLARE k INT;
+BEGIN
+  RETURN QUERY EXECUTE 'SELECT * FROM ' || quote_ident(tab) || ' ORDER BY 1';
+  EXECUTE 'k := $1' USING row_count, OUT k;
+  RETURN NEXT k, 0;
+END $$;
+
+query II
+FROM rows_of('t');
+----
+1	10
+3	30
+2	0
+
+query III
+SELECT * FROM range(2) r(i), rows_of('t') ORDER BY ALL;
+----
+0	1	10
+0	2	0
+0	3	30
+1	1	10
+1	2	0
+1	3	30
+
+statement ok
+CREATE TABLE many AS SELECT i::INT AS day, 1 AS v FROM range(10000) r(i);
+
+query II
+SELECT count(*), sum(b) FROM rows_of('many');
+----
+10001	10000
+
+statement ok
+CREATE FUNCTION writes(q VARCHAR) RETURNS INT AS $$ BEGIN EXECUTE q; RETURN 1; END $$;
+
+statement ok
+CREATE SEQUENCE s;
+
+statement error
+SELECT writes('DELETE FROM t');
+----
+a function only reads: a statement that writes needs a procedure
+
+statement error
+SELECT writes('CREATE TABLE x (i INT)');
+----
+a function only reads: a statement that writes needs a procedure
+
+statement error
+SELECT writes('SELECT nextval(''s'')');
+----
+a function only reads
+
+statement error
+SELECT writes('CALL down(1)');
+----
+a function only reads: CALL needs a procedure or a block
+
+statement error
+SELECT writes('DECLARE x TRANSACTION; BEGIN END');
+----
+a function only reads: a transaction needs a procedure or a block
+
+statement error
+SELECT writes('EXECUTE ''DELETE FROM t''');
+----
+a function only reads: a statement that writes needs a procedure
+
+statement ok
+CREATE FUNCTION writes_in_query() RETURNS INT AS $$
+DECLARE n INT;
+BEGIN n := EXECUTE 'WITH x AS (DELETE FROM t RETURNING *) SELECT count(*) FROM x'; RETURN n; END $$;
+
+statement error
+SELECT writes_in_query();
+----
+a function only reads: a statement that writes needs a procedure
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+# quoting
+query IIII
+SELECT quote_ident('t'), quote_ident('a"b c'), quote_ident(''), quote_ident(NULL);
+----
+"t"	"a""b c"	""	NULL
+
+query IIIII
+SELECT quote_literal('it''s'), quote_literal(5), quote_literal(DATE '2026-01-02'), quote_literal('a\'), quote_literal(NULL);
+----
+'it''s'	'5'	'2026-01-02'	'a\'	NULL
+
+statement ok
+CREATE TABLE "x"" ; DROP TABLE t; --" AS SELECT 5 AS "select";
+
+statement ok
+CREATE TABLE "loop" AS SELECT 6 AS a;
+
+statement ok
+DELETE FROM log;
+
+statement ok
+DO $$ DECLARE n INT; word TEXT := '''; DROP TABLE t; --'; BEGIN
+  n := EXECUTE 'SELECT ' || quote_ident('select') || ' FROM ' || quote_ident('x" ; DROP TABLE t; --');
+  INSERT INTO log VALUES ('name', n);
+  n := EXECUTE 'SELECT a FROM ' || quote_ident('loop');
+  INSERT INTO log VALUES ('keyword', n);
+  EXECUTE 'INSERT INTO log VALUES (''literal'', ' || quote_literal(word) || ')';
+  EXECUTE 'INSERT INTO log VALUES (''value'', $1)' USING word;
+END $$;
+
+query II
+FROM log;
+----
+name	5
+keyword	6
+literal	'; DROP TABLE t; --
+value	'; DROP TABLE t; --
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+# the plan shows it
+query III
+FROM plducksql_plan('DECLARE a INT; b INT; r RECORD; BEGIN EXECUTE ''x'' USING a, k => b + 1, OUT b; r := EXECUTE ''y''; END');
+----
+0	BLOCK	(empty)
+1	ASSIGN	a INTEGER := NULL
+1	ASSIGN	b INTEGER := NULL
+1	ASSIGN	r RECORD := NULL
+1	EXECUTE	'x' USING a, k => (b + 1), OUT b
+1	ASSIGN	r
+2	EXECUTE	'y'
+
+# the words are no names that are taken
+statement ok
+DO $$ DECLARE execute INT := 1; out INT; BEGIN
+  out := execute; execute := out + 1;
+  IF execute <> 2 THEN RAISE EXCEPTION 'execute'; END IF;
+  EXECUTE 'IF $1 <> 1 THEN RAISE EXCEPTION ''out''; END IF' USING out;
+END $$;
+
+# a text that comes from a query, a return code, the error of a handler
+statement ok
+CREATE PROCEDURE code() AS $$ BEGIN RETURN 5; END $$;
+
+statement ok
+DO $$ DECLARE q TEXT; n INT; h TEXT; BEGIN
+  q := EXECUTE 'SELECT ''n := CALL code()''';
+  EXECUTE (SELECT q) USING OUT n;
+  IF n <> 5 THEN RAISE EXCEPTION 'n is %', n; END IF;
+  BEGIN RAISE EXCEPTION 'stop'; EXCEPTION WHEN OTHERS THEN EXECUTE 'h := e' USING e => sqlerrm, OUT h; END;
+  IF h <> 'stop' THEN RAISE EXCEPTION 'h is %', h; END IF;
+END $$;
+
+# no way out of the text by closing the block around it
+statement error
+DO $$ BEGIN EXECUTE 'END; BEGIN SELECT 1'; END $$;
+----
+syntax error at or near "END"
+
+# a function that calls itself through a text stops like any other
+statement ok
+CREATE FUNCTION deep(n INT) RETURNS INT AS $$
+DECLARE r INT; BEGIN IF n = 0 THEN RETURN 0; END IF; r := EXECUTE 'SELECT deep($1 - 1)' USING n; RETURN r; END $$;
+
+query I
+SELECT deep(10);
+----
+0
+
+statement error
+SELECT deep(1000);
+----
+the calls are nested too deep at the function "deep"

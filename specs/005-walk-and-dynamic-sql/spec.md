@@ -58,18 +58,21 @@ EXECUTE q USING day => d, OUT n;
 - **The text** holds what a body may hold: one or more statements, `IF`, loops, `CALL`, blocks with `DECLARE`. On the
   right of an assignment, in a `FOR` and in `RETURN QUERY` it is a single query. A text that is `NULL` is an error.
 - **It does not see the variables of the body.** Values go in with `USING`: the first is `$1`, and one given as
-  `day => d` is also `day`. They cannot be set. `OUT n` takes the variable `n` of the text back when all of it has
-  succeeded.
+  `day => d` is also `day` and `$day`. They cannot be set. A bare `day` that is a column too is an error, as in a
+  body, `$1` and `$day` never are one; DuckDB does not take both kinds in one text. `OUT n` takes the variable `n` of
+  the text back when all of it has succeeded: a value, for rows there is `r := EXECUTE ..`.
 - **It runs in the transaction of its caller**, on a connection of its own as every query of a body does. `AT t
   EXECUTE ..` runs it in a named transaction.
 - **Refused in the text**: what a body refuses, `RETURN` and `EXIT` to the outside, transactions of the body around
   it. It may declare its own.
-- `FOUND` and `ROW_COUNT` are those of its last statement.
+- `FOUND` and `ROW_COUNT` are those of its last statement. A text without one that sets them leaves them alone.
 - **Errors**: a text that does not parse is `syntax_error`, and a handler may catch it. The place is shown in the
   text. A failed write is what it is for a `CALL`. The depth of `EXECUTE` in `EXECUTE` has the limit of calls.
 - **In a function** it only reads, which is checked when it runs. Its calls go one by one, and the function is
   `VOLATILE` unless the author says otherwise.
-- **`quote_ident` and `quote_literal`** come with the extension: DuckDB v2.0.1 has neither.
+- **`quote_ident` and `quote_literal`** come with the extension: DuckDB v2.0.1 has neither. `quote_ident` always puts
+  quotes, unlike PostgreSQL: which words need them depends on the grammars in use, and a body reserves `BEGIN` and
+  `LOOP`.
 
 ### `EXECUTE` under a platform
 
@@ -81,14 +84,16 @@ leaves an `EXECUTE` without a runner, the block is refused.
 ### How it runs
 
 - The marking of variables moves from the compiler to a step before the walk.
-- A text is compiled to a program of its own, as the statements of an `AT` are. `USING` are its parameters.
+- A text is compiled to a program of its own, with `USING` as its parameters, and runs as the body of a `CALL` does: on
+  the same stack, so the limit of calls and the handlers around it hold for it. A query in the place of one, as in
+  `n := EXECUTE ..`, takes that place and nothing else is made for it.
 - Nothing is cached: to parse and compile a text of one statement takes 12 µs, 355 µs for twenty `IF` with an `UPDATE`
-  in each. The statement itself takes 87 µs and more (Apple silicon).
+  in each. The statement itself takes 87 µs and more. All of `EXECUTE` adds about 20 µs to it (Apple silicon).
 
 ### Steps
 
 1. **done** Variables and table variables are marked before the walk.
-2. `EXECUTE`, `quote_ident`, `quote_literal`.
+2. **done** `EXECUTE`, `quote_ident`, `quote_literal`. The runner of a platform comes with step 3.
 3. The interface for duckdb-acl: what it calls is named, documented and tested. Its other side is a change of
    duckdb-acl.
 
@@ -96,8 +101,7 @@ leaves an `EXECUTE` without a runner, the block is refused.
 
 - `EXECUTE` in a procedure has the rights of its author, as the rest of the body. A text joined from the arguments of
   a caller lets that caller run anything with those rights. The author has to pass values with `USING` and names
-  through
-  `quote_ident`; the documentation says so where it shows `EXECUTE`.
+  through `quote_ident`; the documentation says so where it shows `EXECUTE`.
 - A platform sees every leaf of a `DO` before the first one runs, but for those it chose to decide later.
 
 ## Testing

@@ -1,6 +1,8 @@
 #include "pl_tree.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
+#include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/common/string_util.hpp"
 
 #include <algorithm>
 
@@ -14,6 +16,10 @@ unique_ptr<ParsedExpression> CopyOf(const unique_ptr<ParsedExpression> &expressi
 
 unique_ptr<SQLStatement> CopyOf(const unique_ptr<SQLStatement> &statement) {
 	return statement ? statement->Copy() : nullptr;
+}
+
+unique_ptr<PlDynamicSql> CopyOf(const unique_ptr<PlDynamicSql> &dynamic) {
+	return dynamic ? dynamic->Copy() : nullptr;
 }
 
 pl_statements_t CopyOf(const pl_statements_t &statements) {
@@ -36,6 +42,16 @@ void VisitOptional(PlVisitor &visitor, unique_ptr<ParsedExpression> &expression)
 	}
 }
 
+//! At most one of the two is set
+void VisitQuery(PlVisitor &visitor, unique_ptr<SQLStatement> &query, unique_ptr<PlDynamicSql> &dynamic) {
+	if (query) {
+		visitor.VisitStatement(query);
+	}
+	if (dynamic) {
+		visitor.VisitDynamicSql(*dynamic);
+	}
+}
+
 } // namespace
 
 void PlVisitor::VisitNode(PlNode &node) {
@@ -44,6 +60,36 @@ void PlVisitor::VisitNode(PlNode &node) {
 
 void PlVisitor::VisitHandler(PlHandler &handler) {
 	VisitAll(*this, handler.statements);
+}
+
+void PlVisitor::VisitDynamicSql(PlDynamicSql &dynamic) {
+	VisitExpression(dynamic.text);
+	for (auto &input : dynamic.inputs) {
+		VisitExpression(input.value);
+	}
+}
+
+unique_ptr<PlDynamicSql> PlDynamicSql::Copy() const {
+	auto result = make_uniq<PlDynamicSql>();
+	result->location = location;
+	result->text = text->Copy();
+	for (auto &input : inputs) {
+		result->inputs.push_back({input.name, input.value->Copy()});
+	}
+	result->outputs = outputs;
+	return result;
+}
+
+string PlDynamicSql::ToString() const {
+	vector<string> list;
+	for (auto &input : inputs) {
+		list.push_back((input.name.empty() ? "" : SQLIdentifier::ToString(input.name) + " => ") +
+		               input.value->ToString());
+	}
+	for (auto &output : outputs) {
+		list.push_back("OUT " + SQLIdentifier::ToString(output));
+	}
+	return text->ToString() + (list.empty() ? "" : " USING " + StringUtil::Join(list, ", "));
 }
 
 unique_ptr<PlNode> PlBlock::Copy() const {
@@ -91,14 +137,13 @@ unique_ptr<PlNode> PlAssign::Copy() const {
 	result->targets = targets;
 	result->expression = CopyOf(expression);
 	result->query = CopyOf(query);
+	result->dynamic = CopyOf(dynamic);
 	return std::move(result);
 }
 
 void PlAssign::VisitChildren(PlVisitor &visitor) {
 	VisitOptional(visitor, expression);
-	if (query) {
-		visitor.VisitStatement(query);
-	}
+	VisitQuery(visitor, query, dynamic);
 }
 
 unique_ptr<PlNode> PlSql::Copy() const {
@@ -131,6 +176,7 @@ unique_ptr<PlNode> PlLoop::Copy() const {
 	result->label = label;
 	result->condition = CopyOf(condition);
 	result->query = CopyOf(query);
+	result->dynamic = CopyOf(dynamic);
 	result->targets = targets;
 	result->by_column = by_column;
 	result->materialize = materialize;
@@ -140,9 +186,7 @@ unique_ptr<PlNode> PlLoop::Copy() const {
 
 void PlLoop::VisitChildren(PlVisitor &visitor) {
 	VisitOptional(visitor, condition);
-	if (query) {
-		visitor.VisitStatement(query);
-	}
+	VisitQuery(visitor, query, dynamic);
 	VisitAll(visitor, statements);
 }
 
@@ -183,6 +227,7 @@ unique_ptr<PlNode> PlReturnRows::Copy() const {
 		result->values.push_back(value->Copy());
 	}
 	result->query = CopyOf(query);
+	result->dynamic = CopyOf(dynamic);
 	return std::move(result);
 }
 
@@ -190,9 +235,7 @@ void PlReturnRows::VisitChildren(PlVisitor &visitor) {
 	for (auto &value : values) {
 		visitor.VisitExpression(value);
 	}
-	if (query) {
-		visitor.VisitStatement(query);
-	}
+	VisitQuery(visitor, query, dynamic);
 }
 
 unique_ptr<PlNode> PlCall::Copy() const {
@@ -210,6 +253,16 @@ void PlCall::VisitChildren(PlVisitor &visitor) {
 	for (auto &argument : arguments) {
 		visitor.VisitExpression(argument.GetExpressionMutable());
 	}
+}
+
+unique_ptr<PlNode> PlExecute::Copy() const {
+	auto result = make_uniq<PlExecute>(location);
+	result->dynamic = CopyOf(dynamic);
+	return std::move(result);
+}
+
+void PlExecute::VisitChildren(PlVisitor &visitor) {
+	visitor.VisitDynamicSql(*dynamic);
 }
 
 unique_ptr<PlNode> PlTransaction::Copy() const {
@@ -231,9 +284,11 @@ namespace {
 class TreeCheck : public PlVisitor {
 public:
 	explicit TreeCheck(const PlSignature &signature)
-	    : has_value(signature.returns), has_rows(signature.returns_rows), is_procedure(signature.is_procedure) {
+	    : has_value(signature.returns), has_rows(signature.returns_rows), is_procedure(signature.is_procedure),
+	      is_text(signature.is_text), only_reads(signature.only_reads || (!is_procedure && (has_value || has_rows))) {
 		for (auto &parameter : signature.parameters) {
 			Declare(parameter.name, QueryLocation(), VariableKind::VALUE);
+			variables.back().is_input = is_text && !parameter.GivesResult();
 		}
 	}
 
@@ -307,7 +362,7 @@ public:
 			break;
 		}
 		case PlNodeType::RETURN_ROWS:
-			CheckRows(node.Cast<PlReturnRows>().query ? "RETURN QUERY" : "RETURN NEXT", node.location);
+			CheckRows(node.Cast<PlReturnRows>().values.empty() ? "RETURN QUERY" : "RETURN NEXT", node.location);
 			break;
 		case PlNodeType::EXIT:
 			CheckExit(node.Cast<PlExit>());
@@ -337,6 +392,25 @@ public:
 		handler_count--;
 	}
 
+	void VisitDynamicSql(PlDynamicSql &dynamic) override {
+		identifier_set_t names;
+		for (auto &input : dynamic.inputs) {
+			if (!input.name.empty()) {
+				CheckName(input.name, dynamic.location);
+				CheckGivenOnce(names, input.name, dynamic.location);
+			}
+		}
+		for (auto &output : dynamic.outputs) {
+			CheckTargets({output}, dynamic.location);
+			CheckGivenOnce(names, output, dynamic.location);
+			if (IsRecord(output) || IsTable(output)) {
+				throw BinderException(dynamic.location, "OUT gives a value, \"%s\" takes rows: %s := EXECUTE ..",
+				                      output.GetIdentifierName(), output.GetIdentifierName());
+			}
+		}
+		PlVisitor::VisitDynamicSql(dynamic);
+	}
+
 private:
 	struct Scope {
 		Identifier label;
@@ -364,8 +438,14 @@ private:
 		bool is_input;
 	};
 
+	static void CheckGivenOnce(identifier_set_t &names, const Identifier &name, QueryLocation location) {
+		if (!names.insert(name).second) {
+			throw BinderException(location, "\"%s\" is given twice to the text of EXECUTE", name.GetIdentifierName());
+		}
+	}
+
 	void CheckDeclared(const PlVariable &variable) const {
-		if (!is_procedure && (has_value || has_rows)) {
+		if (only_reads) {
 			throw BinderException(variable.location,
 			                      "a function only reads: a transaction needs a procedure or a block");
 		}
@@ -486,7 +566,7 @@ private:
 		return entry != variables.end() && entry->kind == VariableKind::TABLE;
 	}
 
-	void Declare(const Identifier &name, QueryLocation location, VariableKind kind) {
+	static void CheckName(const Identifier &name, QueryLocation location) {
 		if (name == Identifier("found") || name == Identifier("row_count")) {
 			throw BinderException(location, "\"%s\" tells what the last statement did, a variable needs another name",
 			                      name.GetIdentifierName());
@@ -496,6 +576,10 @@ private:
 			                      "\"%s\" tells about the error in an EXCEPTION, a variable needs another name",
 			                      name.GetIdentifierName());
 		}
+	}
+
+	void Declare(const Identifier &name, QueryLocation location, VariableKind kind) {
+		CheckName(name, location);
 		if (IsVariable(name)) {
 			throw BinderException(location, "the variable \"%s\" is already declared", name.GetIdentifierName());
 		}
@@ -515,7 +599,7 @@ private:
 			if (entry->is_input) {
 				throw BinderException(location,
 				                      "\"%s\" came in through USING and cannot be set: take a result out "
-				                      "with INTO",
+				                      "with INTO, from EXECUTE with OUT",
 				                      target.GetIdentifierName());
 			}
 			if (targets.size() > 1 && IsRecord(target)) {
@@ -540,6 +624,9 @@ private:
 			throw BinderException(location, "%s cannot leave the transaction \"%s\": take the rows out with INTO",
 			                      words, inside.GetIdentifierName());
 		}
+		if (is_text) {
+			throw BinderException(location, "%s cannot leave the text of an EXECUTE: use RETURN QUERY EXECUTE", words);
+		}
 		if (!has_rows) {
 			throw BinderException(location, "%s needs RETURNS TABLE (..) in the header of its function or procedure",
 			                      words);
@@ -551,6 +638,9 @@ private:
 			if (!inside.empty()) {
 				throw BinderException(exit.location, "RETURN cannot leave the transaction \"%s\"",
 				                      inside.GetIdentifierName());
+			}
+			if (is_text) {
+				throw BinderException(exit.location, "RETURN cannot leave the text of an EXECUTE");
 			}
 			if (has_value && !exit.value) {
 				throw BinderException(exit.location, "RETURN in a function needs a value");
@@ -607,6 +697,8 @@ private:
 	const bool has_value;
 	const bool has_rows;
 	const bool is_procedure;
+	const bool is_text;
+	const bool only_reads;
 	vector<Variable> variables;
 	vector<Scope> scopes;
 	idx_t handler_count = 0;

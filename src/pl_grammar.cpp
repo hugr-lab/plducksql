@@ -38,6 +38,7 @@ namespace {
 
 constexpr const char *GRAMMAR = "plducksql";
 constexpr const char *BODY_GRAMMAR = "plducksql_body";
+constexpr const char *TEXT_GRAMMAR = "plducksql_text";
 
 //===--------------------------------------------------------------------===//
 // The statement
@@ -227,6 +228,15 @@ public:
 		return result;
 	}
 
+	// PlText <- PlStatement+
+	unique_ptr<PlBlock> Text(ParseResult &parse_result) {
+		auto result = make_uniq<PlBlock>(parse_result.GetLocation());
+		for (auto &statement : parse_result.Cast<ListParseResult>().Child<RepeatParseResult>(0).GetChildren()) {
+			result->statements.push_back(Statement(statement.get()));
+		}
+		return result;
+	}
+
 private:
 	// PlLabel <- '<<' ColId '>>'
 	Identifier Label(ParseResult &parse_result) {
@@ -402,6 +412,12 @@ private:
 		if (rule("PlReturnNext") || rule("PlReturnQuery")) {
 			return Rows(list, location);
 		}
+		if (rule("PlExecute")) {
+			// PlExecute <- PlDynamic ';'
+			auto result = make_uniq<PlExecute>(location);
+			result->dynamic = Dynamic(list.GetChild(0));
+			return std::move(result);
+		}
 		if (rule("PlAssignCall")) {
 			// PlAssignCall <- ColId ':=' CallStatement ';'
 			auto statement = transformer.Transform<unique_ptr<SQLStatement>>(list.GetChild(2));
@@ -553,11 +569,11 @@ private:
 			result->condition = Expression(list.GetChild(2));
 			body = 4;
 		} else if (!StringUtil::CIEquals(list.Name(), "PlLoop")) {
-			// PlFor <- PlLabel? 'FOR' ColId 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'
+			// PlFor <- PlLabel? 'FOR' ColId 'IN' PlMaterialize? PlQuery 'LOOP' PlStatement* 'END' 'LOOP' ';'
 			result->by_column = StringUtil::CIEquals(list.Name(), "PlForRow");
 			result->targets = Names(list.GetChild(2), result->by_column);
 			result->materialize = list.Child<OptionalParseResult>(4).HasResult();
-			result->query = Query(list.GetChild(5));
+			Query(list.GetChild(5), result->query, result->dynamic);
 			body = 7;
 		}
 		result->statements = Statements(list.GetChild(body));
@@ -590,11 +606,11 @@ private:
 	}
 
 	// PlReturnNext <- 'RETURN' 'NEXT' List(Expression) ';'
-	// PlReturnQuery <- 'RETURN' 'QUERY' SelectStatement ';'
+	// PlReturnQuery <- 'RETURN' 'QUERY' PlQuery ';'
 	unique_ptr<PlNode> Rows(ListParseResult &list, QueryLocation location) {
 		auto result = make_uniq<PlReturnRows>(location);
 		if (StringUtil::CIEquals(list.Name(), "PlReturnQuery")) {
-			result->query = Query(list.GetChild(2));
+			Query(list.GetChild(2), result->query, result->dynamic);
 		} else {
 			for (auto &value : PEGTransformerFactory::ExtractParseResultsFromList(list.GetChild(2))) {
 				result->values.push_back(Expression(value.get()));
@@ -628,7 +644,7 @@ private:
 		if (StringUtil::CIEquals(list.Name(), "PlAssignExpression")) {
 			result->expression = Expression(list.GetChild(2));
 		} else {
-			result->query = Query(list.GetChild(2));
+			Query(list.GetChild(2), result->query, result->dynamic);
 		}
 		return std::move(result);
 	}
@@ -656,9 +672,47 @@ private:
 		return result;
 	}
 
-	unique_ptr<SQLStatement> Query(ParseResult &parse_result) {
-		auto result = transformer.Transform<unique_ptr<SQLStatement>>(parse_result);
+	// PlQuery <- PlDynamic / SelectStatement
+	void Query(ParseResult &choice, unique_ptr<SQLStatement> &query, unique_ptr<PlDynamicSql> &dynamic) {
+		auto &parse_result = choice.Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+		if (StringUtil::CIEquals(parse_result.Name(), "PlDynamic")) {
+			dynamic = Dynamic(parse_result);
+			if (!dynamic->outputs.empty()) {
+				throw ParserException(parse_result.GetLocation(),
+				                      "a query sets no variable: OUT needs EXECUTE as a statement of its own");
+			}
+			return;
+		}
+		query = transformer.Transform<unique_ptr<SQLStatement>>(parse_result);
 		transformer.PivotEntryCheck("block");
+	}
+
+	// PlDynamic <- 'EXECUTE' Expression PlValues?
+	unique_ptr<PlDynamicSql> Dynamic(ParseResult &parse_result) {
+		auto &list = parse_result.Cast<ListParseResult>();
+		auto result = make_uniq<PlDynamicSql>();
+		result->location = parse_result.GetLocation();
+		result->text = Expression(list.GetChild(1));
+		auto &values = list.Child<OptionalParseResult>(2);
+		if (!values.HasResult()) {
+			return result;
+		}
+		// PlValues <- 'USING' List(PlUsedValue)
+		auto &items = values.GetResult().Cast<ListParseResult>().GetChild(1);
+		for (auto &item : PEGTransformerFactory::ExtractParseResultsFromList(items)) {
+			// PlUsedValue <- PlOutVariable / PlNamedValue / Expression
+			auto &value = item.get().Cast<ListParseResult>().Child<ChoiceParseResult>(0).GetResult();
+			if (StringUtil::CIEquals(value.Name(), "PlOutVariable")) {
+				// PlOutVariable <- 'OUT' ColId
+				result->outputs.push_back(Name(value.Cast<ListParseResult>().GetChild(1)));
+			} else if (StringUtil::CIEquals(value.Name(), "PlNamedValue")) {
+				// PlNamedValue <- ColId '=>' Expression
+				auto &parts = value.Cast<ListParseResult>();
+				result->inputs.push_back({Name(parts.GetChild(0)), Expression(parts.GetChild(2))});
+			} else {
+				result->inputs.push_back({Identifier(), Expression(value)});
+			}
+		}
 		return result;
 	}
 
@@ -711,6 +765,17 @@ arena_ptr<TransformProcess> StartBlock(PEGTransformer &transformer, ParseResult 
 	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeBlock);
 }
 
+// PlText <- PlStatement+
+arena_ptr<TransformResultValue> FinalizeText(PEGTransformer &transformer, ParseResult &parse_result) {
+	auto data = make_uniq<BlockData>();
+	data->block = TreeBuilder(transformer).Text(parse_result);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(MakeStatement(std::move(data)));
+}
+
+arena_ptr<TransformProcess> StartText(PEGTransformer &transformer, ParseResult &parse_result) {
+	return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, FinalizeText);
+}
+
 //! Reads the text of a body: DuckDB's parser with the rules of the language on top. An error names the line of the body
 unique_ptr<PlBlock> ParsePlBody(ClientContext &context, const ParserOptions &options, const string &body,
                                 const PlSignature &signature = PlSignature()) {
@@ -721,10 +786,25 @@ unique_ptr<PlBlock> ParsePlBody(ClientContext &context, const ParserOptions &opt
 	// the grammars of the connection hold in the body too; DuckDB compiles each list of names once
 	auto names = ClientConfig::GetConfig(context).active_grammar_extensions;
 	names.push_back(BODY_GRAMMAR);
+	if (signature.is_text) {
+		names.push_back(TEXT_GRAMMAR);
+	}
 	body_options.compiled_grammar = CompiledGrammar::Create(context, names);
 	try {
 		Parser parser(body_options);
-		parser.ParseQuery(body);
+		// the last statement of a text may come without its semicolon
+		parser.ParseQuery(signature.is_text ? body + "\n;" : body);
+		if (signature.is_text) {
+			// a second semicolon begins another part
+			auto result = make_uniq<PlBlock>(QueryLocation());
+			for (auto &part : parser.statements) {
+				for (auto &statement : GetBlockData(*part)->block->statements) {
+					result->statements.push_back(std::move(statement));
+				}
+			}
+			CheckPlTree(*result, signature);
+			return result;
+		}
 		if (parser.statements.size() != 1) {
 			throw ParserException("expected one block: [DECLARE ..] BEGIN .. END");
 		}
@@ -737,6 +817,15 @@ unique_ptr<PlBlock> ParsePlBody(ClientContext &context, const ParserOptions &opt
 	} catch (std::exception &ex) {
 		// the place is in the text of the body, not in that of the statement around it
 		ErrorData error(ex);
+		if (signature.is_text) {
+			auto position = error.ExtraInfo().find("position");
+			if (position != error.ExtraInfo().end() && std::stoull(position->second) >= body.size()) {
+				auto end = QueryLocation(body.empty() ? 0 : body.size() - 1, 1);
+				error = ErrorData(ParserException(end, "syntax error at the end of the text"));
+			}
+			// the body that runs it is not to show another one
+			ErrorAtPlace(error, QueryLocation(0, 0), body, signature.name).Throw();
+		}
 		error.AddErrorLocation(body);
 		error.Throw();
 	}
@@ -975,7 +1064,8 @@ constexpr const char *STATEMENT_RULE =
     "PlStatement <- PlTransaction / PlLeavingBlock / PlBegin / PlInnerBlock / PlAt / PlAtStatement / PlCommitNamed / "
     "PlRollbackNamed / PlWhole / "
     "PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
-    "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaiseAgain / PlRaise / PlAssignCall / PlAssignQuery / "
+    "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaiseAgain / PlRaise / PlExecute / PlAssignCall / "
+    "PlAssignQuery / "
     "PlAssignRow / "
     "PlAssignExpression / PlSql";
 
@@ -1021,8 +1111,8 @@ constexpr const char *BODY_RULES[] = {
     "PlElse <- 'ELSE' PlStatement*",
     "PlLoop <- PlLabel? 'LOOP' PlStatement* 'END' 'LOOP' ';'",
     "PlWhile <- PlLabel? 'WHILE' Expression 'LOOP' PlStatement* 'END' 'LOOP' ';'",
-    "PlFor <- PlLabel? 'FOR' ColId 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' 'LOOP' ';'",
-    ("PlForRow <- PlLabel? 'FOR' Parens(List(ColId)) 'IN' PlMaterialize? SelectStatement 'LOOP' PlStatement* 'END' "
+    "PlFor <- PlLabel? 'FOR' ColId 'IN' PlMaterialize? PlQuery 'LOOP' PlStatement* 'END' 'LOOP' ';'",
+    ("PlForRow <- PlLabel? 'FOR' Parens(List(ColId)) 'IN' PlMaterialize? PlQuery 'LOOP' PlStatement* 'END' "
      "'LOOP' ';'"),
     "PlMaterialize <- 'MATERIALIZE'",
     "PlExit <- 'EXIT' ColId? PlWhen? ';'",
@@ -1030,15 +1120,22 @@ constexpr const char *BODY_RULES[] = {
     "PlWhen <- 'WHEN' Expression",
     "PlReturn <- 'RETURN' Expression? ';'",
     "PlReturnNext <- 'RETURN' 'NEXT' List(Expression) ';'",
-    "PlReturnQuery <- 'RETURN' 'QUERY' SelectStatement ';'",
+    "PlReturnQuery <- 'RETURN' 'QUERY' PlQuery ';'",
+    "PlQuery <- PlDynamic / SelectStatement",
+    "PlDynamic <- 'EXECUTE' Expression PlValues?",
+    "PlValues <- 'USING' List(PlUsedValue)",
+    "PlUsedValue <- PlOutVariable / PlNamedValue / Expression",
+    "PlOutVariable <- 'OUT' ColId",
+    "PlNamedValue <- ColId '=>' Expression",
+    "PlExecute <- PlDynamic ';'",
     "PlReturnCall <- 'RETURN' 'QUERY' CallStatement ';'",
     "PlAssignCall <- ColId ':=' CallStatement ';'",
     "PlRaise <- 'RAISE' 'EXCEPTION' StringLiteral PlRaiseValue* PlRaiseCode? ';'",
     "PlRaiseCode <- 'USING' 'ERRCODE' '=' Expression",
     "PlRaiseAgain <- 'RAISE' ';'",
     "PlRaiseValue <- ',' Expression",
-    "PlAssignQuery <- ColId ':=' SelectStatement ';'",
-    "PlAssignRow <- Parens(List(ColId)) ':=' SelectStatement ';'",
+    "PlAssignQuery <- ColId ':=' PlQuery ';'",
+    "PlAssignRow <- Parens(List(ColId)) ':=' PlQuery ';'",
     "PlAssignExpression <- ColId ':=' Expression ';'",
     "PlSql <- Statement ';'",
 };
@@ -1071,6 +1168,18 @@ public:
 		changes.push_back(GrammarChange::AddChoice("ReservedKeyword", "'BEGIN'"));
 		changes.push_back(GrammarChange::AddChoice("ReservedKeyword", "'LOOP'"));
 		return changes;
+	}
+};
+
+//! On top of that of a body: the text of an EXECUTE is a list of statements
+class TextGrammar : public GrammarExtension {
+public:
+	TextGrammar() : GrammarExtension(TEXT_GRAMMAR, "The text of an EXECUTE. Internal: not for a connection") {
+	}
+
+	vector<GrammarChange> GetChanges() const override {
+		return {GrammarChange::AddRule("PlText <- PlStatement+", StartText),
+		        GrammarChange::ReplaceRule("TopLevelStatement <- PlText? (';'+ / EndOfInput)")};
 	}
 };
 
@@ -1139,6 +1248,7 @@ void RegisterPlGrammar(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	GrammarExtension::Register(db, make_shared_ptr<DoGrammar>());
 	GrammarExtension::Register(db, make_shared_ptr<BodyGrammar>());
+	GrammarExtension::Register(db, make_shared_ptr<TextGrammar>());
 	ExtensionCallback::Register(DBConfig::GetConfig(db), make_shared_ptr<GrammarCallback>());
 	// a connection that parses on another thread at this very moment is not guarded: DuckDB has no lock for its
 	// settings that an extension can take

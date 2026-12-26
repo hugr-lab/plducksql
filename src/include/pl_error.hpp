@@ -26,6 +26,7 @@ ErrorData MakePlLimit(const string &message);
 //! thrown after the catch, not in it: MSVC keeps the stack of what was thrown until the catch ends, and calls in calls
 //! would use it up
 ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const string &body, const Identifier &name);
+ErrorData ErrorAtPlace(ErrorData error, QueryLocation location, const string &body, const Identifier &name);
 //! SQLERRM: without the line
 string GetPlMessage(const ErrorData &error);
 //! The same without what DuckDB or ErrorAtPlace adds about the place
