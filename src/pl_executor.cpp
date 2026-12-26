@@ -2,6 +2,7 @@
 
 #include "pl_error.hpp"
 #include "pl_function.hpp"
+#include "pl_marks.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -596,20 +597,15 @@ void PlExecutor::Advance() {
 	}
 }
 
-//! SELECT <expression>, made by the compiler
-static bool IsExpression(const PlStep &step) {
-	return step.type == PlStepType::RUN && !step.sets_state;
-}
-
 PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
 	auto &state = states[current];
 	if (!state) {
 		state = make_uniq<StepState>();
 		for (auto &variable : step.visible) {
-			state->variables.push_back({variable.name, types[variable.slot], variable.in_query, variable.label});
+			state->variables.push_back({variable.name, types[variable.slot], variable.label});
 		}
 		state->statement = step.statement->Copy();
-		auto marked = MarkVariables(*state->statement, state->variables, IsExpression(step));
+		auto marked = MarkVariables(*state->statement, state->variables);
 		state->writes = marked.writes;
 		state->used = std::move(marked.used);
 		auto is_export = state->statement->type == StatementType::COPY_STATEMENT &&
@@ -705,7 +701,7 @@ unique_ptr<SQLStatement> PlExecutor::InsertValues(const PlStep &step, idx_t row,
 	}
 	auto result = step.statement->Copy();
 	try {
-		MarkVariables(*result, state.variables, IsExpression(step), values);
+		MarkVariables(*result, state.variables, values);
 	} catch (const NotImplementedException &) {
 		return nullptr;
 	}
@@ -865,7 +861,7 @@ static void CallNumbers(const SelectionVector &rows, idx_t row_count, Vector &re
 unique_ptr<QueryResultStream<>> PlExecutor::StartBatch(const PlStep &step) {
 	auto &state = *states[current];
 	auto query = step.statement->Copy();
-	auto used = MarkVariables(*query, state.variables, IsExpression(step), nullptr, Identifier(PL_BATCH)).used;
+	auto used = MarkVariables(*query, state.variables, nullptr, Identifier(PL_BATCH)).used;
 	query->named_param_map.clear();
 	vector<LogicalType> batch_types {LogicalType::BIGINT};
 	vector<Identifier> names;
@@ -1879,13 +1875,14 @@ void PlExecutor::BindArguments(const PlStep &step, StepState &state) {
 
 idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argument, const Identifier &parameter) const {
 	if (argument.GetExpressionClass() == ExpressionClass::COLUMN_REF) {
-		auto &names = argument.Cast<ColumnRefExpression>().ColumnNames();
+		auto names = GetVariableNames(argument.Cast<ColumnRefExpression>().ColumnNames());
 		vector<PlQueryVariable> variables;
 		for (auto &variable : step.visible) {
-			variables.push_back({variable.name, types[variable.slot], variable.in_query, variable.label});
+			variables.push_back({variable.name, types[variable.slot], variable.label});
 		}
 		idx_t index;
-		if (FindVariable(names, variables, true, index) == names.size()) {
+		if (names && FindVariable(*names, variables, index) == names->size() &&
+		    step.visible[index].slot != program.found_slot && step.visible[index].slot != program.row_count_slot) {
 			auto &variable = step.visible[index];
 			if (variable.name == Identifier("sqlstate") || variable.name == Identifier("sqlerrm")) {
 				throw BinderException("\"%s\" tells about an error, it takes no result",

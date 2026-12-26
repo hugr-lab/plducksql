@@ -52,6 +52,7 @@ unique_ptr<PlNode> PlBlock::Copy() const {
 
 unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 	auto result = make_uniq<PlBlock>(location);
+	result->is_marked = is_marked;
 	result->label = label;
 	for (auto &variable : variables) {
 		PlVariable copy;

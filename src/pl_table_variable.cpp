@@ -1,5 +1,6 @@
 #include "pl_table_variable.hpp"
 
+#include "pl_marks.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -114,9 +115,6 @@ void AddPlTable(SQLStatement &statement, const PlTable &table, shared_ptr<Column
 		throw InternalException("plducksql: a statement without a query reads a table variable");
 	}
 	auto &tables = node->cte_map.map;
-	if (tables.find(table.name) != tables.end()) {
-		return;
-	}
 	const Identifier number("0_plducksql_call");
 	const Identifier source("0_plducksql_rows");
 	auto select = make_uniq<SelectNode>();
@@ -137,7 +135,7 @@ void AddPlTable(SQLStatement &statement, const PlTable &table, shared_ptr<Column
 
 	// the first one: those of the statement may read it
 	CommonTableExpressionMap result;
-	result.map.insert(table.name, std::move(info));
+	result.map.insert(MarkTableName(table.name), std::move(info));
 	for (auto &entry : tables) {
 		result.map.insert(entry.first, std::move(entry.second));
 	}

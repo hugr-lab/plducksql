@@ -3,13 +3,23 @@
 #include "pl_error.hpp"
 #include "pl_executor.hpp"
 #include "pl_grammar.hpp"
+#include "pl_marks.hpp"
 #include "pl_variables.hpp"
 #include "plducksql_extension.hpp"
 #include "test.hpp"
 
 #include "core_functions_extension.hpp"
+#include "duckdb/parser/expression/columnref_expression.hpp"
+#include "duckdb/parser/expression/comparison_expression.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -20,8 +30,7 @@
 using namespace plducksql;
 
 static unique_ptr<PlProgram> Compile(Connection &con, const string &body, const vector<PlParameter> &parameters) {
-	return CompilePlPlan(*con.context, BuildPlPlan(ParsePlBlock(*con.context, body)), body,
-	                     {Identifier(), parameters, {}});
+	return CompilePlBlock(*con.context, ParsePlBlock(*con.context, body), body, {Identifier(), parameters, {}});
 }
 
 //! Rows that turn a different number of times, go into different branches and leave at different places
@@ -240,7 +249,7 @@ END)";
 	auto block = ParsePlBlock(*con.context, body);
 	ReplaceQueries replace(*con.context);
 	replace.VisitNode(*block);
-	auto program = CompilePlPlan(*con.context, BuildPlPlan(std::move(block)), body);
+	auto program = CompilePlBlock(*con.context, std::move(block), body);
 	auto executor = make_uniq<PlExecutor>(*con.context, *program, 1);
 	executor->Run();
 	CheckEqual(executor->frame.GetValue(2, 0).ToString() + executor->frame.GetValue(3, 0).ToString(), "77",
@@ -248,6 +257,78 @@ END)";
 	executor.reset();
 	Check(con.Query("FROM made")->HasError(), "an original statement ran");
 	con.Rollback();
+}
+
+//! Adds a condition to every query that reads the table "sales", as a platform with rules for rows does
+class AddCondition : public PlVisitor {
+public:
+	void VisitStatement(unique_ptr<SQLStatement> &statement) override {
+		if (statement->type == StatementType::SELECT_STATEMENT) {
+			Query(*statement->Cast<SelectStatement>().node);
+		} else if (statement->type == StatementType::INSERT_STATEMENT) {
+			Query(*statement->Cast<InsertStatement>().node->select_statement->node);
+		}
+	}
+	void VisitExpression(unique_ptr<ParsedExpression> &expression) override {
+		if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			Query(*expression->Cast<SubqueryExpression>().SubqueryMutable()->node);
+		}
+	}
+
+private:
+	static void Query(QueryNode &node) {
+		auto &select = node.Cast<SelectNode>();
+		if (select.from_table->type != TableReferenceType::BASE_TABLE ||
+		    select.from_table->Cast<BaseTableRef>().Table() != Identifier("sales")) {
+			return;
+		}
+		unique_ptr<ParsedExpression> condition = make_uniq<ComparisonExpression>(
+		    ExpressionType::COMPARE_EQUAL, make_uniq<ColumnRefExpression>("tenant"), ConstantExpression::Integer(1));
+		if (select.where_clause) {
+			condition = make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND, std::move(condition),
+			                                             std::move(select.where_clause));
+		}
+		select.where_clause = std::move(condition);
+	}
+};
+
+//! A column that comes in after the names are marked is a column, whatever variables there are
+static void TestAddedColumns(Connection &con) {
+	con.Query("CREATE TABLE sales AS FROM (VALUES (1, 10), (1, 5), (2, 20)) v(tenant, v)");
+	const vector<pair<string, string>> bodies = {
+	    {"BEGIN n := SELECT sum(v) FROM sales; END", "a query"},
+	    {"BEGIN n := (SELECT sum(v) FROM sales WHERE v > 0); END", "an expression"},
+	    {"BEGIN FOR i IN SELECT v FROM sales LOOP n := coalesce(n, 0) + i; END LOOP; END", "a loop"},
+	    {"BEGIN INSERT INTO sold SELECT v FROM sales; n := SELECT sum(v) FROM sold; END", "a table variable"},
+	    {"BEGIN BEGIN t; AT t INTO n DO n := SELECT sum(v) FROM sales; END AT; COMMIT t; END", "a transaction"},
+	};
+	for (auto &entry : bodies) {
+		// the variable has the name of the column, with another value
+		auto body = "DECLARE n INT; tenant INT := 2; sales INT; sold TABLE (v INT); t TRANSACTION; " + entry.first;
+		auto run = [&](bool is_marked) {
+			con.BeginTransaction();
+			string result;
+			try {
+				auto block = ParsePlBlock(*con.context, body);
+				if (is_marked) {
+					MarkPlNames(*block, body);
+				}
+				AddCondition platform;
+				platform.VisitNode(*block);
+				auto program = CompilePlBlock(*con.context, std::move(block), body);
+				PlExecutor executor(*con.context, *program, 1);
+				executor.Run();
+				result = executor.frame.GetValue(2, 0).ToString();
+			} catch (std::exception &ex) {
+				result = ErrorData(ex).RawMessage();
+			}
+			con.Rollback();
+			return result;
+		};
+		CheckEqual(run(true), "15", "a column added to " + entry.second);
+		Check(StringUtil::Contains(run(false), "tenant"), "without marks the names meet in " + entry.second);
+	}
+	con.Query("DROP TABLE sales");
 }
 
 //! Blocks that fail beside a big join of another connection, and one that is always right
@@ -294,16 +375,18 @@ static void TestInsertedValues(Connection &con) {
 	vector<PlQueryVariable> variables;
 	vector<Value> values;
 	for (idx_t i = 0; i < made->ColumnCount(); i++) {
-		variables.push_back({made->GetNames()[i], made->GetTypes()[i], true, Identifier("lab")});
+		variables.push_back({made->GetNames()[i], made->GetTypes()[i], Identifier("lab")});
 		values.push_back(row->GetValue(i, 0));
 	}
 	for (idx_t i = 0; i < values.size(); i++) {
-		auto name = variables[i].name.GetIdentifierName();
+		auto name = SQLIdentifier::ToString(MarkVariableName(variables[i].name));
+		auto labelled =
+		    SQLIdentifier::ToString(MarkVariableName(Identifier("lab"))) + "." + variables[i].name.GetIdentifierName();
 		for (auto &text : {"SELECT " + name,
-		                   "SELECT lab." + name + " AS other WHERE lab." + name + " IS NOT DISTINCT FROM " + name}) {
+		                   "SELECT " + labelled + " AS other WHERE " + labelled + " IS NOT DISTINCT FROM " + name}) {
 			Parser parser(*con.context);
 			parser.ParseQuery(text);
-			auto marked = MarkVariables(*parser.statements[0], variables, false, values);
+			auto marked = MarkVariables(*parser.statements[0], variables, values);
 			Check(marked.used.empty() && parser.statements[0]->named_param_map.empty(), text + ": a parameter is left");
 			auto result = con.Query(std::move(parser.statements[0]));
 			if (result->HasError()) {
@@ -393,8 +476,7 @@ static void TestProcedure(DuckDB &db) {
 	    {},
 	    {},
 	    true};
-	auto program =
-	    CompilePlPlan(*con.context, BuildPlPlan(ParsePlFunctionBody(*con.context, body, signature)), body, signature);
+	auto program = CompilePlBlock(*con.context, ParsePlFunctionBody(*con.context, body, signature), body, signature);
 	for (int32_t n : {-1, 5}) {
 		PlExecutor executor(*con.context, *program, 1);
 		executor.frame.data[0].SetValue(0, Value::INTEGER(n));
@@ -584,6 +666,7 @@ void TestExecutor() {
 	TestSqlStates(db);
 	TestCounterBesideWrites(con);
 	TestReplacedQueries(con);
+	TestAddedColumns(con);
 	TestInsertedValues(con);
 	TestSource();
 	TestCancel(con, "DO $$ DECLARE i BIGINT := 0; BEGIN LOOP i := i + 1; END LOOP; END $$");

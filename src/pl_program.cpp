@@ -1,6 +1,7 @@
 #include "pl_program.hpp"
 
 #include "pl_error.hpp"
+#include "pl_marks.hpp"
 #include "pl_procedure.hpp"
 #include "pl_variables.hpp"
 
@@ -49,7 +50,8 @@ protected:
 			if (!result.HasError() || IsVariable(name)) {
 				return result;
 			}
-			return BindResult(BinderException(location, "there is no variable \"%s\"", name.GetIdentifierName()));
+			return BindResult(
+			    BinderException(location, "there is no variable \"%s\"", WithoutMarks(name.GetIdentifierName())));
 		}
 		default:
 			return ExpressionBinder::BindExpression(expr, depth, root_expression);
@@ -69,7 +71,7 @@ protected:
 private:
 	bool IsVariable(const Identifier &name) const {
 		for (auto &variable : variables) {
-			if (variable.name == name) {
+			if (MarkVariableName(variable.name) == name) {
 				return true;
 			}
 		}
@@ -93,10 +95,12 @@ void ColumnsToSlots(unique_ptr<Expression> &expression, const vector<PlVisibleVa
 //! Takes the labels off: without a query there is nothing but variables
 void RemoveLabels(ParsedExpression &expression, const vector<PlQueryVariable> &variables) {
 	ParsedExpressionIterator::VisitExpressionMutable<ColumnRefExpression>(expression, [&](ColumnRefExpression &column) {
-		auto &names = column.ColumnNamesMutable();
+		auto names = GetVariableNames(column.ColumnNames());
 		idx_t index;
-		if (FindVariable(names, variables, false, index) == 2) {
-			names.erase_at(0);
+		if (names && FindVariable(*names, variables, index) == 2) {
+			names->erase_at(0);
+			(*names)[0] = MarkVariableName((*names)[0]);
+			column.ColumnNamesMutable() = std::move(*names);
 		}
 	});
 }
@@ -133,7 +137,7 @@ public:
 
 	void Compile(PlPlanNode &plan, const PlSignature &signature) {
 		for (auto &parameter : signature.parameters) {
-			variables.push_back({parameter.name, AddSlot(parameter.type), true, signature.name});
+			variables.push_back({parameter.name, AddSlot(parameter.type), signature.name});
 		}
 		program.found_slot = AddSlot(LogicalType::BOOLEAN);
 		program.row_count_slot = AddSlot(LogicalType::BIGINT);
@@ -184,12 +188,6 @@ private:
 		//! What BEGIN takes
 		vector<PlCrossing> kept;
 		vector<Identifier> names;
-	};
-
-	//! A variable around an AT that the AT does not see
-	struct Hidden {
-		PlQueryVariable variable;
-		bool is_table;
 	};
 
 	void CheckFunction() const {
@@ -305,8 +303,8 @@ private:
 			                               return variable.name == state || variable.name == message;
 		                               }),
 		                variables.end());
-		variables.push_back({state, program.tries[index].state_slot, true, Identifier()});
-		variables.push_back({message, program.tries[index].message_slot, true, Identifier()});
+		variables.push_back({state, program.tries[index].state_slot, Identifier()});
+		variables.push_back({message, program.tries[index].message_slot, Identifier()});
 		handling.push_back(index);
 		Nodes(block.children);
 		handling.pop_back();
@@ -366,7 +364,6 @@ private:
 		step.inner->body = program.body;
 		step.inner->name = program.name;
 		Compiler inner(context, *step.inner, location);
-		inner.inside = node.transaction;
 		for (idx_t i = 0; type == PlStepType::AT_TRANSACTION && i < transaction.kept.size(); i++) {
 			step.kept.push_back(Cross(inner, transaction.kept[i], transaction.names[i], true));
 		}
@@ -375,15 +372,6 @@ private:
 		}
 		for (auto &name : node.targets) {
 			step.outputs.push_back(Cross(inner, name, false));
-		}
-		for (auto &variable : VisibleVariables()) {
-			if (variable.in_query) {
-				inner.hidden.push_back(
-				    {{variable.name, program.slots[variable.slot], variable.in_query, variable.label}, false});
-			}
-		}
-		for (auto table : visible_tables) {
-			inner.hidden.push_back({{program.tables[table].name, LogicalType::SQLNULL, false, Identifier()}, true});
 		}
 		inner.program.found_slot = inner.AddSlot(LogicalType::BOOLEAN);
 		inner.program.row_count_slot = inner.AddSlot(LogicalType::BIGINT);
@@ -415,7 +403,7 @@ private:
 		if (records.count(crossing.outside) > 0) {
 			inner.records.insert(crossing.inside);
 		}
-		PlVisibleVariable variable {name, crossing.inside, true, Identifier()};
+		PlVisibleVariable variable {name, crossing.inside, Identifier()};
 		variable.is_input = is_input;
 		inner.variables.push_back(std::move(variable));
 		return crossing;
@@ -428,52 +416,6 @@ private:
 			}
 		}
 		throw InternalException("plducksql: an unknown variable crosses the border of a transaction");
-	}
-
-	//! Finds the names of variables that an AT does not see
-	void CheckHidden(const SQLStatement &statement, bool is_expression) const {
-		if (hidden.empty()) {
-			return;
-		}
-		vector<PlQueryVariable> outside;
-		for (auto &entry : hidden) {
-			if (entry.is_table || IsKnown(entry.variable.name)) {
-				continue;
-			}
-			outside.push_back(entry.variable);
-			// r.x in a query may be a column of a table r
-			outside.back().type = is_expression ? LogicalType(LogicalTypeId::STRUCT) : LogicalType::INTEGER;
-		}
-		auto marked = MarkVariables(*statement.Copy(), outside, is_expression);
-		if (!marked.used.empty()) {
-			ThrowHidden(outside[marked.used[0].index].name);
-		}
-		for (auto &entry : hidden) {
-			auto &name = entry.variable.name;
-			if (entry.is_table && !FindTable(name).IsValid() && marked.ctes.count(name) == 0 &&
-			    (marked.tables.count(name) > 0 || marked.changed_tables.count(name) > 0)) {
-				ThrowHidden(name);
-			}
-		}
-	}
-
-	void CheckHidden(const ParsedExpression &expression) const {
-		if (!hidden.empty()) {
-			CheckHidden(*MakeSelect(expression.Copy()), true);
-		}
-	}
-
-	bool IsKnown(const Identifier &name) const {
-		return std::any_of(variables.begin(), variables.end(),
-		                   [&](const PlVisibleVariable &variable) { return variable.name == name; });
-	}
-
-	[[noreturn]] void ThrowHidden(const Identifier &name) const {
-		throw BinderException(
-		    location,
-		    "the variable \"%s\" is not visible in the transaction \"%s\": add it to USING, or write a column "
-		    "of this name with its table",
-		    name.GetIdentifierName(), inside.GetIdentifierName());
 	}
 
 	void Table(PlPlanNode &node) {
@@ -507,8 +449,8 @@ private:
 	void Sql(PlPlanNode &node) {
 		if (node.statement->type == StatementType::INSERT_STATEMENT) {
 			auto &insert = node.statement->Cast<InsertStatement>();
-			auto &name = insert.node->qualified_name;
-			auto table = name.Path().size() == 1 ? FindTable(name.Name()) : optional_idx();
+			auto name = GetTableVariable(insert.node->qualified_name);
+			auto table = name ? FindTable(*name) : optional_idx();
 			if (table.IsValid()) {
 				return Insert(insert, node.location, table.GetIndex());
 			}
@@ -598,13 +540,12 @@ private:
 		program.steps.back().is_record = records.count(slot) > 0;
 		if (node.declared_type) {
 			// only now: the value does not see its own variable
-			variables.push_back({name, slot, true, scopes.back().label});
+			variables.push_back({name, slot, scopes.back().label});
 		}
 	}
 
 	void Run(unique_ptr<SQLStatement> statement, QueryLocation location, vector<idx_t> targets, bool sets_state) {
 		PlStep step(PlStepType::RUN, location);
-		CheckHidden(*statement, !sets_state);
 		LookAtTables(step, *statement);
 		step.statement = std::move(statement);
 		step.targets = std::move(targets);
@@ -626,7 +567,6 @@ private:
 		for (auto &argument : node.arguments) {
 			auto &expression = argument.GetExpressionMutable();
 			if (!expression->HasSubquery()) {
-				CheckHidden(*expression);
 				if (!ReadsUnknown(*expression, VisibleVariables())) {
 					// for its mistakes, the type comes with the procedure
 					BindPlExpression(context, expression->Copy(), LogicalType(LogicalTypeId::INVALID),
@@ -637,7 +577,7 @@ private:
 			// a query runs before the call. Its type is not known yet, so it goes into a record of one column
 			const Identifier column("value");
 			PlVisibleVariable result {Identifier("0_plducksql_argument_" + to_string(results.size())),
-			                          AddSlot(LogicalType(LogicalTypeId::UNKNOWN)), true, Identifier(), true};
+			                          AddSlot(LogicalType(LogicalTypeId::UNKNOWN)), Identifier(), true};
 			vector<FunctionArgument> fields;
 			fields.emplace_back(column, std::move(expression));
 			auto record = make_uniq<FunctionExpression>(
@@ -645,7 +585,7 @@ private:
 			    std::move(fields));
 			RunExpression(std::move(record), node.location, result.slot);
 			program.steps.back().is_record = true;
-			expression = make_uniq<ColumnRefExpression>(column, result.name);
+			expression = make_uniq<ColumnRefExpression>(column, MarkVariableName(result.name));
 			results.push_back(std::move(result));
 		}
 		step.arguments = std::move(node.arguments);
@@ -659,8 +599,8 @@ private:
 	}
 
 	//! Finds the table variables of a statement, and what it may not do
-	void LookAtTables(PlStep &step, const SQLStatement &statement) const {
-		auto marked = MarkVariables(*statement.Copy(), {}, false);
+	void LookAtTables(PlStep &step, SQLStatement &statement) const {
+		auto marked = LookAtStatement(statement);
 		for (auto table : visible_tables) {
 			auto &name = program.tables[table].name;
 			if (marked.changed_tables.count(name) > 0) {
@@ -673,9 +613,7 @@ private:
 				continue;
 			}
 			step.tables.push_back(table);
-			if (marked.ctes.count(name) == 0) {
-				step.named_tables.push_back(table);
-			}
+			step.named_tables.push_back(table);
 		}
 		if (program.is_function && marked.writes) {
 			throw BinderException(step.location, "a function only reads: a statement that writes needs a procedure");
@@ -734,7 +672,6 @@ private:
 		auto open = program.steps.size();
 		PlStep open_step(PlStepType::OPEN, node.location);
 		open_step.statement = std::move(node.children[0]->statement);
-		CheckHidden(*open_step.statement, false);
 		LookAtTables(open_step, *open_step.statement);
 		open_step.is_counter = IsCounter(*open_step.statement);
 		open_step.by_column = node.by_column;
@@ -747,7 +684,7 @@ private:
 		}
 		for (auto &target : node.targets) {
 			open_step.targets.push_back(AddSlot(LogicalType(LogicalTypeId::UNKNOWN)));
-			variables.push_back({target, open_step.targets.back(), true, node.label});
+			variables.push_back({target, open_step.targets.back(), node.label});
 		}
 		auto targets = open_step.targets;
 		auto is_record = open_step.is_record;
@@ -911,8 +848,8 @@ private:
 		for (auto &variable : result) {
 			variable.is_record = records.count(variable.slot) > 0;
 		}
-		result.push_back({Identifier("found"), program.found_slot, false, Identifier()});
-		result.push_back({Identifier("row_count"), program.row_count_slot, false, Identifier()});
+		result.push_back({Identifier("found"), program.found_slot, Identifier()});
+		result.push_back({Identifier("row_count"), program.row_count_slot, Identifier()});
 		return result;
 	}
 
@@ -926,7 +863,6 @@ private:
 			step.unbound.push_back(nullptr);
 			return;
 		}
-		CheckHidden(*expression);
 		auto visible = VisibleVariables();
 		if (type.id() == LogicalTypeId::UNKNOWN || ReadsUnknown(*expression, visible)) {
 			step.expressions.push_back(nullptr);
@@ -944,9 +880,10 @@ private:
 		ParsedExpressionIterator::VisitExpression<ColumnRefExpression>(
 		    expression, [&](const ColumnRefExpression &column) {
 			    // the first name may be a label
-			    auto &names = column.ColumnNames();
+			    auto names = GetVariableNames(column.ColumnNames());
 			    for (auto &variable : visible) {
-				    auto is_named = variable.name == names[0] || (names.size() > 1 && variable.name == names[1]);
+				    auto is_named =
+				        names && (variable.name == (*names)[0] || (names->size() > 1 && variable.name == (*names)[1]));
 				    result = result || (is_named && program.slots[variable.slot].id() == LogicalTypeId::UNKNOWN);
 			    }
 		    });
@@ -965,9 +902,6 @@ private:
 	//! The handlers around the current place
 	vector<idx_t> handling;
 	vector<Transaction> transactions;
-	//! In AT: the name of its transaction, and what is not visible
-	Identifier inside;
-	vector<Hidden> hidden;
 };
 
 } // namespace
@@ -981,9 +915,9 @@ unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<Parse
 	vector<LogicalType> types;
 	vector<PlQueryVariable> variables;
 	for (auto &variable : visible) {
-		names.push_back(variable.name);
+		names.push_back(MarkVariableName(variable.name));
 		types.push_back(slots[variable.slot]);
-		variables.push_back({variable.name, types.back(), true, variable.label});
+		variables.push_back({variable.name, types.back(), variable.label});
 	}
 	RemoveLabels(*expression, variables);
 	binder->bind_context.AddGenericBinding(table_index, Identifier(VARIABLES), names, types);
@@ -1006,8 +940,10 @@ void CheckHasType(const Identifier &variable, const LogicalType &type) {
 	}
 }
 
-unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNode> plan, const string &body,
-                                    const PlSignature &signature) {
+unique_ptr<PlProgram> CompilePlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
+                                     const PlSignature &signature) {
+	MarkPlNames(*block, body, signature);
+	auto plan = BuildPlPlan(std::move(block));
 	auto program = make_uniq<PlProgram>();
 	program->body = body;
 	program->name = signature.name;

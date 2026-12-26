@@ -1,5 +1,7 @@
 #include "pl_error.hpp"
 
+#include "pl_marks.hpp"
+
 #include "pl_connection.hpp"
 
 #include "duckdb/common/numeric_utils.hpp"
@@ -196,7 +198,7 @@ ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const s
 		// in a function that this body calls
 		return error;
 	}
-	auto message = WithoutPlace(error.RawMessage());
+	auto message = WithoutMarks(WithoutPlace(error.RawMessage()));
 	if (error.ExtraInfo().find("position") == error.ExtraInfo().end()) {
 		error.AddQueryLocation(location);
 	}
@@ -210,7 +212,7 @@ ErrorData ErrorAtPlace(const std::exception &ex, QueryLocation location, const s
 	if (!name.empty()) {
 		info[PROCEDURE] = name.GetIdentifierName();
 	}
-	return WithInfo(error, info, error.RawMessage());
+	return WithInfo(error, info, WithoutMarks(error.RawMessage()));
 }
 
 string GetPlMessage(const ErrorData &error) {

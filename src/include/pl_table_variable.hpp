@@ -27,9 +27,8 @@ unique_ptr<SelectStatement> TakeInsertedQuery(InsertStatement &statement, const 
 //! The values of VALUES (a, b) with a single row and without a query inside. Otherwise nothing
 optional_ptr<vector<unique_ptr<ParsedExpression>>> GetSingleRow(InsertStatement &statement);
 
-//! Lets the statement read the table by its bare name: WITH t AS (<the rows with this number of a call>). So a CTE of
-//! the statement with that name hides it, as it hides a table of the database. The first column of the rows is the
-//! number
+//! Lets the statement read the table by its marked name: WITH <name> AS (<the rows with this number of a call>). The
+//! first column of the rows is the number
 void AddPlTable(SQLStatement &statement, const PlTable &table, shared_ptr<ColumnDataCollection> rows,
                 unique_ptr<ParsedExpression> call);
 

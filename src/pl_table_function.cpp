@@ -51,7 +51,7 @@ struct RowsState : public GlobalTableFunctionState {
 		home = make_uniq<PlConnection>(context, call.path);
 		auto &names = home->GetContext();
 		auto block = ParsePlFunctionBody(names, call.object.body, call.signature);
-		program = CompilePlPlan(names, BuildPlPlan(std::move(block)), call.object.body, call.signature);
+		program = CompilePlBlock(names, std::move(block), call.object.body, call.signature);
 		executor = make_uniq<PlExecutor>(names, *program, 1);
 		for (idx_t i = 0; i < call.arguments.size(); i++) {
 			executor->frame.data[i].SetValue(0, call.arguments[i]);

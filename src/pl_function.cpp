@@ -92,7 +92,7 @@ struct CallData : public FunctionData {
 		const lock_guard<mutex> guard(lock);
 		if (!program) {
 			auto block = ParsePlFunctionBody(home, body, signature);
-			program = CompilePlPlan(home, BuildPlPlan(std::move(block)), body, signature);
+			program = CompilePlBlock(home, std::move(block), body, signature);
 		}
 		return *program;
 	}
@@ -633,7 +633,7 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 		}
 	}
 	// only now: the body may call the function itself. An error takes the macro away again
-	CompilePlPlan(home_context, BuildPlPlan(std::move(block)), definition.body, signature);
+	CompilePlBlock(home_context, std::move(block), definition.body, signature);
 }
 
 bool IsRepeatableCall(const Identifier &function) {
