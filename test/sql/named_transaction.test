@@ -679,12 +679,12 @@ DO $$ DECLARE t TRANSACTION; BEGIN t := 1; END $$;
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t DO IF x > 1 THEN END IF; END AT; END $$;
 ----
-the variable "x" is not visible in AT "t": add it to USING
+the variable "x" is not visible in the transaction "t": add it to USING
 
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t INSERT INTO log SELECT i, '' FROM keys WHERE i = x; END $$;
 ----
-the variable "x" is not visible in AT "t": add it to USING
+the variable "x" is not visible in the transaction "t": add it to USING
 
 # a column of the same name is written with its table, also when the variable is a record
 statement error
@@ -700,22 +700,22 @@ END $$;
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t FOR i IN SELECT x LOOP END LOOP; END $$;
 ----
-the variable "x" is not visible in AT "t": add it to USING
+the variable "x" is not visible in the transaction "t": add it to USING
 
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t CALL note(x::VARCHAR, x); END $$;
 ----
-the variable "x" is not visible in AT "t": add it to USING
+the variable "x" is not visible in the transaction "t": add it to USING
 
 statement error
 DO $$ DECLARE t TRANSACTION; x TABLE (i INT); BEGIN BEGIN t; AT t INSERT INTO log SELECT i, '' FROM x; END $$;
 ----
-the variable "x" is not visible in AT "t": add it to USING
+the variable "x" is not visible in the transaction "t": add it to USING
 
 statement error
 DO $$ DECLARE t TRANSACTION; x TABLE (i INT); BEGIN BEGIN t; AT t INSERT INTO x VALUES (1); END $$;
 ----
-the variable "x" is not visible in AT "t": add it to USING
+the variable "x" is not visible in the transaction "t": add it to USING
 
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t x := 1; END $$;
@@ -730,22 +730,22 @@ DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t DO DECLARE x INT := 1; B
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t USING x x := 1; END $$;
 ----
-"x" came in through USING and cannot be set in AT
+"x" came in through USING and cannot be set
 
 statement error
 DO $$ DECLARE t TRANSACTION; x TABLE (i INT); BEGIN BEGIN t USING x; AT t INSERT INTO x VALUES (1); END $$;
 ----
-"x" came in through USING and cannot be set in AT
+"x" came in through USING and cannot be set
 
 statement error
 DO $$ DECLARE t TRANSACTION; r RECORD; BEGIN BEGIN t USING r; AT t FOR r IN SELECT 1 LOOP END LOOP; END $$;
 ----
-"r" came in through USING and cannot be set in AT
+"r" came in through USING and cannot be set
 
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t USING x CALL note('a', x); COMMIT t; END $$;
 ----
-"x" came in through USING and cannot be set in AT
+"x" came in through USING and cannot be set
 
 statement error
 DO $$ DECLARE t TRANSACTION; x INT; BEGIN BEGIN t; AT t USING x INTO x SELECT 1; END $$;
@@ -784,17 +784,17 @@ there is no variable "sqlerrm"
 statement error
 DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t RETURN; END $$;
 ----
-RETURN cannot leave AT
+RETURN cannot leave the transaction "t"
 
 statement error
 CREATE PROCEDURE p() RETURNS TABLE (i INT) AS $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t RETURN NEXT 1; END $$;
 ----
-RETURN NEXT cannot leave AT
+RETURN NEXT cannot leave the transaction "t"
 
 statement error
 DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; LOOP AT t EXIT; END LOOP; END $$;
 ----
-EXIT cannot leave AT
+EXIT cannot leave the transaction "t"
 
 statement error
 DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; EXCEPTION WHEN OTHERS THEN AT t RAISE; END $$;
@@ -804,9 +804,9 @@ RAISE without an error of its own is allowed only in an EXCEPTION
 statement error
 DO $$ DECLARE t TRANSACTION; u TRANSACTION; BEGIN BEGIN t; AT t BEGIN u; END $$;
 ----
-is one transaction, no other can be used in it
+no other transaction can be used in "t"
 
 statement error
 DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t DO DECLARE u TRANSACTION; BEGIN END; END AT; END $$;
 ----
-a transaction cannot be declared in AT
+a transaction cannot be declared in another one

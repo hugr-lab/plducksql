@@ -719,3 +719,38 @@ statement error
 CALL small();
 ----
 INT8
+
+# --- an expression that writes: the procedure's own transaction has to know ------------------------------------
+
+statement ok
+CREATE SEQUENCE numbers;
+
+statement ok
+CREATE PROCEDURE next_number(OUT n BIGINT) AS $$ BEGIN n := nextval('numbers'); END $$;
+
+query I
+CALL next_number(NULL);
+----
+1
+
+statement ok
+CREATE TABLE taken (n BIGINT);
+
+statement ok
+DO $$ DECLARE n BIGINT; BEGIN CALL next_number(n); INSERT INTO taken VALUES (n); END $$;
+
+query I
+FROM taken;
+----
+2
+
+statement ok
+BEGIN TRANSACTION READ ONLY;
+
+statement error
+CALL next_number(NULL);
+----
+read-only
+
+statement ok
+ROLLBACK;

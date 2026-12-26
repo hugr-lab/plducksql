@@ -87,6 +87,12 @@ struct PlOpenTransaction {
 	bool is_broken = false;
 };
 
+//! What the INTO of a transaction gives, in its order a value or a table. The rows are in the memory of the caller
+struct PlResults {
+	vector<Value> values;
+	vector<unique_ptr<PlRows>> tables;
+};
+
 //! Runs a program for up to a vector of rows at once: each row has variables and a place of its own, and the rows that
 //! are at the same step take it together. A block is one row
 //! Lives inside one transaction
@@ -252,7 +258,17 @@ private:
 	//! The procedure has ended
 	void EndCall(PlExecutor &callee, optional<ErrorData> &error);
 	void BeginTransaction(const PlStep &step);
+	void CheckClosed(const PlStep &step) const;
 	void RunAt(const PlStep &step);
+	void RunWhole(const PlStep &step);
+	//! Fresh, with the USING of the step
+	unique_ptr<PlOpenTransaction> OpenTransaction(const PlStep &step) const;
+	//! Runs the statements of the step in the transaction and returns its INTO
+	PlResults RunInside(PlOpenTransaction &open, const PlStep &step);
+	//! Sets the INTO: this does not fail
+	void TakeResults(const PlStep &step, PlResults &results);
+	//! Waits for a random time that grows with the number of tries
+	void Pause(idx_t tries) const;
 	void CommitTransaction(const PlStep &step);
 	//! At the end of a block, and when a jump to this step leaves it: undoes what is still open, which is an error
 	void EndTransactions(idx_t next);

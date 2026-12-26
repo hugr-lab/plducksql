@@ -10,6 +10,7 @@
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/exception/parser_exception.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_config.hpp"
@@ -382,6 +383,9 @@ private:
 			                      "a block runs in the transaction of its caller, it cannot begin or end that one: "
 			                      "DECLARE t TRANSACTION, then BEGIN t and COMMIT t");
 		}
+		if (rule("PlWhole")) {
+			return WholeTransaction(list, location);
+		}
 		if (rule("PlBegin") || rule("PlAt") || rule("PlAtStatement") || rule("PlCommitNamed") ||
 		    rule("PlRollbackNamed")) {
 			return Transaction(list, location);
@@ -465,6 +469,36 @@ private:
 			}
 		}
 		return std::move(result);
+	}
+
+	// PlWhole <- 'TRANSACTION' ColId PlUsing? PlInto? PlRetry? 'DO' PlStatement* PlException? 'END' 'TRANSACTION' ';'
+	unique_ptr<PlNode> WholeTransaction(ListParseResult &list, QueryLocation location) {
+		auto result = make_uniq<PlTransaction>(location, PlTransactionKind::WHOLE);
+		result->name = Name(list.GetChild(1));
+		result->inputs = CrossingNames(list.GetChild(2));
+		result->outputs = CrossingNames(list.GetChild(3));
+		auto &retry = list.Child<OptionalParseResult>(4);
+		if (retry.HasResult()) {
+			// PlRetry <- 'RETRY' NumberLiteral
+			auto &number = retry.GetResult().Cast<ListParseResult>().GetChild(1);
+			auto text = number.Cast<NumberParseResult>().number;
+			uint32_t retries;
+			if (!TryCast::Operation<string_t, uint32_t>(string_t(text), retries, true) ||
+			    !StringUtil::CharacterIsDigit(text.back()) || StringUtil::Contains(text, ".")) {
+				throw ParserException(number.GetLocation(), "RETRY needs a whole number, not %s", text);
+			}
+			result->retries = retries;
+		}
+		result->statements = Statements(list.GetChild(6));
+		auto handlers = Handlers(list.GetChild(7));
+		if (handlers.empty()) {
+			return std::move(result);
+		}
+		// they run in the transaction of the caller when this one is undone: as those of a block around it
+		auto block = make_uniq<PlBlock>(location);
+		block->statements.push_back(std::move(result));
+		block->handlers = std::move(handlers);
+		return std::move(block);
 	}
 
 	// PlUsing <- 'USING' List(ColId)
@@ -939,7 +973,7 @@ public:
 //! The end of each statement is in its rule: a rule that stops halfway gives way to the next one
 constexpr const char *STATEMENT_RULE =
     "PlStatement <- PlTransaction / PlLeavingBlock / PlBegin / PlInnerBlock / PlAt / PlAtStatement / PlCommitNamed / "
-    "PlRollbackNamed / "
+    "PlRollbackNamed / PlWhole / "
     "PlIf / PlLoop / PlWhile / PlFor / PlForRow / PlExit / PlContinue / "
     "PlReturnNext / PlReturnCall / PlReturnQuery / PlReturn / PlRaiseAgain / PlRaise / PlAssignCall / PlAssignQuery / "
     "PlAssignRow / "
@@ -978,6 +1012,8 @@ constexpr const char *BODY_RULES[] = {
     "PlAtStatement <- 'AT' ColId PlUsing? PlInto? PlStatement",
     "PlCommitNamed <- 'COMMIT' ColId ';'",
     "PlRollbackNamed <- 'ROLLBACK' ColId ';'",
+    "PlWhole <- 'TRANSACTION' ColId PlUsing? PlInto? PlRetry? 'DO' PlStatement* PlException? 'END' 'TRANSACTION' ';'",
+    "PlRetry <- 'RETRY' NumberLiteral",
     "PlUsing <- 'USING' List(ColId)",
     "PlInto <- 'INTO' List(ColId)",
     "PlIf <- 'IF' Expression 'THEN' PlStatement* PlElsif* PlElse? 'END' 'IF' ';'",

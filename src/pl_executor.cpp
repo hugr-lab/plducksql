@@ -8,6 +8,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
@@ -24,6 +25,8 @@
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 namespace plducksql {
 
@@ -218,6 +221,9 @@ shared_ptr<PlRows> PlExecutor::GetSharedTable(idx_t index) {
 }
 
 void PlExecutor::Run() {
+	// what the expressions write, as nextval() does. DuckDB takes a COMMIT of a write that it was not told about for a
+	// broken database, and closes it
+	StartWrites(program.properties);
 	reference<PlExecutor> top(*this);
 	optional<ErrorData> error;
 	while (true) {
@@ -466,6 +472,8 @@ void PlExecutor::Execute(const PlStep &step) {
 		return BeginTransaction(step);
 	case PlStepType::AT_TRANSACTION:
 		return RunAt(step);
+	case PlStepType::WHOLE_TRANSACTION:
+		return RunWhole(step);
 	case PlStepType::COMMIT_TRANSACTION:
 		return CommitTransaction(step);
 	case PlStepType::ROLLBACK_TRANSACTION:
@@ -1533,27 +1541,34 @@ void PlExecutor::EndTransactions(idx_t next) {
 }
 
 void PlExecutor::BeginTransaction(const PlStep &step) {
-	auto &variable = program.transactions[step.transaction];
-	auto &name = variable.name.GetIdentifierName();
-	auto &open = transactions[step.transaction];
-	if (open) {
+	CheckClosed(step);
+	transactions[step.transaction] = OpenTransaction(step);
+	Advance();
+}
+
+void PlExecutor::CheckClosed(const PlStep &step) const {
+	if (transactions[step.transaction]) {
+		auto &name = program.transactions[step.transaction].name.GetIdentifierName();
 		MakePlError(StringUtil::Format("the transaction \"%s\" is already open", name), "25001").Throw();
 	}
-	CheckPlDepth(context, "transaction", name);
-	auto fresh = make_uniq<PlOpenTransaction>(context, variable.database);
+}
+
+unique_ptr<PlOpenTransaction> PlExecutor::OpenTransaction(const PlStep &step) const {
+	auto &variable = program.transactions[step.transaction];
+	CheckPlDepth(context, "transaction", variable.name.GetIdentifierName());
+	auto open = make_uniq<PlOpenTransaction>(context, variable.database);
 	for (auto &crossing : step.kept) {
 		if (crossing.is_table) {
 			// the variable may change before AT reads it
-			fresh->tables.push_back(make_shared_ptr<PlRows>(context, program.tables[crossing.outside].types));
-			fresh->tables.back()->AppendCopy(*tables[crossing.outside]);
-			fresh->values.emplace_back();
+			open->tables.push_back(make_shared_ptr<PlRows>(context, program.tables[crossing.outside].types));
+			open->tables.back()->AppendCopy(*tables[crossing.outside]);
+			open->values.emplace_back();
 		} else {
-			fresh->tables.emplace_back();
-			fresh->values.push_back(frame.data[crossing.outside].GetValue(0));
+			open->tables.emplace_back();
+			open->values.push_back(frame.data[crossing.outside].GetValue(0));
 		}
 	}
-	open = std::move(fresh);
-	Advance();
+	return open;
 }
 
 static void CheckOpen(const unique_ptr<PlOpenTransaction> &open, const Identifier &variable) {
@@ -1570,53 +1585,64 @@ static void CheckOpen(const unique_ptr<PlOpenTransaction> &open, const Identifie
 	}
 }
 
+PlResults PlExecutor::RunInside(PlOpenTransaction &open, const PlStep &step) {
+	// the calls in it have a stack of their own: procedures are found and run in the transaction
+	PlExecutor inner(open.home, *step.inner, 1, nullptr);
+	// taken for the variables that are set now, a run takes it itself
+	inner.row_count = 1;
+	inner.rows.set_index(0, 0);
+	for (idx_t i = 0; i < step.kept.size(); i++) {
+		auto &crossing = step.kept[i];
+		if (crossing.is_table) {
+			inner.tables[crossing.inside] = open.tables[i];
+		} else {
+			inner.SetValue(crossing.inside, open.values[i]);
+		}
+	}
+	for (auto &crossing : step.inputs) {
+		if (crossing.is_table) {
+			// nobody changes it before the end of this step
+			inner.tables[crossing.inside] = tables[crossing.outside];
+		} else {
+			inner.SetValue(crossing.inside, frame.data[crossing.outside].GetValue(0));
+		}
+	}
+	inner.Run();
+	PlResults results;
+	for (auto &crossing : step.outputs) {
+		if (crossing.is_table) {
+			// a loop may be reading the rows that are there now
+			FinishStreams(*tables[crossing.outside]);
+			results.tables.push_back(make_uniq<PlRows>(context, program.tables[crossing.outside].types));
+			results.tables.back()->AppendCopy(*inner.tables[crossing.inside]);
+			results.values.emplace_back();
+		} else {
+			results.tables.emplace_back();
+			results.values.push_back(inner.frame.data[crossing.inside].GetValue(0));
+		}
+	}
+	return results;
+}
+
+void PlExecutor::TakeResults(const PlStep &step, PlResults &results) {
+	for (idx_t i = 0; i < step.outputs.size(); i++) {
+		auto slot = step.outputs[i].outside;
+		if (step.outputs[i].is_table) {
+			tables[slot]->Clear();
+			tables[slot]->Append(*results.tables[i]);
+		} else {
+			SetValue(slot, results.values[i]);
+		}
+	}
+}
+
 void PlExecutor::RunAt(const PlStep &step) {
 	auto &open = transactions[step.transaction];
 	CheckOpen(open, program.transactions[step.transaction].name);
+	PlResults results;
 	optional<ErrorData> error;
 	try {
-		// the calls in it have a stack of their own: procedures are found and run in the transaction
-		PlExecutor inner(open->home, *step.inner, 1, nullptr);
-		// taken for the variables that are set now, a run takes it itself
-		inner.row_count = 1;
-		inner.rows.set_index(0, 0);
-		for (idx_t i = 0; i < step.kept.size(); i++) {
-			auto &crossing = step.kept[i];
-			if (crossing.is_table) {
-				inner.tables[crossing.inside] = open->tables[i];
-			} else {
-				inner.SetValue(crossing.inside, open->values[i]);
-			}
-		}
-		for (auto &crossing : step.inputs) {
-			if (crossing.is_table) {
-				// nobody changes it before the end of this step
-				inner.tables[crossing.inside] = tables[crossing.outside];
-			} else {
-				inner.SetValue(crossing.inside, frame.data[crossing.outside].GetValue(0));
-			}
-		}
-		inner.StartWrites(step.inner->properties);
-		inner.Run();
-		// what may fail comes first: the variables change all or not at all
-		vector<unique_ptr<PlRows>> copies;
-		for (auto &crossing : step.outputs) {
-			if (crossing.is_table) {
-				FinishStreams(*tables[crossing.outside]);
-				copies.push_back(make_uniq<PlRows>(context, program.tables[crossing.outside].types));
-				copies.back()->AppendCopy(*inner.tables[crossing.inside]);
-			}
-		}
-		idx_t copy_index = 0;
-		for (auto &crossing : step.outputs) {
-			if (crossing.is_table) {
-				auto &table = *tables[crossing.outside];
-				table.Clear();
-				table.Append(*copies[copy_index++]);
-			} else {
-				SetValue(crossing.outside, inner.frame.data[crossing.inside].GetValue(0));
-			}
-		}
+		results = RunInside(*open, step);
 	} catch (std::exception &ex) {
 		error = ErrorData(ex);
 	}
@@ -1625,7 +1651,59 @@ void PlExecutor::RunAt(const PlStep &step) {
 		open->is_broken = true;
 		ForgetFailedWrite(*error).Throw();
 	}
+	TakeResults(step, results);
 	Advance();
+}
+
+void PlExecutor::RunWhole(const PlStep &step) {
+	CheckClosed(step);
+	bool had_duplicate = false;
+	for (idx_t tries = 0;; tries++) {
+		PlResults results;
+		optional<ErrorData> error;
+		try {
+			// undone when an error leaves this place
+			auto open = OpenTransaction(step);
+			results = RunInside(*open, step);
+			open->home.connections.clear();
+			open->transaction.Commit();
+		} catch (std::exception &ex) {
+			error = ErrorData(ex);
+		}
+		if (!error) {
+			// it is committed: nothing from here on may lead to another try
+			TakeResults(step, results);
+			return Advance();
+		}
+		auto state = CanBeCaught(*error) ? GetSqlState(*error) : string();
+		// a key that somebody has inserted since the snapshot looks like a real duplicate: the next snapshot has it
+		auto is_duplicate = state == "23505" && !had_duplicate;
+		if (tries >= step.retries || (state != "40001" && state != "40P01" && !is_duplicate)) {
+			ForgetFailedWrite(*error).Throw();
+		}
+		had_duplicate = had_duplicate || is_duplicate;
+		Pause(tries);
+	}
+}
+
+void PlExecutor::Pause(idx_t tries) const {
+	constexpr idx_t FIRST_MS = 4;
+	constexpr idx_t LONGEST_MS = 1000;
+	constexpr int64_t SLICE_MS = 10;
+	auto longest = MinValue<idx_t>(FIRST_MS << MinValue<idx_t>(tries, 10), LONGEST_MS);
+	// not the generator of the caller: setseed() gives the same numbers however many tries there are
+	RandomEngine random;
+	auto end = std::chrono::steady_clock::now() +
+	           std::chrono::microseconds(static_cast<int64_t>(random.NextRandom() * 1000.0 * double(longest)));
+	while (true) {
+		context.BlockingInterruptCheck();
+		auto now = std::chrono::steady_clock::now();
+		if (now >= end) {
+			return;
+		}
+		std::this_thread::sleep_for(
+		    MinValue<std::chrono::steady_clock::duration>(end - now, std::chrono::milliseconds(SLICE_MS)));
+	}
 }
 
 void PlExecutor::SetValue(idx_t slot, const Value &value) {
@@ -1685,6 +1763,7 @@ void PlExecutor::Call(const PlStep &step) {
 	auto &state = GetCallState(step);
 	CheckCalledRows(step, *state.callee);
 	auto callee = make_uniq<PlExecutor>(*state.callee, *stack);
+	callee->StartWrites(callee->program.properties);
 	if (!state.inputs.empty()) {
 		state.result.Reset();
 		state.executor->Execute(GetInput(), state.result);
@@ -1813,9 +1892,8 @@ idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argumen
 				                      variable.name.GetIdentifierName());
 			}
 			if (variable.is_input) {
-				throw BinderException(
-				    "\"%s\" came in through USING and cannot be set in AT: take a result out with INTO",
-				    variable.name.GetIdentifierName());
+				throw BinderException("\"%s\" came in through USING and cannot be set: take a result out with INTO",
+				                      variable.name.GetIdentifierName());
 			}
 			if (variable.is_record) {
 				throw BinderException("the record \"%s\" cannot take the result \"%s\" of a procedure",
