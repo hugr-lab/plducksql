@@ -45,6 +45,28 @@ public:
 	}
 };
 
+//! Reads each statement of a connection through a rule of its own, as duckdb-acl does on a connection of a user
+class WrapGrammar : public GrammarExtension {
+public:
+	WrapGrammar() : GrammarExtension("wrap", "Every top-level statement") {
+	}
+	static arena_ptr<TransformResultValue> Finalize(PEGTransformer &transformer, ParseResult &parse_result) {
+		wrapped++;
+		auto statement =
+		    transformer.Transform<unique_ptr<SQLStatement>>(parse_result.Cast<ListParseResult>().GetChild(0));
+		return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(statement));
+	}
+	static arena_ptr<TransformProcess> Start(PEGTransformer &transformer, ParseResult &parse_result) {
+		return transformer.MakeProcess<FinalizeTransformProcess>(transformer, parse_result, Finalize);
+	}
+	vector<GrammarChange> GetChanges() const override {
+		return {GrammarChange::AddRule("WrapStatement <- Statement", Start),
+		        GrammarChange::ReplaceRule("TopLevelStatement <- WrapStatement? (';'+ / EndOfInput)")};
+	}
+	static idx_t wrapped;
+};
+idx_t WrapGrammar::wrapped = 0;
+
 //! Writes down what it meets and puts its own in place of every leaf
 class Replace : public PlVisitor {
 public:
@@ -103,6 +125,28 @@ static void TestOtherGrammar() {
 	Check(ErrorOf(late, "CALL add_grammar_extension('toy')").empty(), "the toy grammar is added");
 	Check(ErrorOf(late, "SELECT * FROM plducksql_plan('BEGIN SELECT ANSWER PLEASE; END')").empty(),
 	      "a grammar added after the load works in a body");
+}
+
+static void TestWrappedStatements() {
+	// before the language on the connection, and after it
+	for (auto is_first : {true, false}) {
+		DuckDB db;
+		Connection con(db);
+		if (!is_first) {
+			db.LoadStaticExtension<PlducksqlExtension>();
+		}
+		GrammarExtension::Register(*db.instance, make_shared_ptr<WrapGrammar>());
+		CheckEqual(ErrorOf(con, "CALL add_grammar_extension('wrap')"), "", "the wrapping grammar is switched on");
+		if (is_first) {
+			db.LoadStaticExtension<PlducksqlExtension>();
+		}
+		WrapGrammar::wrapped = 0;
+		CheckEqual(ErrorOf(con, "DO $$ DECLARE a INT; b INT; BEGIN IF true THEN a := SELECT 1; END IF; SELECT a;"
+		                        " EXECUTE 'b := $1; SELECT 2; IF b = 1 THEN SELECT 3; END IF' USING a, OUT b;"
+		                        " a := EXECUTE 'SELECT 4'; END $$"),
+		           "", "a body under a rule around statements");
+		Check(WrapGrammar::wrapped == 1, "a rule around statements sees the DO and nothing of its body");
+	}
 }
 
 static void TestWalk() {
@@ -212,6 +256,7 @@ static void TestTransactions() {
 void TestTree() {
 	TestConnections();
 	TestOtherGrammar();
+	TestWrappedStatements();
 	TestWalk();
 	TestRows();
 	TestHandlers();

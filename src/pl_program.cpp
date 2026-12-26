@@ -577,6 +577,7 @@ private:
 	PlDynamicStep TakeDynamic(PlDynamicSql &dynamic) {
 		program.has_dynamic = true;
 		PlDynamicStep result;
+		result.platform = dynamic.platform;
 		result.text_slot = AddSlot(LogicalType::VARCHAR);
 		SetSlot(result.text_slot, std::move(dynamic.text), dynamic.location);
 		vector<FunctionArgument> fields;

@@ -4,6 +4,7 @@
 #include "pl_function.hpp"
 #include "pl_grammar.hpp"
 #include "pl_marks.hpp"
+#include "pl_platform.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -680,10 +681,23 @@ PlSignature PlExecutor::ReadText(const PlStep &step, string &text, vector<Value>
 	return result;
 }
 
+unique_ptr<PlBlock> PlExecutor::ReadBlock(const PlStep &step, const string &text, const PlSignature &signature) const {
+	auto &platform = GetDynamic(step).platform;
+	if (platform) {
+		platform->CheckText(text);
+	}
+	auto block = ParsePlFunctionBody(context, text, signature);
+	if (platform) {
+		// what was checked is what runs: the text is not read again
+		CheckPlBlock(*block, text, platform, signature);
+	}
+	return block;
+}
+
 void PlExecutor::SetText(const PlStep &step, StepState &state) const {
 	state.values.clear();
 	auto signature = ReadText(step, state.text, state.values);
-	auto block = ParsePlFunctionBody(context, state.text, signature);
+	auto block = ReadBlock(step, state.text, signature);
 	MarkPlNames(*block, state.text, signature);
 	auto is_query = block->statements.size() == 1 && block->statements[0]->type == PlNodeType::SQL;
 	if (is_query) {
@@ -1860,7 +1874,7 @@ void PlExecutor::CallText(const PlStep &step) {
 	string text;
 	vector<Value> values;
 	auto signature = ReadText(step, text, values);
-	auto block = ParsePlFunctionBody(context, text, signature);
+	auto block = ReadBlock(step, text, signature);
 	shared_ptr<PlProgram> called = CompilePlBlock(context, std::move(block), text, signature);
 	auto callee = make_uniq<PlExecutor>(home, called, *stack);
 	callee->StartWrites(called->properties);

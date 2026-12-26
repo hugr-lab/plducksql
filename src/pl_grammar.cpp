@@ -5,6 +5,7 @@
 #include "pl_executor.hpp"
 #include "pl_function.hpp"
 #include "pl_plan.hpp"
+#include "pl_platform.hpp"
 #include "pl_procedure.hpp"
 #include "pl_program.hpp"
 
@@ -1216,6 +1217,15 @@ public:
 optional_ptr<PlBlock> GetPlBlock(SQLStatement &statement) {
 	auto data = GetBlockData(statement);
 	return data ? data->block.get() : nullptr;
+}
+
+bool CheckPlStatement(SQLStatement &statement, const shared_ptr<PlPlatform> &platform) {
+	auto data = GetBlockData(statement);
+	if (!data) {
+		return false;
+	}
+	CheckPlBlock(*data->block, data->body, platform);
+	return true;
 }
 
 unique_ptr<PlBlock> ParsePlBlock(ClientContext &context, const string &body) {

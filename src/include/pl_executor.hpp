@@ -191,6 +191,8 @@ private:
 	Value GetVariable(const PlStep &step, const StepState &state, idx_t index, idx_t row) const;
 	//! Reads the text of the step, and what it sees: a parameter for each name of a value, then those of OUT
 	PlSignature ReadText(const PlStep &step, string &text, vector<Value> &values) const;
+	//! The tree of the text, checked if somebody checks it
+	unique_ptr<PlBlock> ReadBlock(const PlStep &step, const string &text, const PlSignature &signature) const;
 	//! Makes the text the statement of the step
 	void SetText(const PlStep &step, StepState &state) const;
 	//! The variables of the taken rows

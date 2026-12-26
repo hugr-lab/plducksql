@@ -77,6 +77,7 @@ unique_ptr<PlDynamicSql> PlDynamicSql::Copy() const {
 		result->inputs.push_back({input.name, input.value->Copy()});
 	}
 	result->outputs = outputs;
+	result->platform = platform;
 	return result;
 }
 
