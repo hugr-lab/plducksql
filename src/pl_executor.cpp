@@ -1,6 +1,7 @@
 #include "pl_executor.hpp"
 
 #include "pl_error.hpp"
+#include "pl_function.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -60,6 +61,12 @@ void PlRows::Append(PlRows &other) {
 		return rows->Combine(*other.rows);
 	}
 	// a loop would leave as many small pieces of memory as it has turns
+	for (auto &chunk : other.rows->Chunks()) {
+		rows->Append(chunk);
+	}
+}
+
+void PlRows::AppendCopy(const PlRows &other) {
 	for (auto &chunk : other.rows->Chunks()) {
 		rows->Append(chunk);
 	}
@@ -162,7 +169,8 @@ PlExecutor::PlExecutor(const PlProcedure &procedure, PlCallStack &stack)
 
 PlExecutor::PlExecutor(PlHome &home, const PlProgram &program, idx_t count, optional_ptr<PlCallStack> stack)
     : home(home), context(home.context), program(program), count(count), types(program.slots), places(count, 0),
-      rows(count), states(program.steps.size()), true_rows(count), stack(stack) {
+      rows(count), states(program.steps.size()), transactions(program.transactions.size()), true_rows(count),
+      stack(stack) {
 	D_ASSERT(count > 0 && count <= STANDARD_VECTOR_SIZE);
 	for (auto &type : types) {
 		if (type.id() == LogicalTypeId::UNKNOWN) {
@@ -352,6 +360,8 @@ bool PlExecutor::Handle(ErrorData &error) {
 		FlatVector::SetSize(messages, count_t(row_count));
 		Store(guard.state_slot, states);
 		Store(guard.message_slot, messages);
+		// a handler further out does not see those of the blocks in between
+		UndoTransactions(handler->target);
 		return true;
 	}
 	return false;
@@ -451,6 +461,18 @@ void PlExecutor::Execute(const PlStep &step) {
 		return AddQueryRows(step);
 	case PlStepType::CLEAR_TABLE:
 		tables[step.table.GetIndex()]->Remove(rows, row_count);
+		return Advance();
+	case PlStepType::BEGIN_TRANSACTION:
+		return BeginTransaction(step);
+	case PlStepType::AT_TRANSACTION:
+		return RunAt(step);
+	case PlStepType::COMMIT_TRANSACTION:
+		return CommitTransaction(step);
+	case PlStepType::ROLLBACK_TRANSACTION:
+		transactions[step.transaction].reset();
+		return Advance();
+	case PlStepType::END_TRANSACTION:
+		EndTransactions(current + 1);
 		return Advance();
 	case PlStepType::RAISE:
 		Raise(step);
@@ -1293,8 +1315,10 @@ Value PlExecutor::RunQueryForRecordOfRow(const PlStep &step, idx_t row, vector<i
 }
 
 bool PlExecutor::UsesOtherDatabases() const {
-	for (auto &database : MetaTransaction::Get(context).OpenedTransactions()) {
-		if (!database.get().GetCatalog().IsDuckCatalog()) {
+	// not OpenedTransactions(): a query that is still open may add one to that list at this moment, on another thread
+	auto &transaction = MetaTransaction::Get(context);
+	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
+		if (!database->GetCatalog().IsDuckCatalog() && transaction.TryGetTransaction(*database)) {
 			return true;
 		}
 	}
@@ -1466,7 +1490,7 @@ void PlExecutor::Jump(const PlStep &step) {
 		for (idx_t i = 0; i < row_count; i++) {
 			places[rows.get_index(i)] = step.target;
 		}
-		return;
+		return EndTransactions(step.target);
 	}
 	// NULL is not true
 	auto true_count = GetState(step).executor->SelectExpression(GetInput(), true_rows, nullptr, row_count);
@@ -1478,6 +1502,149 @@ void PlExecutor::Jump(const PlStep &step) {
 	for (idx_t i = 0; i < true_count; i++) {
 		places[rows.get_index(true_rows.get_index(i))] = when_true;
 	}
+	if (!transactions.empty()) {
+		EndTransactions(places[0]);
+	}
+}
+
+optional_idx PlExecutor::UndoTransactions(idx_t next) {
+	optional_idx result;
+	for (idx_t i = 0; i < transactions.size(); i++) {
+		auto &block = program.transactions[i];
+		if (transactions[i] && (next < block.first || next > block.last)) {
+			transactions[i].reset();
+			result = result.IsValid() ? result : optional_idx(i);
+		}
+	}
+	return result;
+}
+
+void PlExecutor::EndTransactions(idx_t next) {
+	auto undone = UndoTransactions(next);
+	if (undone.IsValid()) {
+		auto &name = program.transactions[undone.GetIndex()].name.GetIdentifierName();
+		MakePlError(
+		    StringUtil::Format("the transaction \"%s\" was open at the end of its block and is undone: COMMIT %s "
+		                       "or ROLLBACK %s first",
+		                       name, name, name),
+		    "2D000")
+		    .Throw();
+	}
+}
+
+void PlExecutor::BeginTransaction(const PlStep &step) {
+	auto &variable = program.transactions[step.transaction];
+	auto &name = variable.name.GetIdentifierName();
+	auto &open = transactions[step.transaction];
+	if (open) {
+		MakePlError(StringUtil::Format("the transaction \"%s\" is already open", name), "25001").Throw();
+	}
+	CheckPlDepth(context, "transaction", name);
+	auto fresh = make_uniq<PlOpenTransaction>(context, variable.database);
+	for (auto &crossing : step.kept) {
+		if (crossing.is_table) {
+			// the variable may change before AT reads it
+			fresh->tables.push_back(make_shared_ptr<PlRows>(context, program.tables[crossing.outside].types));
+			fresh->tables.back()->AppendCopy(*tables[crossing.outside]);
+			fresh->values.emplace_back();
+		} else {
+			fresh->tables.emplace_back();
+			fresh->values.push_back(frame.data[crossing.outside].GetValue(0));
+		}
+	}
+	open = std::move(fresh);
+	Advance();
+}
+
+static void CheckOpen(const unique_ptr<PlOpenTransaction> &open, const Identifier &variable) {
+	auto &name = variable.GetIdentifierName();
+	if (!open) {
+		MakePlError(StringUtil::Format("the transaction \"%s\" is not open: BEGIN %s first", name, name), "25P01")
+		    .Throw();
+	}
+	if (open->is_broken) {
+		MakePlError(
+		    StringUtil::Format("an error has broken the transaction \"%s\": only ROLLBACK %s is left", name, name),
+		    "25P02")
+		    .Throw();
+	}
+}
+
+void PlExecutor::RunAt(const PlStep &step) {
+	auto &open = transactions[step.transaction];
+	CheckOpen(open, program.transactions[step.transaction].name);
+	optional<ErrorData> error;
+	try {
+		// the calls in it have a stack of their own: procedures are found and run in the transaction
+		PlExecutor inner(open->home, *step.inner, 1, nullptr);
+		// taken for the variables that are set now, a run takes it itself
+		inner.row_count = 1;
+		inner.rows.set_index(0, 0);
+		for (idx_t i = 0; i < step.kept.size(); i++) {
+			auto &crossing = step.kept[i];
+			if (crossing.is_table) {
+				inner.tables[crossing.inside] = open->tables[i];
+			} else {
+				inner.SetValue(crossing.inside, open->values[i]);
+			}
+		}
+		for (auto &crossing : step.inputs) {
+			if (crossing.is_table) {
+				// nobody changes it before the end of this step
+				inner.tables[crossing.inside] = tables[crossing.outside];
+			} else {
+				inner.SetValue(crossing.inside, frame.data[crossing.outside].GetValue(0));
+			}
+		}
+		inner.StartWrites(step.inner->properties);
+		inner.Run();
+		// what may fail comes first: the variables change all or not at all
+		vector<unique_ptr<PlRows>> copies;
+		for (auto &crossing : step.outputs) {
+			if (crossing.is_table) {
+				FinishStreams(*tables[crossing.outside]);
+				copies.push_back(make_uniq<PlRows>(context, program.tables[crossing.outside].types));
+				copies.back()->AppendCopy(*inner.tables[crossing.inside]);
+			}
+		}
+		idx_t copy_index = 0;
+		for (auto &crossing : step.outputs) {
+			if (crossing.is_table) {
+				auto &table = *tables[crossing.outside];
+				table.Clear();
+				table.Append(*copies[copy_index++]);
+			} else {
+				SetValue(crossing.outside, inner.frame.data[crossing.inside].GetValue(0));
+			}
+		}
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	if (error) {
+		// the transaction of this body is whole: a handler here may take the error of a write too
+		open->is_broken = true;
+		ForgetFailedWrite(*error).Throw();
+	}
+	Advance();
+}
+
+void PlExecutor::SetValue(idx_t slot, const Value &value) {
+	if (types[slot] != value.type()) {
+		SetType(slot, value.type());
+	}
+	Vector column(value, count_t(count));
+	column.Flatten();
+	Store(slot, column);
+}
+
+void PlExecutor::CommitTransaction(const PlStep &step) {
+	auto &open = transactions[step.transaction];
+	CheckOpen(open, program.transactions[step.transaction].name);
+	open->home.connections.clear();
+	// over in any case: DuckDB undoes what it cannot commit
+	auto ending = std::move(open);
+	ending->transaction.Commit();
+	Advance();
 }
 
 void PlExecutor::Raise(const PlStep &step) {
@@ -1644,6 +1811,11 @@ idx_t PlExecutor::FindOutput(const PlStep &step, const ParsedExpression &argumen
 			if (variable.name == Identifier("sqlstate") || variable.name == Identifier("sqlerrm")) {
 				throw BinderException("\"%s\" tells about an error, it takes no result",
 				                      variable.name.GetIdentifierName());
+			}
+			if (variable.is_input) {
+				throw BinderException(
+				    "\"%s\" came in through USING and cannot be set in AT: take a result out with INTO",
+				    variable.name.GetIdentifierName());
 			}
 			if (variable.is_record) {
 				throw BinderException("the record \"%s\" cannot take the result \"%s\" of a procedure",

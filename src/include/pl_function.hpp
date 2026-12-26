@@ -44,7 +44,7 @@ bool IsRepeatableCall(const Identifier &function);
 const char *GetListFunction(const Identifier &table_function);
 
 //! Throws when functions that call each other are about to use up the stack of the thread
-void CheckPlDepth(ClientContext &context, const string &name);
+void CheckPlDepth(ClientContext &context, const char *kind, const string &name);
 
 //! Runs a function, which writes nothing: an error leaves the transaction as it was. Starts again when only an error on
 //! another thread stopped it, if that is possible

@@ -183,10 +183,32 @@ static void TestHandlers() {
 	con.Rollback();
 }
 
+static void TestTransactions() {
+	DuckDB db;
+	db.LoadStaticExtension<PlducksqlExtension>();
+	Connection con(db);
+	con.BeginTransaction();
+	auto block = ParsePlBlock(*con.context, "DECLARE t TRANSACTION ON erp; a INT; b INT; BEGIN BEGIN t USING a; "
+	                                        "AT t INTO b DO SELECT 1; IF a = 2 THEN CALL p(3); END IF; END AT; "
+	                                        "AT t DELETE FROM x; COMMIT t; ROLLBACK t; END");
+	auto copy = block->CopyBlock();
+	Replace replace(*con.context);
+	replace.VisitNode(*block);
+	CheckEqual(StringUtil::Join(replace.seen, " | "), "INTEGER | INTEGER | SELECT 1 | (a = 2) | 3 | DELETE FROM x",
+	           "a walk sees what a transaction runs");
+	CheckEqual(PlanToString(*BuildPlPlan(std::move(copy))),
+	           "BLOCK[ TRANSACTION[t ON erp] ASSIGN[a INTEGER := NULL] ASSIGN[b INTEGER := NULL] BEGIN[t USING a] "
+	           "AT[t INTO b RUN[SELECT 1] IF[ BLOCK[WHEN (a = 2) CALL[p(3)]]]] AT[t RUN[DELETE FROM x]] COMMIT[t] "
+	           "ROLLBACK[t]]",
+	           "transactions in the plan of a copy");
+	con.Rollback();
+}
+
 void TestTree() {
 	TestConnections();
 	TestOtherGrammar();
 	TestWalk();
 	TestRows();
 	TestHandlers();
+	TestTransactions();
 }

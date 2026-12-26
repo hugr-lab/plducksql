@@ -47,6 +47,8 @@ public:
 	//! The values are cast to the columns. The numbers are BIGINT, as many as there are rows
 	void Append(ClientContext &context, Vector &numbers, vector<Vector> &values, idx_t count);
 	void Append(PlRows &other);
+	//! The same when the memory of the other one may be gone earlier
+	void AppendCopy(const PlRows &other);
 	//! The next rows without the numbers, copied: they do not need this object. No rows at the end
 	void Scan(DataChunk &result);
 	//! Drops the rows. Who reads them at this moment keeps them
@@ -67,6 +69,22 @@ private:
 	shared_ptr<ColumnDataCollection> rows;
 	ColumnDataScanState scan;
 	bool is_scanning = false;
+};
+
+//! A named transaction from its BEGIN on
+struct PlOpenTransaction {
+	PlOpenTransaction(ClientContext &caller, const Identifier &database)
+	    : transaction(caller, database), home(transaction.GetContext()) {
+	}
+
+	PlOwnTransaction transaction;
+	//! What its statements run on. Gone before the transaction ends
+	PlHome home;
+	//! The USING of BEGIN: in the order of the names a value or a table
+	vector<Value> values;
+	vector<shared_ptr<PlRows>> tables;
+	//! An error left AT: only ROLLBACK is left
+	bool is_broken = false;
 };
 
 //! Runs a program for up to a vector of rows at once: each row has variables and a place of its own, and the rows that
@@ -233,6 +251,15 @@ private:
 	void CheckCalledRows(const PlStep &step, const PlProcedure &procedure) const;
 	//! The procedure has ended
 	void EndCall(PlExecutor &callee, optional<ErrorData> &error);
+	void BeginTransaction(const PlStep &step);
+	void RunAt(const PlStep &step);
+	void CommitTransaction(const PlStep &step);
+	//! At the end of a block, and when a jump to this step leaves it: undoes what is still open, which is an error
+	void EndTransactions(idx_t next);
+	//! Undoes those whose block does not have this step. Returns the first one, if there is any
+	optional_idx UndoTransactions(idx_t next);
+	//! Gives it to the variable, a record gets the type too
+	void SetValue(idx_t slot, const Value &value);
 	//! What DuckDB does for a statement before it starts
 	void StartWrites(const StatementProperties &properties);
 	//! Of this body only. With a table variable: those that read it
@@ -261,6 +288,8 @@ private:
 	vector<shared_ptr<PlRows>> tables;
 	//! For each PlTry the error that each row has in its handler
 	unordered_map<idx_t, vector<ErrorData>> handled;
+	//! Not set for one that is not open
+	vector<unique_ptr<PlOpenTransaction>> transactions;
 	//! Whether the rows of a step run one by one after an error
 	bool is_split = false;
 	//! Not set without RETURNS TABLE

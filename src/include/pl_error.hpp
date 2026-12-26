@@ -36,6 +36,8 @@ bool CanBeCaught(const ErrorData &error);
 //! A statement that has failed halfway: what it changed may still be there
 ErrorData MarkFailedWrite(const ErrorData &error);
 bool IsFailedWrite(const ErrorData &error);
+//! The same error outside of the transaction that it broke
+ErrorData ForgetFailedWrite(const ErrorData &error);
 //! Tells, once, why no handler ran
 ErrorData AddWriteHint(const ErrorData &error);
 

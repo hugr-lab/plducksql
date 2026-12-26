@@ -482,6 +482,52 @@ static void TestCancel(Connection &con, const string &block) {
 	Check(!con.Query("DO 'BEGIN END'")->HasError(), "a block after a cancelled one");
 }
 
+//! Transactions of many connections at once, half of them fail after a write: what they had written is gone
+static void TestManyTransactions(DuckDB &db) {
+	constexpr idx_t THREADS = 4;
+	constexpr idx_t RUNS = 100;
+	Connection setup(db);
+	setup.Query("CREATE TABLE done (thread INT, run INT, state VARCHAR)");
+	std::atomic<idx_t> wrong {0};
+	vector<std::thread> threads;
+	for (idx_t t = 0; t < THREADS; t++) {
+		threads.emplace_back([&, t]() {
+			Connection con(db);
+			for (idx_t i = 0; i < RUNS; i++) {
+				auto result = con.Query(StringUtil::Format(
+				    "DO $$ DECLARE t TRANSACTION; rows TABLE (thread INT, run INT); n INT := %d; BEGIN "
+				    "rows := SELECT %d, i FROM range(3000) r(i); BEGIN t USING rows; "
+				    "AT t USING n INSERT INTO done SELECT thread, n, 'whole' FROM rows WHERE run < 10; "
+				    "AT t USING n INSERT INTO done SELECT thread, n, CASE WHEN run = 2999 AND n %% 2 = 1 "
+				    "THEN error('stop') ELSE 'whole' END FROM rows WHERE run >= 10; COMMIT t; "
+				    "EXCEPTION WHEN OTHERS THEN ROLLBACK t; INSERT INTO done VALUES (0, 0, sqlerrm); END $$",
+				    NumericCast<int32_t>(i), NumericCast<int32_t>(t)));
+				wrong += result->HasError();
+			}
+		});
+	}
+	for (auto &thread : threads) {
+		thread.join();
+	}
+	Check(wrong == 0, "blocks with transactions: " + to_string(wrong.load()) + " failed");
+	CheckEqual(FirstValue(setup.Query("SELECT string_agg(state || ' ' || n, ', ' ORDER BY state) FROM "
+	                                  "(SELECT state, count(*) AS n FROM done GROUP BY state)")),
+	           "stop 200, whole 600000", "the rows of transactions");
+}
+
+//! A cancelled transaction leaves nothing and holds nothing
+static void TestCancelledTransactions(Connection &con) {
+	con.Query("CREATE TABLE held (i BIGINT PRIMARY KEY)");
+	TestCancel(con, "DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t DO INSERT INTO held VALUES (1); LOOP END LOOP; "
+	                "END AT; EXCEPTION WHEN OTHERS THEN ROLLBACK t; END $$");
+	TestCancel(con, "DO $$ DECLARE t TRANSACTION; BEGIN BEGIN t; AT t DO INSERT INTO held VALUES (1); "
+	                "SELECT sum(sin(i)) FROM range(100000000000) r(i); END AT; COMMIT t; END $$");
+	TestCancel(con, "DO $$ DECLARE t TRANSACTION; BEGIN LOOP BEGIN t; AT t DO INSERT INTO held VALUES (1); "
+	                "DELETE FROM held; END AT; COMMIT t; END LOOP; END $$");
+	auto result = con.Query("INSERT INTO held VALUES (1)");
+	Check(!result->HasError(), "a key after cancelled transactions");
+}
+
 void TestExecutor() {
 	DuckDB db(nullptr);
 	db.LoadStaticExtension<CoreFunctionsExtension>();
@@ -525,6 +571,8 @@ void TestExecutor() {
 	TestCancel(con, "SELECT long(i) FROM range(3) r(i)");
 	// computed by the planner
 	TestCancel(con, "SELECT forever(1)");
+	TestCancelledTransactions(con);
+	TestManyTransactions(db);
 	TestFailingBlocks(db);
 	TestFailingFunctions(db);
 	TestProcedure(db);

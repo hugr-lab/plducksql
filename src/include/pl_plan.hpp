@@ -4,7 +4,25 @@
 
 namespace plducksql {
 
-enum class PlPlanType : uint8_t { BLOCK, ASSIGN, RUN, IF, LOOP, EXIT, RAISE, CALL, ROWS, TABLE, TRY };
+enum class PlPlanType : uint8_t {
+	BLOCK,
+	ASSIGN,
+	RUN,
+	IF,
+	LOOP,
+	EXIT,
+	RAISE,
+	CALL,
+	ROWS,
+	TABLE,
+	TRY,
+	//! The DECLARE of one
+	TRANSACTION,
+	BEGIN,
+	AT,
+	COMMIT,
+	ROLLBACK
+};
 
 //! A step of the procedure plan: control flow is ours, a RUN holds a query for DuckDB to plan
 struct PlPlanNode {
@@ -17,10 +35,17 @@ struct PlPlanNode {
 	//! BLOCK, LOOP: their own label; EXIT: where to
 	Identifier label;
 	PlExitKind exit_kind = PlExitKind::EXIT;
-	//! ASSIGN, LOOP over a query: the variables; CALL: that of the return code, or none
+	//! ASSIGN, LOOP over a query: the variables; CALL: that of the return code, or none; AT:
+	//! INTO
 	vector<Identifier> targets;
 	bool by_column = false;
 	bool materialize = false;
+	//! TRANSACTION, BEGIN, AT, COMMIT, ROLLBACK
+	Identifier transaction;
+	//! TRANSACTION: ON, may be empty
+	Identifier database;
+	//! BEGIN, AT: USING
+	vector<Identifier> inputs;
 	//! TABLE
 	bool is_shared = false;
 	//! ASSIGN of a declaration: the type of the variable, see PlVariable::RECORD. TABLE: a STRUCT of the columns

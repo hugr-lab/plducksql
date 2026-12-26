@@ -127,7 +127,8 @@ bool IsCounter(SQLStatement &statement) {
 
 class Compiler {
 public:
-	Compiler(ClientContext &context, PlProgram &program) : context(context), program(program) {
+	Compiler(ClientContext &context, PlProgram &program, QueryLocation &location)
+	    : location(location), context(context), program(program) {
 	}
 
 	void Compile(PlPlanNode &plan, const PlSignature &signature) {
@@ -164,7 +165,7 @@ public:
 	}
 
 	//! The node being compiled, for an error that names no place
-	QueryLocation location;
+	QueryLocation &location;
 
 private:
 	//! A block or a loop around the current place
@@ -174,6 +175,21 @@ private:
 		idx_t start;
 		//! The jumps to its end, which is not known yet
 		vector<idx_t> leaving;
+	};
+
+	//! A named transaction that is declared around the current place
+	struct Transaction {
+		Identifier name;
+		idx_t index;
+		//! What BEGIN takes
+		vector<PlCrossing> kept;
+		vector<Identifier> names;
+	};
+
+	//! A variable around an AT that the AT does not see
+	struct Hidden {
+		PlQueryVariable variable;
+		bool is_table;
 	};
 
 	void CheckFunction() const {
@@ -217,6 +233,16 @@ private:
 			return Table(node);
 		case PlPlanType::TRY:
 			return Try(node);
+		case PlPlanType::TRANSACTION:
+			return Declare(node);
+		case PlPlanType::BEGIN:
+			return Begin(node);
+		case PlPlanType::AT:
+			return At(node);
+		case PlPlanType::COMMIT:
+			return AddTransactionStep(PlStepType::COMMIT_TRANSACTION, node.location, FindTransaction(node));
+		case PlPlanType::ROLLBACK:
+			return AddTransactionStep(PlStepType::ROLLBACK_TRANSACTION, node.location, FindTransaction(node));
 		}
 		throw InternalException("plducksql: unknown node of a plan");
 	}
@@ -230,9 +256,19 @@ private:
 	void Block(PlPlanNode &node) {
 		auto variable_count = variables.size();
 		auto table_count = visible_tables.size();
+		auto transaction_count = transactions.size();
 		Enter(node, false);
 		Nodes(node.children);
 		Leave();
+		if (transactions.size() > transaction_count) {
+			// EXIT from the block lands here too
+			auto end = program.steps.size();
+			for (idx_t i = transaction_count; i < transactions.size(); i++) {
+				program.transactions[transactions[i].index].last = end;
+			}
+			AddTransactionStep(PlStepType::END_TRANSACTION, node.location, transactions[transaction_count]);
+			transactions.resize(transaction_count);
+		}
 		variables.resize(variable_count);
 		visible_tables.resize(table_count);
 	}
@@ -273,6 +309,167 @@ private:
 		Nodes(block.children);
 		handling.pop_back();
 		variables = std::move(outer_variables);
+	}
+
+	void Declare(PlPlanNode &node) {
+		// a step that does nothing: a jump from outside to the start of the block is not one to its first statement
+		SetTargets({Jump(PlStepType::JUMP, node.location)});
+		transactions.push_back({node.transaction, program.transactions.size(), {}, {}});
+		program.transactions.push_back({node.transaction, node.database, program.steps.size(), 0});
+	}
+
+	Transaction &FindTransaction(const PlPlanNode &node) {
+		for (auto &transaction : transactions) {
+			if (transaction.name == node.transaction) {
+				return transaction;
+			}
+		}
+		throw InternalException("plducksql: an unknown transaction");
+	}
+
+	void AddTransactionStep(PlStepType type, QueryLocation location, const Transaction &transaction) {
+		PlStep step(type, location);
+		step.transaction = transaction.index;
+		program.steps.push_back(std::move(step));
+	}
+
+	void Begin(PlPlanNode &node) {
+		auto &transaction = FindTransaction(node);
+		vector<PlCrossing> kept;
+		for (auto &name : node.inputs) {
+			auto table = FindTable(name);
+			kept.push_back({table.IsValid(), table.IsValid() ? table.GetIndex() : FindVariable(name).slot, 0});
+		}
+		if (!transaction.names.empty()) {
+			for (idx_t i = 0; i < kept.size(); i++) {
+				if (kept[i].outside != transaction.kept[i].outside) {
+					throw BinderException(node.location, "\"%s\" is another variable than in the BEGIN before",
+					                      node.inputs[i].GetIdentifierName());
+				}
+			}
+		}
+		transaction.kept = kept;
+		transaction.names = node.inputs;
+		AddTransactionStep(PlStepType::BEGIN_TRANSACTION, node.location, transaction);
+		program.steps.back().kept = std::move(kept);
+	}
+
+	//! The statements become a program of their own, whose only variables are those that cross the border
+	void At(PlPlanNode &node) {
+		auto &transaction = FindTransaction(node);
+		PlStep step(PlStepType::AT_TRANSACTION, node.location);
+		step.transaction = transaction.index;
+		step.inner = make_shared_ptr<PlProgram>();
+		step.inner->body = program.body;
+		step.inner->name = program.name;
+		Compiler inner(context, *step.inner, location);
+		inner.inside = node.transaction;
+		for (idx_t i = 0; i < transaction.kept.size(); i++) {
+			step.kept.push_back(Cross(inner, transaction.kept[i], transaction.names[i], true));
+		}
+		for (auto &name : node.inputs) {
+			step.inputs.push_back(Cross(inner, name, true));
+		}
+		for (auto &name : node.targets) {
+			step.outputs.push_back(Cross(inner, name, false));
+		}
+		for (auto &variable : VisibleVariables()) {
+			if (variable.in_query) {
+				inner.hidden.push_back(
+				    {{variable.name, program.slots[variable.slot], variable.in_query, variable.label}, false});
+			}
+		}
+		for (auto table : visible_tables) {
+			inner.hidden.push_back({{program.tables[table].name, LogicalType::SQLNULL, false, Identifier()}, true});
+		}
+		inner.program.found_slot = inner.AddSlot(LogicalType::BOOLEAN);
+		inner.program.row_count_slot = inner.AddSlot(LogicalType::BIGINT);
+		inner.Nodes(node.children);
+		program.steps.push_back(std::move(step));
+	}
+
+	PlCrossing Cross(Compiler &inner, const Identifier &name, bool is_input) const {
+		auto table = FindTable(name);
+		PlCrossing crossing {table.IsValid(), table.IsValid() ? table.GetIndex() : FindVariable(name).slot, 0};
+		if (!is_input && !crossing.is_table && records.count(crossing.outside) == 0) {
+			CheckHasType(name, program.slots[crossing.outside]);
+		}
+		return Cross(inner, crossing, name, is_input);
+	}
+
+	//! Declares it inside
+	PlCrossing Cross(Compiler &inner, PlCrossing crossing, const Identifier &name, bool is_input) const {
+		if (crossing.is_table) {
+			auto table = program.tables[crossing.outside];
+			table.is_shared = false;
+			table.is_input = is_input;
+			crossing.inside = inner.program.tables.size();
+			inner.visible_tables.push_back(crossing.inside);
+			inner.program.tables.push_back(std::move(table));
+			return crossing;
+		}
+		crossing.inside = inner.AddSlot(program.slots[crossing.outside]);
+		if (records.count(crossing.outside) > 0) {
+			inner.records.insert(crossing.inside);
+		}
+		PlVisibleVariable variable {name, crossing.inside, true, Identifier()};
+		variable.is_input = is_input;
+		inner.variables.push_back(std::move(variable));
+		return crossing;
+	}
+
+	const PlVisibleVariable &FindVariable(const Identifier &name) const {
+		for (auto &variable : variables) {
+			if (variable.name == name) {
+				return variable;
+			}
+		}
+		throw InternalException("plducksql: an unknown variable crosses the border of a transaction");
+	}
+
+	//! Finds the names of variables that an AT does not see
+	void CheckHidden(const SQLStatement &statement, bool is_expression) const {
+		if (hidden.empty()) {
+			return;
+		}
+		vector<PlQueryVariable> outside;
+		for (auto &entry : hidden) {
+			if (entry.is_table || IsKnown(entry.variable.name)) {
+				continue;
+			}
+			outside.push_back(entry.variable);
+			// r.x in a query may be a column of a table r
+			outside.back().type = is_expression ? LogicalType(LogicalTypeId::STRUCT) : LogicalType::INTEGER;
+		}
+		auto marked = MarkVariables(*statement.Copy(), outside, is_expression);
+		if (!marked.used.empty()) {
+			ThrowHidden(outside[marked.used[0].index].name);
+		}
+		for (auto &entry : hidden) {
+			auto &name = entry.variable.name;
+			if (entry.is_table && !FindTable(name).IsValid() && marked.ctes.count(name) == 0 &&
+			    (marked.tables.count(name) > 0 || marked.changed_tables.count(name) > 0)) {
+				ThrowHidden(name);
+			}
+		}
+	}
+
+	void CheckHidden(const ParsedExpression &expression) const {
+		if (!hidden.empty()) {
+			CheckHidden(*MakeSelect(expression.Copy()), true);
+		}
+	}
+
+	bool IsKnown(const Identifier &name) const {
+		return std::any_of(variables.begin(), variables.end(),
+		                   [&](const PlVisibleVariable &variable) { return variable.name == name; });
+	}
+
+	[[noreturn]] void ThrowHidden(const Identifier &name) const {
+		throw BinderException(location,
+		                      "the variable \"%s\" is not visible in AT \"%s\": add it to USING, or write a column "
+		                      "of this name with its table",
+		                      name.GetIdentifierName(), inside.GetIdentifierName());
 	}
 
 	void Table(PlPlanNode &node) {
@@ -317,6 +514,11 @@ private:
 
 	void Insert(InsertStatement &insert, QueryLocation location, idx_t table_index) {
 		auto &table = program.tables[table_index];
+		if (table.is_input) {
+			throw BinderException(location,
+			                      "\"%s\" came in through USING and cannot be set in AT: take a result out with INTO",
+			                      table.name.GetIdentifierName());
+		}
 		vector<optional_idx> columns;
 		auto row = GetSingleRow(insert);
 		auto query = TakeInsertedQuery(insert, table, columns);
@@ -398,6 +600,7 @@ private:
 
 	void Run(unique_ptr<SQLStatement> statement, QueryLocation location, vector<idx_t> targets, bool sets_state) {
 		PlStep step(PlStepType::RUN, location);
+		CheckHidden(*statement, !sets_state);
 		LookAtTables(step, *statement);
 		step.statement = std::move(statement);
 		step.targets = std::move(targets);
@@ -419,6 +622,7 @@ private:
 		for (auto &argument : node.arguments) {
 			auto &expression = argument.GetExpressionMutable();
 			if (!expression->HasSubquery()) {
+				CheckHidden(*expression);
 				if (!ReadsUnknown(*expression, VisibleVariables())) {
 					// for its mistakes, the type comes with the procedure
 					BindPlExpression(context, expression->Copy(), LogicalType(LogicalTypeId::INVALID),
@@ -476,12 +680,16 @@ private:
 
 	//! An expression with a query inside is run as SELECT <expression>
 	void RunExpression(unique_ptr<ParsedExpression> expression, QueryLocation location, idx_t slot) {
+		Run(MakeSelect(std::move(expression)), location, {slot}, false);
+	}
+
+	static unique_ptr<SelectStatement> MakeSelect(unique_ptr<ParsedExpression> expression) {
 		auto node = make_uniq<SelectNode>();
 		node->select_list.push_back(std::move(expression));
 		node->from_table = make_uniq<EmptyTableRef>();
 		auto select = make_uniq<SelectStatement>();
 		select->node = std::move(node);
-		Run(std::move(select), location, {slot}, false);
+		return select;
 	}
 
 	void If(PlPlanNode &node) {
@@ -522,6 +730,7 @@ private:
 		auto open = program.steps.size();
 		PlStep open_step(PlStepType::OPEN, node.location);
 		open_step.statement = std::move(node.children[0]->statement);
+		CheckHidden(*open_step.statement, false);
 		LookAtTables(open_step, *open_step.statement);
 		open_step.is_counter = IsCounter(*open_step.statement);
 		open_step.by_column = node.by_column;
@@ -713,6 +922,7 @@ private:
 			step.unbound.push_back(nullptr);
 			return;
 		}
+		CheckHidden(*expression);
 		auto visible = VisibleVariables();
 		if (type.id() == LogicalTypeId::UNKNOWN || ReadsUnknown(*expression, visible)) {
 			step.expressions.push_back(nullptr);
@@ -750,6 +960,10 @@ private:
 	vector<idx_t> returning;
 	//! The handlers around the current place
 	vector<idx_t> handling;
+	vector<Transaction> transactions;
+	//! In AT: the name of its transaction, and what is not visible
+	Identifier inside;
+	vector<Hidden> hidden;
 };
 
 } // namespace
@@ -793,12 +1007,13 @@ unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, unique_ptr<PlPlanNod
 	auto program = make_uniq<PlProgram>();
 	program->body = body;
 	program->name = signature.name;
-	Compiler compiler(context, *program);
+	QueryLocation location;
+	Compiler compiler(context, *program, location);
 	ErrorData error;
 	try {
 		compiler.Compile(*plan, signature);
 	} catch (std::exception &ex) {
-		error = ErrorAtPlace(ex, compiler.location, body, signature.name);
+		error = ErrorAtPlace(ex, location, body, signature.name);
 	}
 	if (error.HasError()) {
 		error.Throw();

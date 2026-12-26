@@ -30,7 +30,13 @@ enum class PlStepType : uint8_t {
 	ADD_ROW,
 	ADD_ROWS,
 	//! The DECLARE of a table variable: no rows
-	CLEAR_TABLE
+	CLEAR_TABLE,
+	//! Named transactions. The last one stands at the end of the block that declares it: none may be open there
+	BEGIN_TRANSACTION,
+	AT_TRANSACTION,
+	COMMIT_TRANSACTION,
+	ROLLBACK_TRANSACTION,
+	END_TRANSACTION
 };
 
 //! A variable at some place of a block
@@ -42,6 +48,17 @@ struct PlVisibleVariable {
 	//! Of its block or loop, may be empty
 	Identifier label;
 	bool is_record = false;
+	//! It came into AT through USING: only read
+	bool is_input = false;
+};
+
+struct PlProgram;
+
+//! A variable that crosses the border of a transaction. Both are slots, or both table variables
+struct PlCrossing {
+	bool is_table;
+	idx_t outside;
+	idx_t inside;
 };
 
 //! What the executor does at one place of a block
@@ -99,6 +116,25 @@ struct PlStep {
 	bool takes_code = false;
 	bool returns_rows = false;
 	vector<FunctionArgument> arguments;
+	//! *_TRANSACTION: which one
+	idx_t transaction = 0;
+	//! BEGIN_TRANSACTION, AT_TRANSACTION: USING. Outside of an AT, what BEGIN took stands in the order of its USING
+	vector<PlCrossing> kept;
+	vector<PlCrossing> inputs;
+	//! AT_TRANSACTION: INTO
+	vector<PlCrossing> outputs;
+	//! .. its statements, with variables of their own
+	shared_ptr<PlProgram> inner;
+};
+
+//! t TRANSACTION of a DECLARE
+struct PlTransactionVariable {
+	Identifier name;
+	//! The only one it writes to, may be empty
+	Identifier database;
+	//! The steps of its block from there on. The last one is END_TRANSACTION
+	idx_t first;
+	idx_t last;
 };
 
 struct PlCatch {
@@ -140,6 +176,7 @@ struct PlProgram {
 	vector<PlTable> tables;
 	//! An inner one comes after the one around it
 	vector<PlTry> tries;
+	vector<PlTransactionVariable> transactions;
 	//! Of the function or procedure, empty for a block
 	Identifier name;
 	//! What the expressions write to, as nextval does

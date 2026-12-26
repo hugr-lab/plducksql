@@ -20,6 +20,8 @@ constexpr const char *LINE = "plducksql_line";
 constexpr const char *LIMIT = "plducksql_limit";
 constexpr const char *FAILED_WRITE = "plducksql_failed_write";
 
+constexpr const char *FAILED_COMMIT = "failed to commit: ";
+
 struct Condition {
 	const char *name;
 	const char *state;
@@ -40,6 +42,10 @@ constexpr Condition CONDITIONS[] = {
     {"unique_violation", "23505"},
     {"check_violation", "23514"},
     {"invalid_transaction_state", "25000"},
+    {"active_sql_transaction", "25001"},
+    {"no_active_sql_transaction", "25P01"},
+    {"in_failed_sql_transaction", "25P02"},
+    {"invalid_transaction_termination", "2D000"},
     {"transaction_rollback", "40000"},
     {"serialization_failure", "40001"},
     {"deadlock_detected", "40P01"},
@@ -69,6 +75,15 @@ bool IsState(const string &text) {
 	       });
 }
 
+//! Names of tables and values are in the text too, so the start decides where it can
+const char *ReadConstraint(const string &message) {
+	return StringUtil::StartsWith(message, "not null constraint")    ? "23502"
+	       : StringUtil::StartsWith(message, "check constraint")     ? "23514"
+	       : StringUtil::StartsWith(message, "violates foreign key") ? "23503"
+	       : StringUtil::Contains(message, "duplicate key")          ? "23505"
+	                                                                 : "23000";
+}
+
 //! DuckDB has only broad types: the rest is in the text. Look at the tests of this again when DuckDB is updated
 //! (docs/UPDATING.md)
 string ReadSqlState(ExceptionType type, const string &message) {
@@ -77,12 +92,7 @@ string ReadSqlState(ExceptionType type, const string &message) {
 	};
 	switch (type) {
 	case ExceptionType::CONSTRAINT:
-		// names of tables and values are in the text too, so the start decides where it can
-		return StringUtil::StartsWith(message, "not null constraint")    ? "23502"
-		       : StringUtil::StartsWith(message, "check constraint")     ? "23514"
-		       : StringUtil::StartsWith(message, "violates foreign key") ? "23503"
-		       : has("duplicate key")                                    ? "23505"
-		                                                                 : "23000";
+		return ReadConstraint(message);
 	case ExceptionType::CONVERSION:
 		return has("out of range") ? "22003" : "22P02";
 	case ExceptionType::OUT_OF_RANGE:
@@ -114,6 +124,13 @@ string ReadSqlState(ExceptionType type, const string &message) {
 	case ExceptionType::PERMISSION:
 		return "42501";
 	case ExceptionType::TRANSACTION:
+		// DuckDB looks at the keys once more when it commits
+		if (StringUtil::StartsWith(message, FAILED_COMMIT)) {
+			auto cause = message.substr(strlen(FAILED_COMMIT));
+			if (cause.find("constraint") != string::npos && !StringUtil::Contains(cause, "conflict")) {
+				return ReadConstraint(cause);
+			}
+		}
 		return has("conflict") ? "40001" : "25000";
 	case ExceptionType::IO:
 	case ExceptionType::HTTP:
@@ -227,16 +244,27 @@ bool IsFailedWrite(const ErrorData &error) {
 	return error.ExtraInfo().count(FAILED_WRITE) > 0;
 }
 
+ErrorData ForgetFailedWrite(const ErrorData &error) {
+	if (!IsFailedWrite(error)) {
+		return error;
+	}
+	auto info = error.ExtraInfo();
+	info.erase(FAILED_WRITE);
+	return WithInfo(error, info, error.RawMessage());
+}
+
 ErrorData AddWriteHint(const ErrorData &error) {
 	auto info = error.ExtraInfo();
 	if (info[FAILED_WRITE] == "told") {
 		return error;
 	}
 	info[FAILED_WRITE] = "told";
-	return WithInfo(error, info,
-	                error.RawMessage() +
-	                    "\n\nThe EXCEPTION around it did not run: a write that fails halfway may leave "
-	                    "rows behind, so the whole transaction is undone");
+	return WithInfo(
+	    error, info,
+	    error.RawMessage() +
+	        "\n\nThe EXCEPTION around it did not run: a write that fails halfway may leave "
+	        "rows behind, so the whole transaction is undone. The error of a write in a transaction of its own "
+	        "can be caught: DECLARE t TRANSACTION");
 }
 
 } // namespace plducksql

@@ -3,8 +3,8 @@
 A procedural language for DuckDB: procedures, functions and anonymous blocks, modelled on PL/pgSQL, whose steps are
 DuckDB's own plans.
 
-**Status** (2026-12): anonymous blocks, functions and procedures work, also with rows and with table variables, and catch
-errors with `EXCEPTION WHEN`.
+**Status** (2026-12): anonymous blocks, functions and procedures work, also with rows and with table variables, catch
+errors with `EXCEPTION WHEN` and commit work of their own in named transactions.
 The language is described in [spec 001](specs/001-procedural-language/spec.md) and lands
 [feature by feature](specs/README.md). Built against DuckDB v2.0.1.
 

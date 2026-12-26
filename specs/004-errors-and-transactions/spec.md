@@ -112,7 +112,7 @@ TRANSACTION t USING d INTO n RETRY 5 DO .. EXCEPTION WHEN .. THEN .. END TRANSAC
 
 | Border | Rule |
 | --- | --- |
-| in | only the names in `USING` are visible, and they cannot be set. Any other variable is an error of `CREATE` that says what to add |
+| in | only the names in `USING` are visible, and they cannot be set. The name of any other variable is an error of `CREATE` that says what to add; a column of that name is written with its table |
 | out | only the names in `INTO`, when the step has succeeded; for `TRANSACTION`, when it has committed. After an error they keep their old values |
 | data | `t` sees what is committed. It sees neither the caller's uncommitted rows nor its temporary tables: a table variable carries them in |
 | back | the caller's transaction keeps its snapshot and may not see what `t` committed: take the result with `INTO` |
@@ -120,9 +120,16 @@ TRANSACTION t USING d INTO n RETRY 5 DO .. EXCEPTION WHEN .. THEN .. END TRANSAC
 | an error leaves `TRANSACTION` | `t` is undone, then its `EXCEPTION` runs in the caller's transaction |
 | the end | a transaction still open at the end of the block that declares it, or at `RETURN`, is undone, and that is an error |
 
+- Every `BEGIN t` has the same `USING`, and stands above the first `AT t` in the text: what an `AT` sees is known at
+  `CREATE`. `USING` takes `sqlstate` and `sqlerrm` too.
+- `ON erp` lets `t` read every database and write to `erp` only. Without it `t` may write to one database, the first one
+  it writes to, as any transaction of DuckDB. If the caller's transaction is `READ ONLY`, so is `t`.
+- The errors have codes: `25001` it is already open, `25P01` it is not, `25P02` it is broken, `2D000` it was open at
+  the end.
 - They belong to procedures and `DO`, also inside a transaction of the caller. A function only reads and cannot declare one.
 - Inside `AT` and `TRANSACTION`: all statements of the language, `CALL` included. Not there: `RETURN`, `RETURN NEXT`, an
-  `EXIT` to a loop outside, another transaction of the same body.
+  `EXIT` to a loop outside, another transaction of the same body, `SHARED`, `RAISE;` for an error from outside.
+- `BEGIN t;` is always the start of a transaction. A block whose first statement is the query `t;` is written `FROM t;`.
 - `ROLLBACK t` does not take back what an `AT` has given through `INTO`. Without an open `t` it does nothing.
 - What `t` has committed stays when the caller's transaction fails later. A log is written that way.
 - **`RETRY n`** runs the block again up to `n` times, after a conflict only, with a random pause that grows. A duplicate
@@ -152,14 +159,19 @@ the business of a driver above that connection, not of named transactions.
   running it: the same error again means that nothing was written.
 - The step's error takes the called procedures off the stack with their open queries, and the mark "aborted" off the
   transaction, as is done today when a query cannot run for a batch.
-- `t` is an internal connection with a transaction of its own. It gets the caller's settings, cancellation and time
-  limit, not its temporary objects, and it does not need the private fields of DuckDB that a step in the caller's
-  transaction does. It opens at the first `BEGIN t` and lives as long as the block that declares it.
+- `t` is an internal connection with a transaction of its own. It gets the caller's settings, search path and
+  cancellation, not its temporary objects, and lives from `BEGIN t` to `COMMIT t` or `ROLLBACK t`.
+- The statements of an `AT` are a program of their own, run on that connection as a procedure is: `USING` are its
+  parameters, `INTO` its results. That makes the border: the program has no other variables. Its `CALL`s find procedures
+  as `t` sees them.
+- The price, measured the same way in memory: 48 µs for a transaction that does nothing; an `INSERT` of one row takes
+  76 µs more in a transaction of its own than without.
+- Transactions inside transactions, by way of `CALL`, count as nested calls, whose depth has a limit.
 
 ### Steps
 
 1. **done** `EXCEPTION WHEN`, `sqlstate`, `sqlerrm`, `RAISE;`, `USING ERRCODE`.
-2. `DECLARE t TRANSACTION`, `BEGIN`, `AT`, `COMMIT`, `ROLLBACK`, `USING`, `INTO`. The error of a write that
+2. **done** `DECLARE t TRANSACTION`, `BEGIN`, `AT`, `COMMIT`, `ROLLBACK`, `USING`, `INTO`. The error of a write that
    no handler took names them as the way out.
 3. `TRANSACTION .. END TRANSACTION`, `RETRY`.
 
