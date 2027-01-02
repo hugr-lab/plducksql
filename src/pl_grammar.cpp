@@ -206,6 +206,53 @@ child_list_t<LogicalType> ReadColumns(PEGTransformer &transformer, ParseResult &
 	return result;
 }
 
+//! Lists what is allowed: a kind of statement DuckDB adds later is refused until someone looks at it
+void CheckAllowed(const SQLStatement &statement, QueryLocation location) {
+	switch (statement.type) {
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+	case StatementType::COPY_STATEMENT:
+	case StatementType::CREATE_STATEMENT:
+	case StatementType::ALTER_STATEMENT:
+		return;
+	case StatementType::DROP_STATEMENT:
+		if (statement.Cast<DropStatement>().info->type == CatalogType::PREPARED_STATEMENT) {
+			throw ParserException(location, "DEALLOCATE is not allowed in a block");
+		}
+		return;
+	case StatementType::MULTI_STATEMENT:
+		// DuckDB splits some statements, as ALTER TABLE .. ADD COLUMN with a computed default
+		for (auto &part : statement.Cast<MultiStatement>().statements) {
+			CheckAllowed(*part, location);
+		}
+		return;
+	case StatementType::EXTENSION_STATEMENT:
+		throw ParserException(location, "DO and statements of other extensions are not allowed in a block");
+	default: {
+		auto name = StringUtil::Replace(StatementTypeToString(statement.type), "_STATEMENT", "");
+		throw ParserException(location, "%s is not allowed in a block", StringUtil::Replace(name, "_", " "));
+	}
+	}
+}
+
+//! A tree that the grammar did not make
+class AllowedWalk : public PlVisitor {
+public:
+	void VisitNode(PlNode &node) override {
+		location = node.location;
+		PlVisitor::VisitNode(node);
+	}
+	void VisitStatement(unique_ptr<SQLStatement> &statement) override {
+		CheckAllowed(*statement, location);
+	}
+
+private:
+	QueryLocation location;
+};
+
 class TreeBuilder {
 public:
 	explicit TreeBuilder(PEGTransformer &transformer) : transformer(transformer) {
@@ -717,38 +764,6 @@ private:
 		return result;
 	}
 
-	//! Lists what is allowed: a kind of statement DuckDB adds later is refused until someone looks at it
-	static void CheckAllowed(const SQLStatement &statement, QueryLocation location) {
-		switch (statement.type) {
-		case StatementType::SELECT_STATEMENT:
-		case StatementType::INSERT_STATEMENT:
-		case StatementType::UPDATE_STATEMENT:
-		case StatementType::DELETE_STATEMENT:
-		case StatementType::MERGE_INTO_STATEMENT:
-		case StatementType::COPY_STATEMENT:
-		case StatementType::CREATE_STATEMENT:
-		case StatementType::ALTER_STATEMENT:
-			return;
-		case StatementType::DROP_STATEMENT:
-			if (statement.Cast<DropStatement>().info->type == CatalogType::PREPARED_STATEMENT) {
-				throw ParserException(location, "DEALLOCATE is not allowed in a block");
-			}
-			return;
-		case StatementType::MULTI_STATEMENT:
-			// DuckDB splits some statements, as ALTER TABLE .. ADD COLUMN with a computed default
-			for (auto &part : statement.Cast<MultiStatement>().statements) {
-				CheckAllowed(*part, location);
-			}
-			return;
-		case StatementType::EXTENSION_STATEMENT:
-			throw ParserException(location, "DO and statements of other extensions are not allowed in a block");
-		default: {
-			auto name = StringUtil::Replace(StatementTypeToString(statement.type), "_STATEMENT", "");
-			throw ParserException(location, "%s is not allowed in a block", StringUtil::Replace(name, "_", " "));
-		}
-		}
-	}
-
 	PEGTransformer &transformer;
 };
 
@@ -1217,6 +1232,15 @@ public:
 optional_ptr<PlBlock> GetPlBlock(SQLStatement &statement) {
 	auto data = GetBlockData(statement);
 	return data ? data->block.get() : nullptr;
+}
+
+unique_ptr<SQLStatement> MakePlStatement(unique_ptr<PlBlock> block, const string &text) {
+	CheckPlTree(*block);
+	AllowedWalk().VisitNode(*block);
+	auto data = make_uniq<BlockData>();
+	data->body = text;
+	data->block = std::move(block);
+	return MakeStatement(std::move(data));
 }
 
 bool CheckPlStatement(SQLStatement &statement, const shared_ptr<PlPlatform> &platform) {

@@ -33,8 +33,13 @@ was tested with. The language stays an extension of its own too, made of the sam
 - `CheckPlStatement` takes a parsed `DO` and shows its parts to the platform in the order of the text: each **node**
   with its kind, its name and its place before what is in it, then each **leaf**: a statement, an expression, a type.
 - The platform may refuse a part by an error, change it or put another in its place. Everything is decided before the
-  first statement runs, also in a branch that is never taken. What depends on an earlier statement of the block, such as
-  a table that it creates, goes through `EXECUTE`, which is decided when it is reached.
+  first statement runs, also in a branch that is never taken.
+- **A table that the block creates** is not in the catalog when the block is checked. As the order is that of the text,
+  the platform can keep the names it has seen created. It writes them out, as `temp.main.t`, since the `CREATE` may
+  stand in a branch that is not taken. What cannot be decided so goes through `EXECUTE`, which is decided when it is
+  reached.
+- **A tree may come from elsewhere**: `MakePlStatement` makes a `DO` of one that no text of ours was parsed for, as of a
+  T-SQL batch. It is checked and runs as a parsed one.
 - **Every leaf is readable by itself.** Variables and table variables are marked before the walk. A mark is final:
   names are not looked up again after it, so a column that a platform adds is never taken for a variable. So a mark
   must not have to be taken back: where `x` may turn out to be a row, as in `FOR x IN`, `x.y` is its field and never
@@ -112,7 +117,8 @@ checked is what runs. The same holds for an `EXECUTE` inside the text. A refusal
   get out of its quotes.
 - `plducksql_host_test`: a toy extension that is built from the list of sources, as duckdb-acl will be. It reads every
   statement of a connection through a grammar rule of its own, adds a condition to each query, refuses a table, a
-  procedure and a kind of node, and does the same in the text of an `EXECUTE`.
+  procedure and a kind of node, and does the same in the text of an `EXECUTE`. It knows the tables that a block creates,
+  and runs a tree that was made in code.
 - A variable with the name of a column that the platform adds; table variables in `SELECT`, DML, `WITH` and `COPY`.
 - AddressSanitizer and ThreadSanitizer. Then the real duckdb-acl, with its own tests.
 

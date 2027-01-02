@@ -18,6 +18,10 @@ unique_ptr<PlBlock> ParsePlFunctionBody(ClientContext &context, const string &bo
 //! The tree of a parsed DO, or nullptr for any other statement
 optional_ptr<PlBlock> GetPlBlock(SQLStatement &statement);
 
+//! A DO of a tree that was made without our grammar, as from T-SQL. It runs as a parsed one does and refuses what that
+//! refuses. The text is what the places of the nodes are in: it is shown, never read, and may be empty
+unique_ptr<SQLStatement> MakePlStatement(unique_ptr<PlBlock> block, const string &text = string());
+
 //! Makes DO and CREATE FUNCTION statements of every connection, open or to come
 void RegisterPlGrammar(ExtensionLoader &loader);
 

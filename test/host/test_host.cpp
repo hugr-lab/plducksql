@@ -19,8 +19,11 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/grammar_extension.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 
@@ -37,9 +40,12 @@ static void CheckEqual(const string &actual, const string &expected, const strin
 	}
 }
 
-//! The rows of "sales" of tenant 1 and nothing of "secret"
+//! The rows of "sales" of tenant 1 and nothing of "secret". A temporary table that the block creates is its own
 class HostRules : public PlQueryWalk {
 public:
+	explicit HostRules(const identifier_set_t &created) : created(created) {
+	}
+
 	void Expression(unique_ptr<ParsedExpression> &expression) override {
 		if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			Query(*expression->Cast<SubqueryExpression>().SubqueryMutable()->node);
@@ -50,6 +56,11 @@ public:
 
 protected:
 	void Query(QueryNode &node) override {
+		if (node.type == QueryNodeType::INSERT_QUERY_NODE && node.Cast<InsertQueryNode>().select_statement) {
+			// the condition goes to the SELECT
+			Query(*node.Cast<InsertQueryNode>().select_statement->node);
+			return;
+		}
 		ParsedExpressionIterator::EnumerateQueryNodeChildren(
 		    node, [&](unique_ptr<ParsedExpression> &child) { Expression(child); },
 		    [&](TableRef &ref) { Table(node, ref); });
@@ -64,11 +75,16 @@ private:
 			throw PermissionException("no right to read \"secret\"");
 		}
 	}
-	static void Table(QueryNode &node, TableRef &ref) {
+	void Table(QueryNode &node, TableRef &ref) {
 		if (ref.type != TableReferenceType::BASE_TABLE) {
 			return;
 		}
 		auto &table = ref.Cast<BaseTableRef>().Table();
+		if (created.count(table) > 0) {
+			// its CREATE may stand in a branch that is not taken: the name must not fall back to another table
+			ref.Cast<BaseTableRef>().SetQualifiedName("temp", "main", Identifier(table));
+			return;
+		}
 		Name(table);
 		if (table != Identifier("sales") || node.type != QueryNodeType::SELECT_NODE) {
 			return;
@@ -82,6 +98,8 @@ private:
 		}
 		select.where_clause = std::move(condition);
 	}
+
+	const identifier_set_t &created;
 };
 
 class HostPlatform : public PlPlatform {
@@ -124,10 +142,16 @@ public:
 	}
 	void CheckStatement(unique_ptr<SQLStatement> &statement) override {
 		seen.push_back(WithoutMarks(statement->ToString()));
-		HostRules().Statement(*statement);
+		HostRules(created).Statement(*statement);
+		if (statement->type == StatementType::CREATE_STATEMENT) {
+			auto &info = *statement->Cast<CreateStatement>().info;
+			if (info.type == CatalogType::TABLE_ENTRY && info.temporary) {
+				created.insert(info.GetQualifiedName().Name());
+			}
+		}
 	}
 	void CheckExpression(unique_ptr<ParsedExpression> &expression) override {
-		HostRules().Expression(expression);
+		HostRules(created).Expression(expression);
 	}
 	void CheckType(LogicalType &type) override {
 		if (type.ToString() == "BLOB") {
@@ -140,6 +164,10 @@ public:
 
 	static vector<string> seen;
 	static int alive;
+
+private:
+	//! The walk goes in the order of the text, and the object stays for the texts of EXECUTE
+	identifier_set_t created;
 };
 vector<string> HostPlatform::seen;
 int HostPlatform::alive = 0;
@@ -269,6 +297,101 @@ static void TestTexts(Connection &user) {
 	           "", "a handler sees a refused text as what it is");
 }
 
+static void TestCreatedTables(Connection &user) {
+	CheckEqual(ErrorOf(user, "DO $$ DECLARE n INT; m INT; BEGIN CREATE TEMP TABLE secret AS SELECT v FROM sales;"
+	                         " n := SELECT sum(v) FROM secret; m := EXECUTE 'SELECT count(*) FROM secret';"
+	                         " IF n <> 30 OR m <> 2 THEN RAISE EXCEPTION '% %', n, m; END IF;"
+	                         " DROP TABLE temp.main.secret; END $$"),
+	           "", "a table that the block creates");
+	CheckEqual(ErrorOf(user, "DO $$ BEGIN SELECT * FROM secret; CREATE TEMP TABLE secret (v INT); END $$"),
+	           "Permission Error: no right to read \"secret\"", "the same name before it is created");
+	CheckEqual(ErrorOf(user, "DO $$ BEGIN IF false THEN CREATE TEMP TABLE secret (v INT); END IF;"
+	                         " SELECT * FROM secret; END $$"),
+	           "Catalog Error: Table with name secret does not exist!", "a table that was not created after all");
+}
+
+static unique_ptr<SQLStatement> ParseOne(const string &sql) {
+	Parser parser(ParserOptions::Builtin());
+	parser.ParseQuery(sql);
+	return std::move(parser.statements[0]);
+}
+
+static unique_ptr<ParsedExpression> ParseValue(const string &sql) {
+	Parser parser(ParserOptions::Builtin());
+	return std::move(parser.ParseExpressionList(sql)[0]);
+}
+
+static unique_ptr<PlNode> MakeSql(const string &sql) {
+	auto result = make_uniq<PlSql>(QueryLocation());
+	result->statement = ParseOne(sql);
+	return std::move(result);
+}
+
+static string ErrorOf(Connection &con, unique_ptr<SQLStatement> statement) {
+	auto result = con.Query(std::move(statement));
+	auto error = result->HasError() ? result->GetError() : "";
+	return error.substr(0, error.find('\n'));
+}
+
+//! A batch of another language: no text of ours is parsed
+static void TestMadeTree(Connection &admin) {
+	// DECLARE @n INT = 0; WHILE @n < 3 BEGIN SET @n += 1; IF @n <> 2 INSERT INTO log SELECT @n + .. FROM sales END
+	auto make = [](const string &query) {
+		auto block = make_uniq<PlBlock>(QueryLocation());
+		PlVariable variable;
+		variable.name = Identifier("@n");
+		variable.type = LogicalType::INTEGER;
+		variable.value = ParseValue("0");
+		block->variables.push_back(std::move(variable));
+		auto loop = make_uniq<PlLoop>(QueryLocation());
+		loop->condition = ParseValue("\"@n\" < 3");
+		auto assign = make_uniq<PlAssign>(QueryLocation());
+		assign->targets.push_back(Identifier("@n"));
+		assign->expression = ParseValue("\"@n\" + 1");
+		loop->statements.push_back(std::move(assign));
+		auto branch = make_uniq<PlIf>(QueryLocation());
+		branch->branches.emplace_back();
+		branch->branches[0].condition = ParseValue("\"@n\" <> 2");
+		branch->branches[0].statements.push_back(MakeSql(query));
+		loop->statements.push_back(std::move(branch));
+		block->statements.push_back(std::move(loop));
+		return block;
+	};
+	auto statement = MakePlStatement(make("INSERT INTO log SELECT \"@n\" * 100 + sum(v) FROM sales"));
+	CheckEqual(CheckPlStatement(*statement, make_shared_ptr<HostPlatform>()) ? "a DO" : "", "a DO", "a made tree");
+	CheckEqual(ErrorOf(admin, statement->Copy()), "", "a made tree runs");
+	CheckEqual(ValueOf(admin, "SELECT string_agg(v, ',' ORDER BY v) FROM log"), "130,330", "what it has written");
+	statement.reset();
+
+	string error;
+	try {
+		CheckPlStatement(*MakePlStatement(make("SELECT * FROM secret")), make_shared_ptr<HostPlatform>());
+	} catch (std::exception &ex) {
+		error = ErrorData(ex).RawMessage();
+	}
+	CheckEqual(error.substr(0, error.find('\n')), "no right to read \"secret\"", "a made tree is checked");
+	CheckEqual(ErrorOf(admin, MakePlStatement(make("SELECT 1 / 0 FROM nowhere"), "the batch")),
+	           "Catalog Error: Table with name nowhere does not exist!", "an error of a made tree");
+	for (auto sql : {"ATTACH ':memory:' AS other", "BEGIN", "SET threads = 1"}) {
+		error = "";
+		try {
+			MakePlStatement(make(sql));
+		} catch (std::exception &ex) {
+			error = ErrorData(ex).RawMessage();
+		}
+		CheckEqual(StringUtil::Contains(error, "is not allowed in a block") ? "refused" : error, "refused", sql);
+	}
+	auto block = make_uniq<PlBlock>(QueryLocation());
+	block->statements.push_back(make_uniq<PlExit>(QueryLocation(), PlExitKind::EXIT));
+	error = "";
+	try {
+		MakePlStatement(std::move(block));
+	} catch (std::exception &ex) {
+		error = ErrorData(ex).RawMessage();
+	}
+	CheckEqual(error.empty() ? "taken" : "refused", "refused", "EXIT outside a loop");
+}
+
 //! A procedure that the platform keeps itself
 static void TestOwnBody(Connection &admin) {
 	const string body = "DECLARE r INT; BEGIN r := EXECUTE 'SELECT sum(v) FROM sales WHERE v > $1' USING low;"
@@ -308,7 +431,9 @@ int main() {
 		CheckEqual(ErrorOf(user, "CALL add_grammar_extension('host')"), "", "the platform takes the connection");
 		TestBlocks(admin, user);
 		TestTexts(user);
+		TestCreatedTables(user);
 		TestOwnBody(admin);
+		TestMadeTree(admin);
 		CheckEqual(to_string(HostPlatform::alive), "0", "no platform outlives its statement");
 
 		string error;
