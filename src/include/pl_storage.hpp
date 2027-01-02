@@ -30,6 +30,9 @@ constexpr const char *PL_VALUES = "plducksql_values";
 //! How many a call may give, as many arguments as a function of PostgreSQL has
 constexpr const idx_t PL_MAX_VALUES = 100;
 
+//! The function is called by one thread at a time, and its steps do not run at the same time
+constexpr const char *PL_NO_PARALLEL = "NO_PARALLEL";
+
 //! What the macro keeps next to the body. All of it is text, to be read in the catalog and to survive an EXPORT
 struct PlHeader {
 	static constexpr const char *FUNCTION = "function";
@@ -49,6 +52,8 @@ struct PlHeader {
 	string returns;
 	//! The search path of the author, for the names in the body
 	string path;
+	//! WITH (NO_PARALLEL)
+	bool no_parallel = false;
 
 public:
 	Value ToValue() const;
@@ -56,6 +61,8 @@ public:
 	static PlHeader FromValue(const Value &value);
 	//! With the types bound. The names in them are those of the context
 	PlSignature GetSignature(ClientContext &context) const;
+	//! The names in its WITH (..)
+	vector<string> GetProperties() const;
 	//! What the result was called in CREATE
 	string ReturnsToString() const;
 };

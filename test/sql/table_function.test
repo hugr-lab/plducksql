@@ -438,8 +438,8 @@ is called by its name only
 
 # a header made by hand does not let a query write
 statement ok
-CREATE MACRO forged(k) AS {'version': '1', 'kind': k, 'database': 'memory', 'schema': 'main', 'name': 'x',
-  'parameters': []::VARCHAR[], 'types': []::VARCHAR[], 'modes': []::VARCHAR[], 'returns': 'STRUCT(a INT)', 'path': ''};
+CREATE MACRO forged(k) AS {'version': '2', 'kind': k, 'database': 'memory', 'schema': 'main', 'name': 'x',
+  'parameters': []::VARCHAR[], 'types': []::VARCHAR[], 'modes': []::VARCHAR[], 'returns': 'STRUCT(a INT)', 'path': '', 'properties': []::VARCHAR[]};
 
 statement error
 SELECT * FROM plducksql_rows_stable('BEGIN CREATE TABLE hole (i INT); END', forged('procedure'));

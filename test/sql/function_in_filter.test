@@ -1,0 +1,54 @@
+# name: test/sql/function_in_filter.test
+# description: A function in the condition of a scan whose body reads the same table: DuckDB tries such a condition on the statistics of a column and holds their lock
+# group: [sql]
+
+require plducksql
+
+# one value in a column: that is when DuckDB knows the argument from the statistics
+statement ok
+CREATE TABLE one AS SELECT 5 AS i, 'a' AS s, NULL::INT AS n FROM range(5000);
+
+statement ok
+UPDATE one SET i = 6;
+
+foreach volatility IMMUTABLE STABLE VOLATILE
+
+statement ok
+CREATE OR REPLACE FUNCTION same(x INT) RETURNS INT {volatility} AS $$ DECLARE a INT; BEGIN a := SELECT count(*) FROM one WHERE i = x; RETURN a; END $$;
+
+statement ok
+CREATE OR REPLACE FUNCTION same_text(x VARCHAR) RETURNS INT {volatility} AS $$ DECLARE a INT; BEGIN a := SELECT count(*) FROM one WHERE s = x; RETURN a; END $$;
+
+statement ok
+CREATE OR REPLACE FUNCTION same_null(x INT) RETURNS INT {volatility} AS $$ DECLARE a INT; BEGIN a := SELECT count(*) FROM one WHERE n IS NOT DISTINCT FROM x; RETURN a; END $$;
+
+query I
+SELECT count(*) FROM one WHERE same(i) = 5000;
+----
+5000
+
+query I
+SELECT count(*) FROM one WHERE same(i) + 1 > 5000 AND same_text(s) > 1 AND same_null(n) > 1;
+----
+5000
+
+query I
+SELECT count(*) FROM one WHERE same(i) = 1;
+----
+0
+
+endloop
+
+# .. in the query of a body, and of a write
+statement ok
+CREATE FUNCTION outer_one(x INT) RETURNS INT STABLE AS $$ DECLARE a INT; BEGIN a := SELECT count(*) FROM one WHERE same(i) > x; RETURN a; END $$;
+
+query I
+SELECT outer_one(1);
+----
+5000
+
+query I
+DELETE FROM one WHERE same(i) > 1;
+----
+5000

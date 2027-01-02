@@ -40,9 +40,9 @@ SELECT id, path_cost(id) FROM tree;
 
 | Part | Forms |
 | --- | --- |
-| scalar function | `CREATE [OR REPLACE] FUNCTION f(a type [DEFAULT value], ..) RETURNS type [IMMUTABLE \| STABLE \| VOLATILE] AS $$ .. $$` |
+| scalar function | `CREATE [OR REPLACE] FUNCTION f(a type [DEFAULT value], ..) RETURNS type [IMMUTABLE \| STABLE \| VOLATILE] [WITH (NO_PARALLEL)] AS $$ .. $$` |
 | table function | the same with `RETURNS TABLE (a type, ..)` |
-| procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] AS $$ .. $$` |
+| procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] [WITH (NO_PARALLEL)] AS $$ .. $$` |
 | parameter of any type, any number of values | `a ANY`, `a ANY[]`; `VARIADIC xs type[]` as the last one |
 | call | `f(x)` in an expression, `FROM f(x)` and `FROM t, f(t.x)`, `CALL p(..)`; arguments by place or by name |
 | call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter; `rc := CALL p(a, x);` takes the return code, `RETURN QUERY CALL p(a, x);` the rows |
@@ -171,6 +171,44 @@ Measured with the table variables, one thread, the same machine: 2048 calls that
 them up take 8 ms on a batch and 400 ms one by one. In one block, `INSERT INTO t VALUES (..)` takes 0.9 µs a turn of a
 loop, `INSERT INTO t SELECT ..` 55 µs, a lookup in a table of 1000 rows 0.1 ms.
 
+### Properties
+
+```sql
+CREATE FUNCTION next_page(url VARCHAR) RETURNS VARCHAR STABLE WITH (NO_PARALLEL) AS $$ .. $$;
+CREATE PROCEDURE load_day(d DATE) WITH (NO_PARALLEL) AS $$ .. $$;
+```
+
+- **`WITH (..)` before `AS`** is the place for what a function or procedure asks of those who run it. The list is
+  DuckDB's own rule, that of `CREATE TABLE .. WITH (..)`, so another property needs no new grammar. An unknown name, a
+  name that stands twice and a value where none belongs are errors of `CREATE`.
+- **`NO_PARALLEL`** is the only one for now. It is for a body that reaches something which takes one caller at a time: a
+  service with a limit, a file, an extension that is not safe on several threads. It says two things:
+  - No step of the body runs at the same time as another one, whatever `plducksql_parallel_steps` says. So the rows of a
+    `FOR` are read before its first turn, as with `MATERIALIZE`, and a function with rows runs to its end before the
+    first one leaves: `LIMIT` does not end it early.
+  - **Within one query the function is never called from two threads at once**, as with `PARALLEL UNSAFE` in PostgreSQL.
+- **What it does not say.** One query of the body still takes several threads: `plducksql_threads` is for that. Calls from
+  other queries and connections do not wait for each other. It holds for this body, not for what the body calls. Calls
+  still come in batches, and in no defined order.
+- **How the calls are kept apart.** All of a query with the call in an expression, or for each row of a table, runs on
+  one thread for each pipeline, by the operator that `plducksql_threads` uses. That is not enough: DuckDB runs the sides
+  of a `UNION ALL` at the same time (two scans under a limit of 1 took 0.74 s and 1.48 s of processor time). So the calls
+  of one query also wait for one another: all those of functions with `NO_PARALLEL`, also when another function makes
+  them. The calls that such a body makes do not wait for the one they belong to, that would never end: they take turns
+  among themselves.
+- **The price** is the speed of the whole query, not only of the call. Who needs the rest in parallel puts it into a table
+  first.
+- **Never put into the caller's plan**, neither as a macro nor as a query ([spec 006](../006-plan-nodes/spec.md)): there
+  would be no call left to keep apart.
+- A procedure is called once by its `CALL`, so there only the first of the two matters.
+- It is kept in the header next to the body, survives `EXPORT`, and `plducksql_functions()` shows it. `CREATE OR REPLACE`
+  without it takes it away.
+- A `DO` has no properties: the settings of the connection are at hand there.
+
+Tests: the most calls at the same time, counted by a function in C++, for a scan, a join, `UNION ALL`, `GROUP BY`, a
+window and a table function, with and without the property; a function that calls itself through a query, and many at
+once, end; the property after `EXPORT` and with the optimizer switched off; the errors of `CREATE`.
+
 ### A function of a single `RETURN`
 
 It is stored as a plain macro and never reaches the executor, when the macro means the same:
@@ -264,6 +302,8 @@ Measured, one thread, the same machine: 5 million calls with two arguments take 
 - An error in a function does not abort the transaction by itself, as the function wrote nothing: `TRY(f(x))` works, and
   the statement that failed decides, as with DuckDB's own functions.
 - `nextval` is a write. It is refused by `CREATE` in an expression, and by the call in a query.
+- In the condition of a scan a function is called for the rows only. DuckDB would also try it on the statistics of a
+  column, under their lock, and a body that reads the same column would wait for its own thread for ever.
 - Volatility that is not given follows from the body: a volatile function makes it `VOLATILE`, a query `STABLE`.
 
 ### Steps

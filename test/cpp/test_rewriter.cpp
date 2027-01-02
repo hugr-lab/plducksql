@@ -11,6 +11,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -398,6 +399,18 @@ static void Meet(DataChunk &args, ExpressionState &, Vector &result) {
 	result.Reference(Value::BIGINT(most), count_t(args.size()));
 }
 
+//! beside(i): the most that were there while it was
+static void Beside(DataChunk &args, ExpressionState &, Vector &result) {
+	Enter();
+	int64_t seen = 1;
+	for (idx_t i = 0; i < 1000 && seen < 2; i++) {
+		seen = inside;
+		std::this_thread::sleep_for(std::chrono::microseconds(50));
+	}
+	--inside;
+	result.Reference(Value::BIGINT(seen), count_t(args.size()));
+}
+
 static void TestSteps(Connection &con) {
 	const string block = "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN a := SELECT max(meet(v)) FROM small; "
 	                     "b := SELECT max(meet(v)) FROM small; INSERT INTO res VALUES (greatest(a, b)); END $$";
@@ -419,13 +432,14 @@ static void TestThreads(Connection &con, Connection &other) {
 		Do(where, "DO $$ DECLARE a BIGINT; BEGIN a := " + query + "; INSERT INTO res VALUES (a); END $$");
 		return most.load();
 	};
-	// above a scan, an aggregate, a window function, DISTINCT and a join
+	// above a scan, an aggregate, a window function, DISTINCT, a join and a CTE
 	for (string query :
 	     {"SELECT sum(busy(i)) FROM wide",
 	      "SELECT sum(busy(g)) FROM (SELECT i % 300000 AS g, count(*) AS c FROM wide GROUP BY g)",
 	      "SELECT sum(busy(n)) FROM (SELECT row_number() OVER (PARTITION BY i % 100 ORDER BY hash(i)) AS n FROM wide)",
 	      "SELECT sum(busy(i)) FROM (SELECT DISTINCT i // 2 AS i FROM wide)",
-	      "SELECT sum(busy(x.i + y.i)) FROM wide x JOIN wide y ON x.i = y.i"}) {
+	      "SELECT sum(busy(x.i + y.i)) FROM wide x JOIN wide y ON x.i = y.i",
+	      "WITH c AS MATERIALIZED (SELECT i FROM wide) SELECT sum(busy(i)) FROM c"}) {
 		Do(con, "DELETE FROM res");
 		auto free = run(con, query);
 		Check(free > 2, "without a limit " + to_string(free) + ": " + query);
@@ -453,6 +467,119 @@ static void TestThreads(Connection &con, Connection &other) {
 	Do(con, "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN a := SELECT sum(busy(i)) FROM wide; "
 	        "b := SELECT sum(busy(i)) FROM wide WHERE i > 5; END $$");
 	Check(most > 2 && most <= 4, "two steps with two threads each: " + to_string(most));
+	for (string setting : {"rewriter", "plducksql_parallel_steps", "plducksql_threads"}) {
+		Do(con, "RESET " + setting);
+	}
+}
+
+static void TestNoParallel(Connection &con, Connection &other) {
+	Do(con, "CREATE TABLE less AS FROM wide WHERE i < 400000");
+	auto run = [](Connection &where, const string &query) {
+		most = 0;
+		ValueOf(where, query);
+		return most.load();
+	};
+	const vector<string> queries {
+	    "SELECT sum(one(i)) FROM less",
+	    "SELECT count(*) FROM less WHERE one(i) % 2 = 0",
+	    "SELECT sum(one(x.i + y.i)) FROM less x JOIN less y ON x.i = y.i",
+	    "SELECT sum(one(g)) FROM (SELECT i % 200000 AS g FROM less GROUP BY g)",
+	    "SELECT sum(one(n)) FROM (SELECT row_number() OVER (PARTITION BY i % 100 ORDER BY hash(i)) AS n FROM less)",
+	    "WITH c AS MATERIALIZED (SELECT i FROM less) SELECT sum(one(i)) FROM c",
+	    "SELECT sum(a) FROM (SELECT one(i) AS a FROM less UNION ALL SELECT one(i + 1) FROM less)",
+	    "SELECT sum(a) FROM less, pair_of(i) WHERE i < 200000",
+	    "SELECT sum(a) FROM (SELECT one(i) AS a FROM less UNION ALL SELECT a FROM less, pair_of(i) WHERE i < 200000)",
+	    "SELECT sum(around(i)) FROM less WHERE i < 200000",
+	    "SELECT sum(a) FROM (FROM turns_of(1) UNION ALL FROM turns_of(2))"};
+	for (string property : {"", "WITH (NO_PARALLEL)"}) {
+		auto create = "CREATE OR REPLACE FUNCTION ";
+		Do(con, create + string("one(x BIGINT) RETURNS BIGINT ") + property + " AS $$ BEGIN RETURN busy(x); END $$");
+		Do(con, create + string("pair_of(x BIGINT) RETURNS TABLE (a BIGINT) ") + property +
+		            " AS $$ BEGIN RETURN NEXT busy(x); RETURN NEXT x; END $$");
+		Do(con, create + string("turns_of(x BIGINT) RETURNS TABLE (a BIGINT) ") + property +
+		            " AS $$ BEGIN FOR i IN FROM range(500) LOOP RETURN NEXT busy(i + x); END LOOP; END $$");
+		// one that says nothing and calls the other
+		Do(con, create + string("around(x BIGINT) RETURNS BIGINT AS $$ DECLARE a BIGINT; BEGIN "
+		                        "a := SELECT one(x); RETURN a; END $$"));
+		// the optimizer keeps the other threads away. Without it they wait for their turn
+		for (string optimizer : {"enable", "disable"}) {
+			Do(con, "PRAGMA " + optimizer + "_optimizer");
+			for (auto &query : queries) {
+				auto seen = run(con, query);
+				Check(property.empty() ? seen > 1 : seen == 1,
+				      to_string(seen) + " at a time, " + optimizer + " " + property + ": " + query);
+			}
+		}
+	}
+	// another connection does not wait
+	Do(con, "CREATE FUNCTION met(x INT) RETURNS BIGINT WITH (NO_PARALLEL) AS $$ BEGIN RETURN meet(x); END $$");
+	most = 0;
+	string elsewhere;
+	std::thread thread([&]() { elsewhere = ValueOf(other, "SELECT met(1)"); });
+	auto here = ValueOf(con, "SELECT met(1)");
+	thread.join();
+	CheckEqual(here + elsewhere, "22", "two connections at the same time");
+
+	// functions that call each other and themselves come to an end, on many threads and without the optimizer
+	Do(con, "CREATE FUNCTION ping(x BIGINT) RETURNS BIGINT WITH (NO_PARALLEL) AS $$ BEGIN RETURN x; END $$");
+	Do(con, "CREATE FUNCTION pong(x BIGINT) RETURNS BIGINT WITH (NO_PARALLEL) AS $$ DECLARE a BIGINT; BEGIN "
+	        "IF x <= 0 THEN RETURN 0; END IF; a := SELECT max(ping(x - 1 + i * 0)) FROM less WHERE i < 4; "
+	        "RETURN a + 1; END $$");
+	Do(con, "CREATE OR REPLACE FUNCTION ping(x BIGINT) RETURNS BIGINT WITH (NO_PARALLEL) AS $$ DECLARE a BIGINT; BEGIN "
+	        "IF x <= 0 THEN RETURN 0; END IF; a := SELECT max(pong(x - 1 + i * 0)) FROM less WHERE i < 4; "
+	        "RETURN a + 1; END $$");
+	const string both = "SELECT sum(a) FROM (SELECT ping(i % 3) AS a FROM less WHERE i < 30000 UNION ALL "
+	                    "SELECT pong(i % 3) FROM less WHERE i < 30000)";
+	CheckEqual(ValueOf(con, both), "60000", "functions that call each other");
+	Do(con, "PRAGMA enable_optimizer");
+	CheckEqual(ValueOf(con, both), "60000", "functions that call each other");
+	CheckEqual(ErrorOf(con, "SELECT sum(one(i) + error('no')::INT) FROM less").empty() ? "" : "error", "error",
+	           "an error beside it");
+	CheckEqual(ValueOf(con, "SELECT one(7)"), "7", "the turn is free after an error");
+
+	// .. and one call whose query is large enough for many threads
+	Do(con, "CREATE FUNCTION wide_self(x BIGINT) RETURNS BIGINT WITH (NO_PARALLEL) AS $$ DECLARE a BIGINT; BEGIN "
+	        "IF x <= 0 THEN RETURN busy(x); END IF; a := SELECT sum(wide_self(-i)) FROM less WHERE i < 400000; "
+	        "RETURN a; END $$");
+	Check(run(con, "SELECT wide_self(1)") == 1, "a function that calls itself: " + to_string(most));
+	CheckEqual(ValueOf(con, "SELECT wide_self(1)"), "-79999800000", "a function that calls itself");
+
+	// a query that is cancelled while threads wait for their turn
+	Do(con, "PRAGMA disable_optimizer");
+	std::atomic<bool> done {false};
+	std::thread cancel([&]() {
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		while (!done) {
+			con.Interrupt();
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	});
+	auto error = ErrorOf(con, "SELECT sum(one(x.i + y.i)) FROM less x, less y");
+	done = true;
+	cancel.join();
+	Check(StringUtil::Contains(error, "INTERRUPT"), "cancelled while others wait: " + error);
+	CheckEqual(ValueOf(con, "SELECT one(7)"), "7", "the turn is free after that");
+	Do(con, "PRAGMA enable_optimizer");
+
+	// the steps of a body
+	for (string property : {"", "WITH (NO_PARALLEL)"}) {
+		auto expected = property.empty() ? "2" : "1";
+		Do(con, "CREATE OR REPLACE PROCEDURE steps() RETURNS TABLE (a BIGINT) " + property +
+		            " AS $$ DECLARE a BIGINT; b BIGINT; BEGIN a := SELECT max(meet(v)) FROM small; "
+		            "b := SELECT max(meet(v)) FROM small; RETURN NEXT greatest(a, b); END $$");
+		Do(con, "SET rewriter = 'together'");
+		Do(con, "SET plducksql_parallel_steps = 2");
+		most = 0;
+		CheckEqual(ValueOf(con, "CALL steps()"), expected, "steps with: " + property);
+		Do(con, "RESET plducksql_parallel_steps");
+		Do(con, "RESET rewriter");
+		// the query of a loop goes on while the loop runs, unless it may not
+		Do(con, "CREATE OR REPLACE PROCEDURE turns() RETURNS TABLE (a BIGINT) " + property +
+		            " AS $$ DECLARE a BIGINT := 0; BEGIN FOR r IN SELECT busy(i) AS i FROM less LOOP "
+		            "a := beside(1); EXIT; END LOOP; RETURN NEXT a; END $$");
+		auto seen = ValueOf(con, "CALL turns()");
+		CheckEqual(seen == "1" ? "1" : "2", expected, "the query of a loop, seen " + seen + " with: " + property);
+	}
 }
 
 void TestRewriter() {
@@ -475,11 +602,13 @@ void TestRewriter() {
 	Connection other(db);
 	con.BeginTransaction();
 	for (auto function : {ScalarFunction("busy", {LogicalType::BIGINT}, LogicalType::BIGINT, Busy),
-	                      ScalarFunction("meet", {LogicalType::INTEGER}, LogicalType::BIGINT, Meet)}) {
+	                      ScalarFunction("meet", {LogicalType::INTEGER}, LogicalType::BIGINT, Meet),
+	                      ScalarFunction("beside", {LogicalType::INTEGER}, LogicalType::BIGINT, Beside)}) {
 		CreateScalarFunctionInfo info(std::move(function));
 		Catalog::GetSystemCatalog(*con.context).CreateFunction(*con.context, info);
 	}
 	con.Commit();
 	TestSteps(con);
 	TestThreads(con, other);
+	TestNoParallel(con, other);
 }

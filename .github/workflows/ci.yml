@@ -93,19 +93,19 @@ jobs:
       - name: Unit suites
         run: |
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 25 3800
+          scripts/ci/assert_ran.sh suite.log 27 3920
 
       # the same answers when the steps of a DO are hidden from the optimizers
       - name: Unit suites without plan nodes
         run: |
           scripts/ci/test_without_nodes.sh 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 22 3630
+          scripts/ci/assert_ran.sh suite.log 24 3750
 
       # the same answers when an extension from a file rewrites the plan of each DO
       - name: Unit suites with a rewriter
         run: |
           scripts/ci/test_with_rewriter.sh 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 22 3675
+          scripts/ci/assert_ran.sh suite.log 24 3795
 
       - name: C++ tests
         run: |
@@ -166,19 +166,19 @@ jobs:
       - name: Unit suites
         run: |
           build/release/test/unittest 'test/sql/*' 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 25 3800
+          scripts/ci/assert_ran.sh suite.log 27 3920
 
       # the same answers when the steps of a DO are hidden from the optimizers
       - name: Unit suites without plan nodes
         run: |
           scripts/ci/test_without_nodes.sh 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 22 3630
+          scripts/ci/assert_ran.sh suite.log 24 3750
 
       # the same answers when an extension from a file rewrites the plan of each DO
       - name: Unit suites with a rewriter
         run: |
           scripts/ci/test_with_rewriter.sh 2>&1 | tee suite.log
-          scripts/ci/assert_ran.sh suite.log 22 3675
+          scripts/ci/assert_ran.sh suite.log 24 3795
 
       - name: C++ tests
         run: |

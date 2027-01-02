@@ -330,12 +330,12 @@ listed
 
 # a header made by hand cannot give ANY to a result
 statement error
-SELECT plducksql_call_stable('BEGIN RETURN 1; END', {'version': '1', 'kind': 'function', 'database': 'memory', 'schema': 'main', 'name': 'f', 'parameters': []::VARCHAR[], 'types': []::VARCHAR[], 'modes': []::VARCHAR[], 'returns': 'ANY', 'path': 'memory.main'});
+SELECT plducksql_call_stable('BEGIN RETURN 1; END', {'version': '2', 'kind': 'function', 'database': 'memory', 'schema': 'main', 'name': 'f', 'parameters': []::VARCHAR[], 'types': []::VARCHAR[], 'modes': []::VARCHAR[], 'returns': 'ANY', 'path': 'memory.main', 'properties': []::VARCHAR[]});
 ----
 can not be converted to a DuckDB Type
 
 statement error
-SELECT * FROM plducksql_rows_stable('BEGIN END', {'version': '1', 'kind': 'table function', 'database': 'memory', 'schema': 'main', 'name': 'f', 'parameters': ['x'], 'types': ['ANY'], 'modes': ['out'], 'returns': 'STRUCT(a INTEGER)', 'path': 'memory.main'}, row(1));
+SELECT * FROM plducksql_rows_stable('BEGIN END', {'version': '2', 'kind': 'table function', 'database': 'memory', 'schema': 'main', 'name': 'f', 'parameters': ['x'], 'types': ['ANY'], 'modes': ['out'], 'returns': 'STRUCT(a INTEGER)', 'path': 'memory.main', 'properties': []::VARCHAR[]}, row(1));
 ----
 the header of the function "f" is damaged
 

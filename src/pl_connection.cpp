@@ -98,6 +98,7 @@ static void CopySettings(ClientContext &caller, ClientContext &context, vector<C
 	auto &data = ClientData::Get(context);
 	auto &caller_data = ClientData::Get(caller);
 	data.catalog_search_path->Set(std::move(path), CatalogSetPathType::SET_DIRECTLY);
+	SharePlTurns(caller, context);
 	// after setseed() a block gives the same numbers again.
 	// Threads of one query may call functions at the same time
 	const lock_guard<mutex> guard(caller_data.random_engine->lock);
