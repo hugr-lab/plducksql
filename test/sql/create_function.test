@@ -610,3 +610,83 @@ statement error
 SELECT plducksql_call_stable('BEGIN RETURN 1; END', 5);
 ----
 the function was made by another version of plducksql
+
+# --- an index ----------------------------------------------------------------------------------------------
+# DuckDB computes its keys without a connection, which the body needs: it takes only a function that is a macro
+
+statement ok
+CREATE TABLE indexed AS SELECT i::INT AS i FROM range(1000) r(i);
+
+statement ok
+CREATE FUNCTION with_if(x INT) RETURNS INT IMMUTABLE AS $$ BEGIN IF x > 5 THEN RETURN 0; END IF; RETURN x + 1; END $$;
+
+statement ok
+CREATE MACRO around_if(x) AS with_if(x);
+
+foreach key with_if(i) (with_if(i)+1) around_if(i)
+
+statement error
+CREATE INDEX indexed_key ON indexed ({key});
+----
+Index keys cannot contain expressions with side effects
+
+endloop
+
+statement ok
+CREATE FUNCTION as_macro(x INT) RETURNS INT IMMUTABLE AS $$ BEGIN RETURN x + 1; END $$;
+
+statement ok
+CREATE INDEX indexed_key ON indexed (as_macro(i));
+
+statement ok
+DELETE FROM indexed WHERE i > 100;
+
+# the other places of a table that may hold it
+statement ok
+CREATE TABLE holds (i INT CHECK (with_if(i) > 0), j INT GENERATED ALWAYS AS (with_if(i)), k INT DEFAULT with_if(3));
+
+statement ok
+INSERT INTO holds (i) VALUES (1);
+
+statement error
+INSERT INTO holds (i) VALUES (7);
+----
+CHECK constraint failed
+
+statement ok
+UPDATE holds SET i = 2;
+
+query III
+FROM holds;
+----
+2	3	4
+
+statement ok
+DROP TABLE holds;
+
+# it is still computed once for a constant, and a prepared query sees a new body
+query II
+EXPLAIN SELECT with_if(3) + i FROM indexed;
+----
+physical_plan	<!REGEX>:.*plducksql_call.*
+
+statement ok
+PREPARE ready AS SELECT with_if(3);
+
+query I
+EXECUTE ready;
+----
+4
+
+statement ok
+CREATE OR REPLACE FUNCTION with_if(x INT) RETURNS INT IMMUTABLE AS $$ BEGIN IF x > 5 THEN RETURN 0; END IF; RETURN x + 2; END $$;
+
+query I
+EXECUTE ready;
+----
+5
+
+query II
+SELECT name, volatility FROM plducksql_functions() WHERE name = 'with_if';
+----
+with_if	IMMUTABLE
