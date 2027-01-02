@@ -178,7 +178,11 @@ unique_ptr<PlStream> PlConnection::Start(unique_ptr<SQLStatement> statement,
 }
 
 unique_ptr<DataChunk> PlConnection::Fetch(PlStream &stream) {
-	auto chunk = stream.Fetch();
+	unique_ptr<DataChunk> chunk;
+	// a stream that a Poll found to have failed is closed: DuckDB would say that, and not the error
+	if (!stream.HasError()) {
+		chunk = stream.Fetch();
+	}
 	if (stream.HasError()) {
 		ThrowAtPlace(stream.GetErrorObject(), stream.text);
 	}

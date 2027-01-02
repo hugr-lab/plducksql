@@ -155,8 +155,14 @@ static void TestErrors(Connection &con) {
 	CheckSame(con,
 	          begin + "b := 0; FOR k IN FROM range(300) LOOP BEGIN c := SELECT count(*) FROM small; " +
 	              "a := SELECT error('fast')::INT; c := SELECT max(v) FROM small; EXCEPTION WHEN OTHERS THEN " +
-	              "IF SQLERRM LIKE '%fast%' THEN b := b + c; END IF; END; END LOOP; INSERT INTO res VALUES (b); END $$",
+	              "IF SQLERRM = 'fast' THEN b := b + c; END IF; END; END LOOP; INSERT INTO res VALUES (b); END $$",
 	          "3000");
+	// one that fails before anybody reads it: the handler gets its own message
+	CheckSame(con,
+	          begin + "b := 0; FOR k IN FROM range(300) LOOP BEGIN a := SELECT error('fast')::INT; "
+	                  "EXCEPTION WHEN OTHERS THEN IF SQLERRM = 'fast' THEN b := b + 1; END IF; END; END LOOP; "
+	                  "INSERT INTO res VALUES (b); END $$",
+	          "300");
 	// more than one row, which the step finds and not DuckDB
 	CheckSame(con, begin + "a := SELECT i FROM big; " + good + "END $$", "NULL", "more than one row");
 	CheckSame(con,
