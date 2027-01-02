@@ -16,6 +16,7 @@ using namespace duckdb; // NOLINT: the language is written in DuckDB's terms
 class PlNode;
 struct PlHandler;
 struct PlDynamicSql;
+class PlPlatform;
 
 //! Walks a tree in the order of its text. An override of VisitNode calls the base to go on to the children.
 //! What a callback gets may be replaced: the compiler reads nothing but the tree
@@ -113,6 +114,8 @@ struct PlDynamicSql {
 	vector<Input> inputs;
 	//! OUT: the variables that take those of the same name in the text
 	vector<Identifier> outputs;
+	//! Checks the text when it is known. Set by CheckPlBlock, without one nobody does
+	shared_ptr<PlPlatform> platform;
 
 public:
 	unique_ptr<PlDynamicSql> Copy() const;

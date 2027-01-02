@@ -25,21 +25,28 @@ that node.
 
 ### The walk
 
-duckdb-acl links this extension into its own, as it does duckdb-tsql, so a node has one copy of the code. The contract
-is the C++ interface of this extension: read a body, walk its tree with a `PlVisitor`, compile it, run it. The platform
-builds with the version it was tested with.
+duckdb-acl builds the sources of this extension into its own, as it does with duckdb-tsql: `plducksql_sources.cmake`
+lists them and `RegisterPlducksql` adds the language to a database. A binary has them once, and a database that has the
+language refuses it a second time. The contract is a C++ class, `PlPlatform`; the platform builds with the version it
+was tested with. The language stays an extension of its own too, made of the same list.
 
-- The visitor enters and leaves each **node** in the order of the text: its kind, its name, its place. Blocks, `IF`,
-  loops, handlers, transactions and calls are nodes.
-- The **leaves** are queries, and expressions as `SELECT <expression>`. The visitor may replace a leaf, refuse it by
-  an error, or ask to decide it when its turn comes: an earlier statement of the block may create its table or change
-  a right.
+- `CheckPlStatement` takes a parsed `DO` and shows its parts to the platform in the order of the text: each **node**
+  with its kind, its name and its place before what is in it, then each **leaf**: a statement, an expression, a type.
+- The platform may refuse a part by an error, change it or put another in its place. Everything is decided before the
+  first statement runs, also in a branch that is never taken.
+- **A table that the block creates** is not in the catalog when the block is checked. As the order is that of the text,
+  the platform can keep the names it has seen created. It writes them out, as `temp.main.t`, since the `CREATE` may
+  stand in a branch that is not taken. What cannot be decided so goes through `EXECUTE`, which is decided when it is
+  reached.
+- **A tree may come from elsewhere**: `MakePlStatement` makes a `DO` of one that no text of ours was parsed for, as of a
+  T-SQL batch. It is checked and runs as a parsed one.
 - **Every leaf is readable by itself.** Variables and table variables are marked before the walk. A mark is final:
   names are not looked up again after it, so a column that a platform adds is never taken for a variable. So a mark
   must not have to be taken back: where `x` may turn out to be a row, as in `FOR x IN`, `x.y` is its field and never
   the column of a table `x`. The names of the marks begin with `0_plducksql`, which a body may not write.
-- **Refused as a whole**: a body with a kind of node that the platform does not know. A leaf that the walk did
-  not reach does not run. Without a platform nothing changes.
+- **Nothing is left out.** The walk is ours, so a platform cannot forget to go on, and no callback has a default, so a
+  new one does not compile until it is decided. A platform refuses a kind of node that it does not know. Without a
+  platform nothing changes.
 - `CALL` is a node with the name of the procedure and its arguments. The platform decides the right to call it. **The
   body of a stored procedure or function is not walked here**: an administrator wrote and checked it, it works on the
   physical catalogs, and a user reaches it by a grant only. Procedures over the virtual catalog of a platform are the
@@ -76,10 +83,11 @@ EXECUTE q USING day => d, OUT n;
 
 ### `EXECUTE` under a platform
 
-In the walk `EXECUTE` is a leaf of its own kind, with its text as an expression. The platform may put its own runner
-there. When control reaches the node, the runner gets the finished text and returns the tree to run, checked and
-rewritten. That tree runs, the text is not read again: what was checked is what runs. If the platform walks a `DO` and
-leaves an `EXECUTE` without a runner, the block is refused.
+The text and the values of `USING` are expressions, decided with the rest of the body. The object that checked the `DO`
+stays with each `EXECUTE` in it. When control reaches one, the platform gets the finished text, which it may refuse or
+write to a log, then every part of its tree, as those of a body. That tree runs, the text is not read again: what was
+checked is what runs. The same holds for an `EXECUTE` inside the text. A refusal keeps its kind,
+`insufficient_privilege`, and a handler may catch it.
 
 ### How it runs
 
@@ -94,22 +102,23 @@ leaves an `EXECUTE` without a runner, the block is refused.
 
 1. **done** Variables and table variables are marked before the walk.
 2. **done** `EXECUTE`, `quote_ident`, `quote_literal`. The runner of a platform comes with step 3.
-3. The interface for duckdb-acl: what it calls is named, documented and tested. Its other side is a change of
-   duckdb-acl.
+3. **done** The language inside another extension, and `PlPlatform`. The other side is a change of duckdb-acl.
 
 ## Enforcement & security
 
 - `EXECUTE` in a procedure has the rights of its author, as the rest of the body. A text joined from the arguments of
   a caller lets that caller run anything with those rights. The author has to pass values with `USING` and names
   through `quote_ident`; the documentation says so where it shows `EXECUTE`.
-- A platform sees every leaf of a `DO` before the first one runs, but for those it chose to decide later.
+- A platform sees every part of a `DO` before the first one runs, and those of a text before the first one of it.
 
 ## Testing
 
 - sqllogictests for each form of `EXECUTE`, each rule and each refusal; names that need quotes; a text that tries to
   get out of its quotes.
-- A toy platform in a C++ test: it adds a condition to each query, refuses a table, does not know a
-  node, leaves a leaf out, checks the text of an `EXECUTE`.
+- `plducksql_host_test`: a toy extension that is built from the list of sources, as duckdb-acl will be. It reads every
+  statement of a connection through a grammar rule of its own, adds a condition to each query, refuses a table, a
+  procedure and a kind of node, and does the same in the text of an `EXECUTE`. It knows the tables that a block creates,
+  and runs a tree that was made in code.
 - A variable with the name of a column that the platform adds; table variables in `SELECT`, DML, `WITH` and `COPY`.
 - AddressSanitizer and ThreadSanitizer. Then the real duckdb-acl, with its own tests.
 
@@ -117,6 +126,9 @@ leaves an `EXECUTE` without a runner, the block is refused.
 
 - **A header shared through duckdb-ext-common**, for two extensions that are loaded apart: a second description of the
   same tree. It is not needed when one links the other.
+- **A platform that walks the tree itself and sets a runner on each `EXECUTE`**, as this spec had it first: what it
+  forgets runs unchecked, unless one more rule finds it.
+- **A leaf that is decided when its turn comes**: `EXECUTE` is that already.
 - **A flat list of the queries**, as the prototype had: it hides which loop or handler a query is in.
 - **`EXECUTE` in a transaction of its own**: it would not see the rows its caller has not committed.
 - **`EXECUTE .. INTO`**: in PL/pgSQL it is the result of the query. Here that is `n := EXECUTE ..`.

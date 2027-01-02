@@ -71,6 +71,8 @@ struct PlDynamicStep {
 	vector<Identifier> names;
 	//! OUT: the names and the variables
 	vector<pair<Identifier, idx_t>> outputs;
+	//! Checks the text, may be not set
+	shared_ptr<PlPlatform> platform;
 };
 
 //! What the executor does at one place of a block
