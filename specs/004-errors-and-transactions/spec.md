@@ -1,6 +1,6 @@
 # Spec 004: errors and transactions
 
-- **Status**: accepted
+- **Status**: implemented
 - **Date**: 2026-12-25
 - **Author**: Vladimir Gribanov
 

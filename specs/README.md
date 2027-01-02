@@ -47,6 +47,6 @@ A fix or a small change needs no spec of its own: it updates the spec whose beha
 | --- | --- | --- |
 | [001](001-procedural-language/spec.md) | the procedural language: procedures, functions and blocks as steps of DuckDB plans | accepted |
 | [002](002-anonymous-block/spec.md) | the anonymous block: `DO` with variables, `IF`, loops and SQL in the caller's transaction | implemented |
-| [003](003-functions-and-procedures/spec.md) | functions and procedures: `CREATE`, `CALL`, and queries that run once for a batch of calls | accepted |
-| [004](004-errors-and-transactions/spec.md) | errors and transactions: `EXCEPTION WHEN`, and named transactions on connections of their own | accepted |
+| [003](003-functions-and-procedures/spec.md) | functions and procedures: `CREATE`, `CALL`, and queries that run once for a batch of calls | implemented |
+| [004](004-errors-and-transactions/spec.md) | errors and transactions: `EXCEPTION WHEN`, and named transactions on connections of their own | implemented |
 | [005](005-walk-and-dynamic-sql/spec.md) | the walk of a platform over the body of a `DO`, and dynamic SQL with `EXECUTE` | accepted |

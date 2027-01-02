@@ -1,6 +1,6 @@
 # Spec 003: functions and procedures
 
-- **Status**: accepted
+- **Status**: implemented
 - **Date**: 2026-12-25
 - **Author**: Vladimir Gribanov
 
