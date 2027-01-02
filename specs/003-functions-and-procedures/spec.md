@@ -171,6 +171,42 @@ Measured with the table variables, one thread, the same machine: 2048 calls that
 them up take 8 ms on a batch and 400 ms one by one. In one block, `INSERT INTO t VALUES (..)` takes 0.9 µs a turn of a
 loop, `INSERT INTO t SELECT ..` 55 µs, a lookup in a table of 1000 rows 0.1 ms.
 
+### Properties
+
+**Status of this section**: draft, not built.
+
+```sql
+CREATE FUNCTION next_page(url VARCHAR) RETURNS VARCHAR STABLE WITH (NO_PARALLEL) AS $$ .. $$;
+CREATE PROCEDURE load_day(d DATE) WITH (NO_PARALLEL) AS $$ .. $$;
+```
+
+- **`WITH (..)` before `AS`** is the place for what a function or procedure asks of those who run it. The list is
+  DuckDB's own rule, that of `CREATE TABLE .. WITH (..)`, so another property needs no new grammar. An unknown name, a
+  name that stands twice and a value where none belongs are errors of `CREATE`.
+- **`NO_PARALLEL`** is the only one for now. It is for a body that reaches something which takes one caller at a time: a
+  service with a limit, a file, an extension that is not safe on several threads. It says two things:
+  - No step of the body runs at the same time as another one, whatever `plducksql_parallel_steps` says.
+  - **Within one query the function is never called from two threads at once**, as with `PARALLEL UNSAFE` in PostgreSQL.
+- **What it does not say.** One query of the body still takes several threads: `plducksql_threads` is for that. Calls from
+  other queries and connections do not wait for each other. It holds for this body, not for what the body calls. Calls
+  still come in batches, and in no defined order.
+- **How the calls are kept apart.** All of the calling query runs on one thread for each pipeline, by the operator that
+  `plducksql_threads` uses. That is not enough: DuckDB runs the sides of a `UNION ALL` at the same time (two scans under a
+  limit of 1 took 0.74 s and 1.48 s of processor time). So the calls of one query also wait for one another. A call that
+  the function makes of itself, through a query of its body, does not wait: it would never end.
+- **The price** is the speed of the whole query, not only of the call. Who needs the rest in parallel puts it into a table
+  first.
+- **Never put into the caller's plan**, neither as a macro nor as a query ([spec 006](../006-plan-nodes/spec.md)): there
+  would be no call left to keep apart.
+- A procedure is called once by its `CALL`, so there only the first of the two matters.
+- It is kept in the header next to the body, survives `EXPORT`, and `plducksql_functions()` shows it. `CREATE OR REPLACE`
+  without it takes it away.
+- A `DO` has no properties: the settings of the connection are at hand there.
+
+Tests: the most calls at the same time, counted by a function in C++, for a scan, a join, `UNION ALL`, `GROUP BY`, a
+window and a table function, with and without the property; a function that calls itself through a query, and many at
+once, end; the property after `EXPORT` and with the optimizer switched off; the errors of `CREATE`.
+
 ### A function of a single `RETURN`
 
 It is stored as a plain macro and never reaches the executor, when the macro means the same:
