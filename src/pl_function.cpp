@@ -140,6 +140,10 @@ void ResolveCall(ResolveScalarFunctionTypesInput &input) {
 		// DuckDB computes a call with constants while it plans, and once more when that fails: twice at each level of a
 		// function that calls itself. The header still says that one call serves equal arguments
 		function.SetStability(FunctionStability::VOLATILE);
+	} else if (function.GetStability() == FunctionStability::CONSISTENT) {
+		// DuckDB computes the keys of an index without a connection, and the body needs one: the first DELETE would
+		// shut the database down. It refuses an index on a function that belongs to a query
+		function.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
 	}
 }
 

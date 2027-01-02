@@ -265,6 +265,9 @@ Measured, one thread, the same machine: 5 million calls with two arguments take 
   the statement that failed decides, as with DuckDB's own functions.
 - `nextval` is a write. It is refused by `CREATE` in an expression, and by the call in a query.
 - Volatility that is not given follows from the body: a volatile function makes it `VOLATILE`, a query `STABLE`.
+- An index cannot hold a function, also an `IMMUTABLE` one, unless it is stored as a plain macro: DuckDB computes the keys
+  of an index without a connection, and the body needs one. `CREATE INDEX` is an error. `CHECK`, `DEFAULT` and generated
+  columns may call one.
 
 ### Steps
 
