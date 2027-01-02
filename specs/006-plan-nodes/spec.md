@@ -39,9 +39,12 @@ executor of its own, hold here too.
 - **A query is a leaf that is not bound.** It holds the statement with its variables marked, and is bound when control
   reaches it: the block may create its table, a `RECORD` has no type before its assignment, and the remote rewriter
   works on a statement that is not bound yet.
-- **What a node says of itself**: the variables that it reads and sets, with their types; the tables that it reads and
-  writes; whether it may leave the order of the steps (`EXIT`, `RETURN`, `RAISE`). Where that is not known, as for
-  `EXECUTE`, `CALL` or a function that may write, it says so, and a rewriter has to leave the node in its place.
+- **What a node says of itself** (`GetPlEffects`): the variables that it reads and sets, with their types; the tables that
+  it reads and writes; whether it may leave the order of the steps (`EXIT`, `RETURN`, `RAISE`). Where that is not known, as
+  for `EXECUTE`, `CALL`, DDL, a named transaction or a function that may write, it says so, and a rewriter has to leave
+  the node in its place. It goes by the names in the statement and by what the catalog has under them: views and macros
+  are looked into, and so are the defaults, foreign keys and triggers of a table that is written. A volatile function,
+  `random()` too, and a function in `FROM` that is not known to only read make the node unknown.
 - `EXPLAIN DO $$ .. $$` shows the nodes after all optimizers, with the text of each query. `EXPLAIN ANALYZE` runs the
   block; DuckDB names every operator of an extension `EXTENSION` there, and times the block as a whole.
 - Types, and functions in expressions, are bound when the physical plan is made, after the optimizers. Which databases
@@ -52,16 +55,24 @@ executor of its own, hold here too.
 - The executor of today stays. The root turns the physical nodes into its flat program, so a block that nobody has
   changed runs as it does now.
 - **A physical operator of somebody else is one step of that program.** It gets a frame through which it reads and sets
-  variables, runs a leaf, and starts several leaves that only read. Those are planned one after the other and run at
-  the same time, in the transaction of the block. They see its uncommitted rows, and the error of the first in the
-  order of the text is the one that is raised.
+  variables, runs a leaf, and runs several leaves together. Those that only read are planned one after the other and run
+  at the same time, in the transaction of the block, where they see its uncommitted rows. The leaves are assignments and
+  queries.
+- **Leaves that run together give what they give one after the other.** The frame sees to it, not the rewriter: a leaf
+  that may write, or reads what one before it sets, waits for its turn, and so does everything once the transaction
+  reaches a database that is not DuckDB's, which may allow one query at a time. An error of one query stops the others in
+  its transaction, and which is the first depends on the moment. So after an error the leaves that are not done run
+  again one by one, which is safe as they only read, and the first in the order of the text raises its error.
 - Steps that write keep their order: each sees what the one before it has written.
 
 ### The contract
 
 - One header, `pl_operators.hpp`, with the kinds of nodes, what they say of themselves and the frame. Like DuckDB's own
-  interface it holds for one commit of DuckDB and one version of this extension. The root carries that version, and a
-  rewriter that was built for another one leaves the plan alone.
+  interface it holds for one commit of DuckDB and one version of the header. That version is a part of the name of the
+  nodes, which DuckDB's own interface gives: a rewriter that was built for another one finds none and leaves the plan
+  alone, without reading a field that may have moved.
+- A rewriter in a binary of its own is built with the sources of this extension and does not register them. What runs
+  the block stays this extension's: the frame is an interface.
 - **A rewriter keeps the meaning**: the same rows, errors, `FOUND` and `ROW_COUNT`. Nothing checks that, as with any
   optimizer of DuckDB.
 - `SET plducksql_optimizer = false` hides the nodes from all rewriters, to find out which one is wrong.
@@ -103,7 +114,8 @@ steer, and the work is DuckDB's:
     then mark steps, and they run one by one.
   - `plducksql_threads` is how many threads one query of a body may take, 0 for no limit, the default. DuckDB has only
     `threads`, for the whole database. But its pipelines ask each operator how many threads it allows, so an operator
-    of ours above each scan and aggregate sets the limit.
+    of ours above each scan, aggregate, sort, window function and `DISTINCT` sets the limit. It does not reach the work
+    between pipelines: building the hash table of a large join takes more.
 - Together they bound a call: two steps with two threads each take four.
 
 ### The first rewriter
@@ -115,9 +127,9 @@ a volatile function, or when a handler around the loop catches an error: the row
 ### Steps
 
 1. **Done.** Nodes for `DO`, logical and physical, over the executor of today; `EXPLAIN`; variables counted towards
-   `memory_limit`; a test for a remote database. What a node says of itself comes with the contract in step 2. Until
-   then an operator of somebody else in the plan is an error.
-2. The frame and steps of somebody else, and the limits of cores; a test extension with a rewriter and an operator.
+   `memory_limit`; a test for a remote database.
+2. **Done.** The contract: what a node says of itself, the frame and steps of somebody else, for a `DO`; the limits of
+   cores; a test extension with a rewriter and an operator. An operator that is not a step of a body is still an error.
 3. Procedures and functions.
 4. Bodies put into the caller's plan.
 5. The rewriter of `FOR`; `IN MEMORY`.
@@ -132,7 +144,9 @@ a volatile function, or when a handler around the loop catches an error: the row
 ## Testing
 
 - All tests of the language, with the nodes and with `plducksql_optimizer = false`: the same answers.
-- An extension in the tests, a file of its own, that folds a loop and runs two reads at the same time; in a transaction
+- The same with an extension loaded from a file that puts all neighbouring steps into steps of its own, which run them at
+  the same time where the frame allows it.
+- That extension, which also folds a loop and runs two reads at the same time: in a transaction
   with uncommitted rows, a temporary table and an attached database, and with errors in both.
 - A toy remote database that records what it is sent: a query of a body, with variables and in a loop, arrives whole.
 - Memory: variables, table variables and results larger than `memory_limit`, with and without `IN MEMORY`; the limit is
@@ -156,10 +170,18 @@ A prototype with nodes for blocks, assignments, queries and `FOR`:
 - ThreadSanitizer and AddressSanitizer find nothing in reads at the same time, with functions, macros and a file.
 
 - A limit of 2 threads on one connection, over 30,000,000 rows: a sum, a `GROUP BY` of 1,000,000 groups and a join keep
-  1.9 to 2.0 cores busy, where a connection without it keeps 6.3 to 7.8 of 8. Sorting and window functions are not
-  tried.
+  1.9 to 2.0 cores busy, where a connection without it keeps 6.3 to 7.8 of 8.
 
-Not tried: a remote database behind the nodes, functions and procedures, a rewriter in a file of its own.
+Step 2, Apple silicon:
+
+- Two `count(DISTINCT ..)` over 5,000,000 rows, five times: 573 ms one after the other and 282 ms together with one thread
+  each, 370 and 189 with two, 179 and 167 without a limit.
+- A limit of 2 keeps 1.9 to 2.1 cores busy for a sum, a `GROUP BY`, a window function, a sort and a `DISTINCT` over
+  3,000,000 rows, where 6 to 7 are without it. A join of the table with itself keeps 2.6 to 3.0, and 1.7 with a limit of 1.
+- A block that nobody has changed takes as long as after step 1: 81 µs for one statement.
+- With PostgreSQL attached, reads of it and of DuckDB give the same answers as one by one, rows that are not committed too.
+
+Not tried: functions and procedures; a table with a trigger; a rewriter in a file of its own on Windows.
 
 ## Alternatives considered
 

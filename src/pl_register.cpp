@@ -7,6 +7,7 @@
 #include "pl_plan_function.hpp"
 #include "pl_procedure.hpp"
 #include "pl_table_function.hpp"
+#include "pl_threads.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -60,6 +61,7 @@ void RegisterPlducksql(ExtensionLoader &loader, const string &version) {
 	RegisterPlProcedures(loader);
 	RegisterPlTableFunctions(loader);
 	RegisterPlOperators(loader);
+	RegisterPlThreads(loader);
 	RegisterPlGrammar(loader);
 	config.AddExtensionOption(Identifier(PL_BATCH_SETTING),
 	                          "From how many calls of a plducksql function on its queries run once for all, 0: never",

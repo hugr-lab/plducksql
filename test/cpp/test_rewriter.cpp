@@ -1,0 +1,404 @@
+// Another extension that rewrites the plan of a DO and puts in steps of its own (test/rewriter), and the limits of
+// cores. scripts/ci/test_with_rewriter.sh loads the same one as a file
+#include "plducksql_extension.hpp"
+#include "test.hpp"
+
+#include "core_functions_extension.hpp"
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/atomic.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
+
+#include <chrono>
+#include <thread>
+
+using namespace duckdb; // NOLINT: a test
+
+//! test/rewriter
+extern "C" void plducksql_test_rewriter_duckdb_cpp_init(ExtensionLoader &loader);
+
+struct RewriterExtension : public Extension {
+	void Load(ExtensionLoader &loader) override {
+		plducksql_test_rewriter_duckdb_cpp_init(loader);
+	}
+	std::string Name() override {
+		return "plducksql_test_rewriter";
+	}
+};
+
+static string ErrorOf(Connection &con, const string &sql) {
+	auto result = con.Query(sql);
+	return result->HasError() ? result->GetError() : "";
+}
+
+static string ValueOf(Connection &con, const string &sql) {
+	auto result = con.Query(sql);
+	if (result->HasError()) {
+		return result->GetError();
+	}
+	auto chunk = result->Fetch();
+	return chunk && chunk->size() > 0 ? chunk->GetValue(0, 0).ToString() : "nothing";
+}
+
+//! The plan that EXPLAIN shows, in lower case
+static string PlanOf(Connection &con, const string &block) {
+	auto chunk = con.Query("EXPLAIN " + block)->Fetch();
+	return chunk ? StringUtil::Lower(chunk->GetValue(1, 0).ToString()) : "nothing";
+}
+
+static void Do(Connection &con, const string &sql) {
+	CheckEqual(ErrorOf(con, sql), "", sql);
+}
+
+//! Runs the block with each way of the rewriter: the same rows in res, and the same error
+static void CheckSame(Connection &con, const string &block, const string &rows, const string &error = "") {
+	for (string what : {"", "together", "all"}) {
+		for (string steps : {"1", "2", "8"}) {
+			Do(con, "SET rewriter = '" + what + "'");
+			Do(con, "SET plducksql_parallel_steps = " + steps);
+			auto name = "'" + what + "' with " + steps + " steps: " + block;
+			con.Query("DELETE FROM res");
+			auto found = ErrorOf(con, block);
+			Check(error.empty() ? found.empty() : StringUtil::Contains(found, error), name + "\n  error: " + found);
+			CheckEqual(ValueOf(con, "SELECT string_agg(v, ' ' ORDER BY rowid) FROM res"), rows, name);
+		}
+	}
+	Do(con, "RESET rewriter");
+	Do(con, "RESET plducksql_parallel_steps");
+}
+
+static void TestTogether(Connection &con) {
+	// two reads, one that needs the first, and a write between reads
+	CheckSame(con,
+	          "DO $$ DECLARE a BIGINT; b BIGINT; c BIGINT; d BIGINT; BEGIN a := SELECT sum(i) FROM big; "
+	          "b := SELECT count(*) FROM big WHERE i % 3 = 0; c := SELECT count(*) + a FROM big; "
+	          "INSERT INTO res VALUES (a), (b), (c); d := SELECT count(*) FROM res; "
+	          "INSERT INTO res VALUES (d); END $$",
+	          "4999950000 33334 5000050000 3");
+	// what each leaves in FOUND and ROW_COUNT
+	CheckSame(con,
+	          "DO $$ DECLARE a BIGINT; b BIGINT; n BIGINT; BEGIN a := SELECT i FROM big WHERE i = 5; "
+	          "b := SELECT i FROM big WHERE i < 0; n := ROW_COUNT; INSERT INTO res VALUES (n), (a), (b); END $$",
+	          "0 5");
+	CheckSame(con,
+	          "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN a := SELECT i FROM big WHERE i = 5; b := (SELECT count(*) "
+	          "FROM big) + ROW_COUNT; INSERT INTO res VALUES (a), (b); END $$",
+	          "5 100001");
+	// records, several targets, table variables
+	CheckSame(con,
+	          "DO $$ DECLARE r RECORD; a BIGINT; b BIGINT; t TABLE (v BIGINT); u TABLE (v BIGINT); BEGIN "
+	          "r := SELECT min(i) AS low, max(i) AS high FROM big; (a, b) := SELECT 1, count(*) FROM big; "
+	          "t := SELECT i FROM big WHERE i < 4; u := SELECT v * 10 FROM t; "
+	          "INSERT INTO res VALUES (r.low + r.high), (a + b); INSERT INTO res SELECT sum(v) FROM u; END $$",
+	          "99999 100001 60");
+	// a record that gets its row, and then another one, from the query before
+	CheckSame(con,
+	          "DO $$ DECLARE r RECORD; a BIGINT; BEGIN r := SELECT 5 AS x; a := SELECT r.x + v FROM small WHERE v = 1; "
+	          "INSERT INTO res VALUES (a); r := SELECT 7 AS x, 8 AS y; a := SELECT r.x + r.y; "
+	          "INSERT INTO res VALUES (a); END $$",
+	          "6 15");
+	// a function that is not deterministic, and one that writes
+	Do(con, "CREATE OR REPLACE SEQUENCE numbers");
+	CheckSame(con,
+	          "DO $$ DECLARE a BIGINT; b BIGINT; c BIGINT; BEGIN a := SELECT nextval('numbers'); "
+	          "b := SELECT nextval('numbers'); c := SELECT currval('numbers'); "
+	          "INSERT INTO res VALUES (b - a), (c - b); END $$",
+	          "1 0");
+	// a macro that begins to write while the block runs
+	CheckSame(con,
+	          "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN CREATE OR REPLACE MACRO step() AS 1; "
+	          "FOR k IN FROM range(2) LOOP a := SELECT step(); b := SELECT step(); INSERT INTO res VALUES (b - a); "
+	          "CREATE OR REPLACE MACRO step() AS nextval('numbers'); END LOOP; END $$",
+	          "0 1");
+	// one that the language has made
+	Do(con, "CREATE OR REPLACE FUNCTION many(low INT) RETURNS BIGINT AS $$ BEGIN "
+	        "RETURN (SELECT count(*) FROM big WHERE i >= low); END $$");
+	CheckSame(con,
+	          "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN a := SELECT many(10); b := SELECT sum(many(k::INT)) "
+	          "FROM range(3) r(k); INSERT INTO res VALUES (a), (b); END $$",
+	          "99990 299997");
+	// in a loop, with streaming rows around
+	CheckSame(con,
+	          "DO $$ DECLARE a BIGINT; b BIGINT; s BIGINT := 0; BEGIN FOR k IN SELECT i FROM big LIMIT 5000 LOOP "
+	          "EXIT WHEN k > 20; a := SELECT count(*) FROM small WHERE v < k; b := SELECT max(v) FROM small; "
+	          "s := s + a * b; END LOOP; INSERT INTO res VALUES (s); END $$",
+	          "1395");
+}
+
+static void TestErrors(Connection &con) {
+	// the first in the text, however long it takes
+	const string slow = "a := SELECT CASE WHEN max(i) > 0 THEN error('slow') ELSE 0 END FROM big; ";
+	const string fast = "b := SELECT error('fast')::INT; ";
+	const string good = "c := SELECT sum(i) FROM big; ";
+	const string begin = "DO $$ DECLARE a BIGINT := 7; b BIGINT := 8; c BIGINT := 9; BEGIN ";
+	CheckSame(con, begin + slow + fast + good + "END $$", "NULL", "slow");
+	CheckSame(con, begin + good + fast + slow + "END $$", "NULL", "fast");
+	// with its place
+	CheckSame(con, begin + "\n" + good + "\n" + fast + "END $$", "NULL", "LINE 3");
+	// a record gets its type while others run, and the next one fails
+	CheckSame(
+	    con,
+	    "DO $$ DECLARE r RECORD; b INT; c BIGINT; BEGIN r := SELECT 5 AS x; "
+	    "b := SELECT CASE WHEN max(x.i + y.v + z.v) > 0 THEN error('slow') ELSE 0 END FROM big x, small y, small z; " +
+	        good + "END $$",
+	    "NULL", "slow");
+	// what was set before the error stays, and the transaction goes on
+	for (auto &steps : {good + slow + fast, good + fast + slow}) {
+		CheckSame(con,
+		          begin + "BEGIN " + steps + "EXCEPTION WHEN OTHERS THEN INSERT INTO res VALUES (c), (a), (b); END; " +
+		              "INSERT INTO res SELECT count(*) FROM big; END $$",
+		          "4999950000 7 8 100000");
+	}
+	// a query that starts when another one has failed already. It depends on the moment: so many times
+	CheckSame(con,
+	          begin + "b := 0; FOR k IN FROM range(300) LOOP BEGIN c := SELECT count(*) FROM small; " +
+	              "a := SELECT error('fast')::INT; c := SELECT max(v) FROM small; EXCEPTION WHEN OTHERS THEN " +
+	              "IF SQLERRM = 'fast' THEN b := b + c; END IF; END; END LOOP; INSERT INTO res VALUES (b); END $$",
+	          "3000");
+	// one that fails before anybody reads it: the handler gets its own message
+	CheckSame(con,
+	          begin + "b := 0; FOR k IN FROM range(300) LOOP BEGIN a := SELECT error('fast')::INT; "
+	                  "EXCEPTION WHEN OTHERS THEN IF SQLERRM = 'fast' THEN b := b + 1; END IF; END; END LOOP; "
+	                  "INSERT INTO res VALUES (b); END $$",
+	          "300");
+	// more than one row, which the step finds and not DuckDB
+	CheckSame(con, begin + "a := SELECT i FROM big; " + good + "END $$", "NULL", "more than one row");
+	CheckSame(con,
+	          begin + "BEGIN a := SELECT i FROM big; " + good +
+	              "EXCEPTION WHEN OTHERS THEN INSERT INTO res VALUES (a), (c); END; END $$",
+	          "7 9");
+	CheckSame(con, begin + good + "a := SELECT nobody FROM big; END $$", "NULL", "nobody");
+
+	Do(con, "SET rewriter = 'wrong'");
+	auto error = ErrorOf(con, begin + "\na := 1; END $$");
+	Check(StringUtil::Contains(error, "\"nobody\", which is no variable here") && StringUtil::Contains(error, "LINE 2"),
+	      "an error of the step itself: " + error);
+	Do(con, "RESET rewriter");
+}
+
+static void TestTransaction(Connection &con) {
+	Do(con, "ATTACH ':memory:' AS other");
+	Do(con, "CREATE TABLE other.far AS SELECT range AS i FROM range(1000)");
+	for (idx_t i = 0; i < 10; i++) {
+		Do(con, "BEGIN");
+		Do(con, "CREATE TEMP TABLE mine AS SELECT range AS x FROM range(100)");
+		Do(con, "INSERT INTO small VALUES (5000)");
+		CheckSame(con,
+		          "DO $$ DECLARE a BIGINT; b BIGINT; c BIGINT; BEGIN a := SELECT sum(x) FROM mine; "
+		          "b := SELECT max(v) FROM small; c := SELECT sum(i) FROM other.far; "
+		          "INSERT INTO res VALUES (a), (b), (c); END $$",
+		          "4950 5000 499500");
+		Do(con, "ROLLBACK");
+	}
+	CheckEqual(ValueOf(con, "SELECT max(v) FROM small"), "9", "nothing is left of the transaction");
+
+	// cancelled while both run
+	Do(con, "SET rewriter = 'together'");
+	Do(con, "SET plducksql_parallel_steps = 2");
+	std::thread canceller([&]() {
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		con.Interrupt();
+	});
+	auto error = ErrorOf(con, "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN BEGIN "
+	                          "a := SELECT count(*) FROM big x, big y WHERE x.i + y.i = 7; "
+	                          "b := SELECT count(*) FROM big x, big y WHERE x.i + y.i = 8; "
+	                          "EXCEPTION WHEN OTHERS THEN a := 1; END; END $$");
+	canceller.join();
+	Check(StringUtil::Contains(error, "Interrupt"), "cancelled: " + error);
+	Do(con, "RESET rewriter");
+	Do(con, "RESET plducksql_parallel_steps");
+	CheckEqual(ValueOf(con, "SELECT count(*) FROM small"), "10", "the connection goes on");
+}
+
+static void TestOthers(Connection &con) {
+	// a loop that became one query
+	const string loop = "DO $$ DECLARE k INT := 5; BEGIN FOR r IN SELECT v FROM small LOOP "
+	                    "INSERT INTO res VALUES (r * 2 + k); END LOOP; END $$";
+	for (string what : {"", "fold"}) {
+		Do(con, "SET rewriter = '" + what + "'");
+		Do(con, "DELETE FROM res");
+		Do(con, loop);
+		CheckEqual(ValueOf(con, "SELECT string_agg(v, ' ' ORDER BY v::INT) FROM res"), "5 7 9 11 13 15 17 19 21 23",
+		           "'" + what + "' " + loop);
+	}
+	auto plan = PlanOf(con, loop);
+	Check(!StringUtil::Contains(plan, "pl loop"), "the plan has no loop: " + plan);
+
+	// a step that runs its leaf and sets a variable
+	Do(con, "SET rewriter = 'double'");
+	Do(con, "DELETE FROM res");
+	Do(con, "DO $$ DECLARE a INT; BEGIN a := 21; INSERT INTO res VALUES (a); a := SELECT max(v) FROM small; "
+	        "INSERT INTO res VALUES (a); END $$");
+	CheckEqual(ValueOf(con, "SELECT string_agg(v, ' ' ORDER BY rowid) FROM res"), "42 18", "a step that doubles");
+	plan = PlanOf(con, "DO $$ DECLARE a INT; BEGIN a := 21; END $$");
+	Check(StringUtil::Contains(plan, "rewriter step"), "the plan shows the step: " + plan);
+	auto error = ErrorOf(con, "DO $$ DECLARE a TINYINT; BEGIN a := 100; END $$");
+	Check(StringUtil::Contains(error, "out of range"), "a value that does not fit: " + error);
+
+	// what the nodes say
+	Do(con, "CREATE OR REPLACE VIEW seen AS SELECT v FROM small");
+	Do(con, "CREATE OR REPLACE MACRO next() AS nextval('numbers')");
+	Do(con, "CREATE OR REPLACE TABLE numbered (n BIGINT DEFAULT nextval('numbers'), v INT)");
+	Do(con, "CREATE TABLE parent (v INT PRIMARY KEY)");
+	Do(con, "CREATE TABLE child (v INT REFERENCES parent (v))");
+	Do(con, "CREATE OR REPLACE PROCEDURE nothing() AS $$ BEGIN RETURN; END $$");
+	Do(con, "SET rewriter = 'tell'");
+	auto told = ErrorOf(
+	    con, "DO $$ <<b>> DECLARE a INT := 1; r RECORD; t TABLE (v INT); BEGIN "
+	         "a := b.a + 1; "
+	         "r := SELECT v, a FROM small; "
+	         "t := SELECT v FROM seen; "
+	         "INSERT INTO res SELECT v FROM t WHERE v > a; "
+	         "FOR k IN SELECT v FROM main.small LOOP EXIT WHEN k > a; INSERT INTO res VALUES (k); END LOOP; "
+	         "IF FOUND THEN RETURN; END IF; "
+	         "BEGIN DECLARE x INT := a; BEGIN x := x + 1; END; EXCEPTION WHEN OTHERS THEN a := length(SQLERRM); END; "
+	         "a := (SELECT next()); "
+	         "INSERT INTO numbered (v) VALUES (1); "
+	         "INSERT INTO child VALUES (1); "
+	         "CREATE TABLE made (v INT); "
+	         "CALL nothing(); "
+	         "EXECUTE 'SELECT 1'; "
+	         "RAISE EXCEPTION '%', r.v; "
+	         "END $$");
+	const string state = "found:BOOLEAN row_count:BIGINT";
+	auto expected = StringUtil::Join(
+	    vector<string> {
+	        "PL_ASSIGN reads[] sets[a:INTEGER] tables[] changes[]",
+	        "PL_ASSIGN reads[] sets[r:UNKNOWN] tables[] changes[]",
+	        "PL_TABLE reads[] sets[t:STRUCT(v INTEGER)] tables[] changes[]",
+	        "PL_ASSIGN reads[a:INTEGER] sets[a:INTEGER] tables[] changes[]",
+	        "PL_ASSIGN reads[a:INTEGER] sets[found:BOOLEAN r:UNKNOWN row_count:BIGINT] tables[small] changes[]",
+	        "PL_ASSIGN reads[] sets[" + state + " t:STRUCT(v INTEGER)] tables[small seen] changes[]",
+	        "PL_RUN reads[a:INTEGER t:STRUCT(v INTEGER)] sets[" + state + "] tables[] changes[res]",
+	        "PL_LOOP reads[a:INTEGER] sets[" + state + "] tables[main.small] changes[res]",
+	        "PL_IF reads[FOUND:BOOLEAN] sets[] tables[] changes[] leaves",
+	        "PL_BLOCK reads[a:INTEGER] sets[a:INTEGER] tables[] changes[]",
+	        "PL_ASSIGN reads[] sets[a:INTEGER " + state + "] tables[] changes[] unknown",
+	        "PL_RUN reads[] sets[" + state + "] tables[] changes[numbered] unknown",
+	        "PL_RUN reads[] sets[" + state + "] tables[] changes[child] unknown",
+	        "PL_RUN reads[] sets[" + state + "] tables[] changes[] unknown",
+	        "PL_CALL reads[] sets[] tables[] changes[] unknown",
+	        "PL_EXECUTE reads[] sets[] tables[] changes[] unknown",
+	        "PL_RAISE reads[r:UNKNOWN] sets[] tables[] changes[] leaves",
+	    },
+	    "\n");
+	auto begin = told.find("PL_ASSIGN");
+	CheckEqual(begin == string::npos ? told : told.substr(begin, expected.size()), expected, "what the nodes say");
+	Do(con, "RESET rewriter");
+}
+
+//! How many threads are in the function at the same time, and the most that were
+static atomic<int64_t> inside {0};
+static atomic<int64_t> most {0};
+
+static void Enter() {
+	auto now = ++inside;
+	auto before = most.load();
+	while (before < now && !most.compare_exchange_weak(before, now)) {
+	}
+}
+
+//! busy(i): i. Stays for a moment, so that others can come
+static void Busy(DataChunk &args, ExpressionState &, Vector &result) {
+	Enter();
+	std::this_thread::sleep_for(std::chrono::microseconds(200));
+	--inside;
+	result.Reference(args.data[0]);
+}
+
+//! meet(i): how many were there after all have come, or after some time
+static void Meet(DataChunk &args, ExpressionState &, Vector &result) {
+	Enter();
+	for (idx_t i = 0; i < 1000 && most < 2; i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	--inside;
+	result.Reference(Value::BIGINT(most), count_t(args.size()));
+}
+
+static void TestSteps(Connection &con) {
+	const string block = "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN a := SELECT max(meet(v)) FROM small; "
+	                     "b := SELECT max(meet(v)) FROM small; INSERT INTO res VALUES (greatest(a, b)); END $$";
+	for (string steps : {"1", "2"}) {
+		Do(con, "SET plducksql_parallel_steps = " + steps);
+		Do(con, "SET rewriter = 'together'");
+		Do(con, "DELETE FROM res");
+		most = 0;
+		Do(con, block);
+		CheckEqual(ValueOf(con, "SELECT max(v) FROM res"), steps, "queries at the same time");
+	}
+	Do(con, "RESET rewriter");
+	Do(con, "RESET plducksql_parallel_steps");
+}
+
+static void TestThreads(Connection &con, Connection &other) {
+	auto run = [](Connection &where, const string &query) {
+		most = 0;
+		Do(where, "DO $$ DECLARE a BIGINT; BEGIN a := " + query + "; INSERT INTO res VALUES (a); END $$");
+		return most.load();
+	};
+	// above a scan, an aggregate, a window function, DISTINCT and a join
+	for (string query :
+	     {"SELECT sum(busy(i)) FROM wide",
+	      "SELECT sum(busy(g)) FROM (SELECT i % 300000 AS g, count(*) AS c FROM wide GROUP BY g)",
+	      "SELECT sum(busy(n)) FROM (SELECT row_number() OVER (PARTITION BY i % 100 ORDER BY hash(i)) AS n FROM wide)",
+	      "SELECT sum(busy(i)) FROM (SELECT DISTINCT i // 2 AS i FROM wide)",
+	      "SELECT sum(busy(x.i + y.i)) FROM wide x JOIN wide y ON x.i = y.i"}) {
+		Do(con, "DELETE FROM res");
+		auto free = run(con, query);
+		Check(free > 2, "without a limit " + to_string(free) + ": " + query);
+		for (int64_t limit : {1, 2}) {
+			Do(con, "SET SESSION plducksql_threads = " + to_string(limit));
+			auto seen = run(con, query);
+			Check(seen <= limit, "a limit of " + to_string(limit) + ", seen " + to_string(seen) + ": " + query);
+		}
+		free = run(other, query);
+		Check(free > 2, "another connection " + to_string(free) + ": " + query);
+		Do(con, "RESET plducksql_threads");
+		CheckEqual(ValueOf(con, "SELECT count(DISTINCT v) || ' ' || count(v) FROM res"), "1 4", "the same: " + query);
+	}
+	// each query of a function, and for all connections
+	Do(con, "CREATE FUNCTION busy_sum(k INT) RETURNS BIGINT AS $$ BEGIN "
+	        "RETURN (SELECT sum(busy(i)) FROM wide WHERE i % 2 = k); END $$");
+	Do(con, "SET GLOBAL plducksql_threads = 2");
+	Check(run(other, "SELECT busy_sum(1)") <= 2, "a function, with the limit of all connections");
+	Do(con, "RESET GLOBAL plducksql_threads");
+	// two steps with two threads each
+	Do(con, "SET rewriter = 'together'");
+	Do(con, "SET plducksql_parallel_steps = 2");
+	Do(con, "SET plducksql_threads = 2");
+	most = 0;
+	Do(con, "DO $$ DECLARE a BIGINT; b BIGINT; BEGIN a := SELECT sum(busy(i)) FROM wide; "
+	        "b := SELECT sum(busy(i)) FROM wide WHERE i > 5; END $$");
+	Check(most > 2 && most <= 4, "two steps with two threads each: " + to_string(most));
+}
+
+void TestRewriter() {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<PlducksqlExtension>();
+	db.LoadStaticExtension<RewriterExtension>();
+	Connection con(db);
+	Do(con, "SET GLOBAL memory_limit = '4GB'");
+	Do(con, "SET GLOBAL threads = 8");
+	Do(con, "CREATE TABLE big AS SELECT range AS i FROM range(100000)");
+	Do(con, "CREATE TABLE small AS SELECT range::INT AS v FROM range(10)");
+	Do(con, "CREATE TABLE res (v VARCHAR)");
+	TestTogether(con);
+	TestErrors(con);
+	TestTransaction(con);
+	TestOthers(con);
+	Do(con, "CREATE TABLE wide AS SELECT range AS i FROM range(1500000)");
+	Connection other(db);
+	con.BeginTransaction();
+	for (auto function : {ScalarFunction("busy", {LogicalType::BIGINT}, LogicalType::BIGINT, Busy),
+	                      ScalarFunction("meet", {LogicalType::INTEGER}, LogicalType::BIGINT, Meet)}) {
+		CreateScalarFunctionInfo info(std::move(function));
+		Catalog::GetSystemCatalog(*con.context).CreateFunction(*con.context, info);
+	}
+	con.Commit();
+	TestSteps(con);
+	TestThreads(con, other);
+}

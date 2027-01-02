@@ -1,10 +1,13 @@
 #include "pl_executor.hpp"
 
+#include "pl_effects.hpp"
 #include "pl_error.hpp"
 #include "pl_function.hpp"
 #include "pl_grammar.hpp"
 #include "pl_marks.hpp"
+#include "pl_operators.hpp"
 #include "pl_platform.hpp"
+#include "pl_threads.hpp"
 #include "pl_variables.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -316,9 +319,10 @@ void PlExecutor::TryStep(const PlStep &step, optional<ErrorData> &error) {
 	try {
 		Execute(step);
 	} catch (std::exception &ex) {
-		error = ErrorAtPlace(ex, step.location, program.body, program.name);
+		error = ErrorAtPlace(ex, program.steps[current].location, program.body, program.name);
 	}
-	if (error && CanBeCaught(*error) && IsGuardedAnywhere() && HasChangedData(step, *error)) {
+	// the current step is a leaf when a step of another extension ran it
+	if (error && CanBeCaught(*error) && IsGuardedAnywhere() && HasChangedData(program.steps[current], *error)) {
 		error = MarkFailedWrite(*error);
 	}
 }
@@ -494,6 +498,8 @@ void PlExecutor::Execute(const PlStep &step) {
 		return Call(step);
 	case PlStepType::EXECUTE:
 		return CallText(step);
+	case PlStepType::FOREIGN:
+		return RunForeign(step);
 	case PlStepType::ADD_ROW:
 		return AddRow(step);
 	case PlStepType::ADD_ROWS:
@@ -638,27 +644,29 @@ void PlExecutor::Advance() {
 }
 
 PlExecutor::StepState &PlExecutor::GetQueryState(const PlStep &step) {
-	auto &state = states[current];
-	if (!state) {
-		state = make_uniq<StepState>();
-		if (step.statement) {
-			vector<PlQueryVariable> variables;
-			for (auto &variable : step.visible) {
-				variables.push_back({variable.name, types[variable.slot], variable.label});
-			}
-			SetStatement(*state, std::move(variables), *step.statement);
+	if (states[current]) {
+		return *states[current];
+	}
+	// kept only when it is complete: a handler may catch the error, and the step be reached again
+	auto state = make_uniq<StepState>();
+	if (step.statement) {
+		vector<PlQueryVariable> variables;
+		for (auto &variable : step.visible) {
+			variables.push_back({variable.name, types[variable.slot], variable.label});
 		}
-		if (step.type == PlStepType::RUN) {
-			vector<LogicalType> result_types;
-			for (auto target : step.targets) {
-				result_types.push_back(types[target]);
-			}
-			if (!result_types.empty()) {
-				state->result.Initialize(context, result_types, count);
-			}
+		SetStatement(*state, std::move(variables), *step.statement);
+	}
+	if (step.type == PlStepType::RUN) {
+		vector<LogicalType> result_types;
+		for (auto target : step.targets) {
+			result_types.push_back(types[target]);
+		}
+		if (!result_types.empty()) {
+			state->result.Initialize(context, result_types, count);
 		}
 	}
-	return *state;
+	states[current] = std::move(state);
+	return *states[current];
 }
 
 void PlExecutor::SetStatement(StepState &state, vector<PlQueryVariable> variables, const SQLStatement &source) const {
@@ -781,6 +789,9 @@ PlConnection &PlExecutor::GetConnection() {
 
 unique_ptr<PlStream> PlExecutor::StartQuery(const PlStep &step, idx_t row) {
 	auto &state = GetQueryState(step);
+	if (state.started) {
+		return std::move(state.started);
+	}
 	state.progress = Progress::NONE;
 	if (step.dynamic) {
 		SetText(step, state);
@@ -865,6 +876,8 @@ void PlExecutor::ForgetChecks() {
 	for (auto &state : states) {
 		if (state) {
 			state->is_checked = false;
+			// a view or a macro may be another one now
+			state->only_reads.reset();
 		}
 	}
 }
@@ -1113,6 +1126,200 @@ void PlExecutor::RunQuery(const PlStep &step) {
 		StoreCounts(counts);
 	}
 	Advance();
+}
+
+//===--------------------------------------------------------------------===//
+// A step of another extension
+//===--------------------------------------------------------------------===//
+class StepFrame : public PlFrame {
+public:
+	StepFrame(PlExecutor &executor, const PlStep &step) : executor(executor), step(step) {
+	}
+
+	ClientContext &GetContext() override {
+		return executor.context;
+	}
+	LogicalType GetType(const Identifier &variable) override {
+		return executor.types[Find(variable).slot];
+	}
+	Value Get(const Identifier &variable) override {
+		return executor.frame.data[Find(variable).slot].GetValue(0);
+	}
+	void Set(const Identifier &variable, const Value &value) override {
+		auto &found = Find(variable);
+		if (found.is_record) {
+			CheckRecordType(value.type());
+			executor.SetType(found.slot, value.type());
+		}
+		Vector changed(value.CastAs(executor.context, executor.types[found.slot]), count_t(1));
+		changed.Flatten();
+		executor.Store(found.slot, changed);
+	}
+	idx_t LeafCount() const override {
+		return step.leaves.size();
+	}
+	void Run(idx_t leaf) override {
+		executor.RunLeaf(step, CheckLeaf(leaf));
+	}
+	void RunTogether(const vector<idx_t> &leaves) override {
+		for (auto leaf : leaves) {
+			CheckLeaf(leaf);
+		}
+		executor.RunLeaves(step, leaves);
+	}
+
+private:
+	const PlVisibleVariable &Find(const Identifier &name) const {
+		for (auto &variable : step.visible) {
+			if (variable.name == name) {
+				return variable;
+			}
+		}
+		throw InvalidInputException("a step of another extension uses \"%s\", which is no variable here",
+		                            name.GetIdentifierName());
+	}
+	idx_t CheckLeaf(idx_t leaf) const {
+		if (leaf >= step.leaves.size()) {
+			throw InvalidInputException("a step of another extension runs leaf %llu of %llu", leaf + 1,
+			                            step.leaves.size());
+		}
+		return leaf;
+	}
+
+	PlExecutor &executor;
+	const PlStep &step;
+};
+
+void PlExecutor::RunForeign(const PlStep &step) {
+	D_ASSERT(count == 1);
+	StepFrame step_frame(*this, step);
+	step.foreign->Run(step_frame);
+	places[0] = step.target;
+}
+
+static idx_t GetLeafEnd(const PlStep &step, idx_t leaf) {
+	return leaf + 1 < step.leaves.size() ? step.leaves[leaf + 1] : step.target;
+}
+
+void PlExecutor::RunLeaf(const PlStep &step, idx_t leaf) {
+	auto place = current;
+	for (current = step.leaves[leaf]; current < GetLeafEnd(step, leaf); current++) {
+		Execute(program.steps[current]);
+	}
+	// after an error it stays at the step that failed
+	current = place;
+}
+
+void PlExecutor::RunLeaves(const PlStep &step, const vector<idx_t> &leaves) {
+	Value limit;
+	if (context.TryGetCurrentSetting(Identifier(PL_PARALLEL_SETTING), limit) && !limit.IsNull() &&
+	    UBigIntValue::Get(limit) > 1) {
+		return RunLeavesTogether(step, leaves, UBigIntValue::Get(limit));
+	}
+	for (auto leaf : leaves) {
+		RunLeaf(step, leaf);
+	}
+}
+
+bool PlExecutor::CanStart(const PlStep &step, idx_t leaf, const vector<idx_t> &running) {
+	auto index = step.leaves[leaf];
+	auto &query = program.steps[index];
+	if (GetLeafEnd(step, leaf) != index + 1 || !query.statement ||
+	    (query.type != PlStepType::RUN && query.type != PlStepType::ADD_ROWS) || UsesOtherDatabases()) {
+		return false;
+	}
+	auto place = current;
+	current = index;
+	auto &state = GetQueryState(query);
+	current = place;
+	if (!state.only_reads) {
+		state.only_reads = OnlyReads(context, *query.statement);
+	}
+	if (!*state.only_reads) {
+		return false;
+	}
+	for (auto other : running) {
+		if (other == leaf) {
+			return false;
+		}
+		auto &before = program.steps[step.leaves[other]];
+		for (auto &used : state.used) {
+			auto slot = query.visible[used.index].slot;
+			if (std::find(before.targets.begin(), before.targets.end(), slot) != before.targets.end() ||
+			    slot == program.found_slot || slot == program.row_count_slot) {
+				return false;
+			}
+		}
+		if (before.table.IsValid() &&
+		    std::find(query.tables.begin(), query.tables.end(), before.table.GetIndex()) != query.tables.end()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void PlExecutor::StartLeaf(const PlStep &step, idx_t leaf) {
+	auto place = current;
+	current = step.leaves[leaf];
+	auto stream = StartQuery(program.steps[current], 0);
+	auto &state = *states[current];
+	state.started = std::move(stream);
+	state.connection = std::move(home.connections.back());
+	home.connections.pop_back();
+	// from here on DuckDB's threads work on it. An error comes back when the rows are read
+	state.started->Poll();
+	current = place;
+}
+
+void PlExecutor::EndLeaf(const PlStep &step, idx_t leaf) {
+	auto &state = *states[step.leaves[leaf]];
+	state.started.reset();
+	if (state.connection) {
+		home.connections.push_back(std::move(state.connection));
+	}
+}
+
+void PlExecutor::RunLeavesTogether(const PlStep &step, const vector<idx_t> &leaves, idx_t limit) {
+	// those between done and next run. Their results are taken in the order of the leaves
+	auto place = current;
+	idx_t done = 0;
+	idx_t next = 0;
+	vector<idx_t> running;
+	optional<ErrorData> error;
+	try {
+		for (; done < leaves.size(); done++) {
+			while (next < leaves.size() && running.size() < limit && CanStart(step, leaves[next], running)) {
+				running.push_back(leaves[next]);
+				StartLeaf(step, leaves[next]);
+				next++;
+			}
+			RunLeaf(step, leaves[done]);
+			if (next == done) {
+				next++;
+				continue;
+			}
+			EndLeaf(step, leaves[done]);
+			running.erase_at(0);
+		}
+		return;
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	for (auto leaf : running) {
+		EndLeaf(step, leaf);
+	}
+	auto is_alone = running.empty() || (running.size() == 1 && current == step.leaves[running[0]]);
+	// a query that starts after another one has failed finds the transaction aborted: the error itself is still to come
+	if (is_alone || (!CanBeCaught(*error) && !PlConnection::IsAborted(*error))) {
+		error->Throw();
+	}
+	// one that fails stops the others, and which one that is depends on the moment. All that ran only read: one by one
+	// they give the answer, or the error, that the order of the text gives
+	PlConnection::ForgetError(context);
+	current = place;
+	for (; done < leaves.size(); done++) {
+		RunLeaf(step, leaves[done]);
+	}
 }
 
 void PlExecutor::AddRow(const PlStep &step) {
@@ -1618,7 +1825,10 @@ void PlExecutor::SetType(idx_t slot, const LogicalType &type) {
 	// what was bound to the type before
 	for (idx_t i = 0; i < states.size(); i++) {
 		if (i != current) {
-			states[i].reset();
+			// a leaf that runs now does not read the variable: it would not have been started
+			if (!states[i] || !states[i]->started) {
+				states[i].reset();
+			}
 		} else if (states[i]) {
 			states[i]->can_batch.reset();
 		}

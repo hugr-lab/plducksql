@@ -29,6 +29,7 @@ static void Run(const char *name, void (*test)()) {
 int main() {
 	Run("tree", TestTree);
 	Run("nodes", TestNodes);
+	Run("rewriter", TestRewriter);
 	Run("executor", TestExecutor);
 	return failures ? 1 : 0;
 }

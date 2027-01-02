@@ -59,8 +59,9 @@ class VariableMarker : public PlQueryWalk {
 public:
 	//! Without the variables it only looks
 	VariableMarker(SQLStatement &statement, optional_ptr<const vector<PlQueryVariable>> variables,
-	               optional_ptr<const vector<Value>> values, const Identifier &table)
-	    : statement(statement), visible(variables), values(values), table(table) {
+	               optional_ptr<const vector<Value>> values, const Identifier &table,
+	               optional_ptr<PlStatementNames> seen = nullptr)
+	    : statement(statement), visible(variables), values(values), table(table), seen(seen) {
 	}
 
 	PlMarkedStatement result;
@@ -72,6 +73,9 @@ private:
 		}
 		if (expression->GetExpressionClass() == ExpressionClass::SUBQUERY) {
 			Query(*expression->Cast<SubqueryExpression>().SubqueryMutable()->node);
+		}
+		if (seen && expression->GetExpressionClass() == ExpressionClass::FUNCTION) {
+			seen->functions.push_back(expression->Cast<FunctionExpression>().GetQualifiedName());
 		}
 		ParsedExpressionIterator::EnumerateChildren(*expression,
 		                                            [&](unique_ptr<ParsedExpression> &child) { Expression(child); });
@@ -85,25 +89,39 @@ private:
 			    if (ref.type == TableReferenceType::SUBQUERY) {
 				    LookAt(*ref.Cast<SubqueryRef>().subquery->node);
 			    } else if (ref.type == TableReferenceType::BASE_TABLE) {
-				    AddTable(result.tables, ref.Cast<BaseTableRef>().GetQualifiedName());
+				    AddRead(ref.Cast<BaseTableRef>().GetQualifiedName());
 			    }
 		    });
 	}
 
 	void CopiedTable(QualifiedName &name) override {
-		AddTable(result.changed_tables, name);
+		AddChanged(name);
 	}
 
-	static void AddTable(identifier_set_t &names, const QualifiedName &name) {
+	//! Returns false for a table of the database
+	static bool AddTable(identifier_set_t &names, const QualifiedName &name) {
 		auto table = GetTableVariable(name);
 		if (table) {
 			names.insert(*table);
+		}
+		return table.has_value();
+	}
+
+	void AddRead(const QualifiedName &name) {
+		if (!AddTable(result.tables, name) && seen) {
+			seen->tables.push_back(name);
+		}
+	}
+
+	void AddChanged(const QualifiedName &name) {
+		if (!AddTable(result.changed_tables, name) && seen) {
+			seen->changed_tables.push_back(name);
 		}
 	}
 
 	void AddChanged(const unique_ptr<TableRef> &changed) {
 		if (changed && changed->type == TableReferenceType::BASE_TABLE) {
-			AddTable(result.changed_tables, changed->Cast<BaseTableRef>().GetQualifiedName());
+			AddChanged(changed->Cast<BaseTableRef>().GetQualifiedName());
 		}
 	}
 
@@ -135,7 +153,7 @@ private:
 		switch (node.type) {
 		case QueryNodeType::INSERT_QUERY_NODE: {
 			auto &insert = node.Cast<InsertQueryNode>();
-			AddTable(result.changed_tables, insert.qualified_name);
+			AddChanged(insert.qualified_name);
 			if (insert.select_statement) {
 				LookAt(*insert.select_statement->node);
 			}
@@ -169,6 +187,9 @@ private:
 		auto &written = expression->Cast<ColumnRefExpression>().ColumnNames();
 		auto in_do_update = IsInDoUpdate(written);
 		auto marked = GetVariableNames(written);
+		if (marked && seen) {
+			seen->variables.push_back(*marked);
+		}
 		if (!marked || !visible) {
 			return;
 		}
@@ -219,6 +240,7 @@ private:
 	optional_ptr<const vector<PlQueryVariable>> visible;
 	optional_ptr<const vector<Value>> values;
 	const Identifier &table;
+	optional_ptr<PlStatementNames> seen;
 };
 
 unique_ptr<Expression> TakeArgument(FunctionBindExpressionInput &input) {
@@ -314,9 +336,9 @@ PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVar
 	return std::move(marker.result);
 }
 
-PlMarkedStatement LookAtStatement(SQLStatement &statement) {
+PlMarkedStatement LookAtStatement(SQLStatement &statement, optional_ptr<PlStatementNames> names) {
 	const Identifier no_table;
-	VariableMarker marker(statement, nullptr, nullptr, no_table);
+	VariableMarker marker(statement, nullptr, nullptr, no_table, names);
 	marker.result.writes = statement.type != StatementType::SELECT_STATEMENT;
 	marker.Statement(statement);
 	return std::move(marker.result);

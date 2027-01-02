@@ -39,8 +39,12 @@ enum class PlStepType : uint8_t {
 	WHOLE_TRANSACTION,
 	END_TRANSACTION,
 	//! The statements of a text, as a CALL of what it holds
-	EXECUTE
+	EXECUTE,
+	//! A step of another extension. Its leaves come after it, and are run by nobody else
+	FOREIGN
 };
+
+class PhysicalPlStep;
 
 //! A variable at some place of a block
 struct PlVisibleVariable {
@@ -92,7 +96,7 @@ struct PlStep {
 	vector<PlVisibleVariable> visible;
 	//! ASSIGN: the variable; CALL: that of the return code
 	idx_t slot = 0;
-	//! JUMP*: the next step; FETCH: that after the last row
+	//! JUMP*: the next step; FETCH: that after the last row; FOREIGN: that after its leaves
 	idx_t target = 0;
 	//! RAISE: the text around the values. With a code it is the last expression
 	vector<string> format;
@@ -143,6 +147,10 @@ struct PlStep {
 	vector<PlCrossing> outputs;
 	//! .. its statements, with variables of their own
 	shared_ptr<PlProgram> inner;
+	//! FOREIGN
+	optional_ptr<const PhysicalPlStep> foreign;
+	//! .. the first step of each leaf
+	vector<idx_t> leaves;
 };
 
 //! t TRANSACTION of a DECLARE

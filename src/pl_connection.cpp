@@ -1,6 +1,7 @@
 #include "pl_connection.hpp"
 
 #include "pl_error.hpp"
+#include "pl_threads.hpp"
 
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
@@ -118,6 +119,7 @@ PlConnection::PlConnection(ClientContext &caller, vector<CatalogSearchEntry> pat
 	data.default_database =
 	    share_temporary_objects || path.empty() ? caller_data.default_database : path[0].GetCatalog();
 	CopySettings(caller, context, std::move(path));
+	LimitPlThreads(caller, context);
 
 	// the end of the transaction is the caller's business
 	context.transaction.SetAutoCommit(false);
@@ -176,7 +178,11 @@ unique_ptr<PlStream> PlConnection::Start(unique_ptr<SQLStatement> statement,
 }
 
 unique_ptr<DataChunk> PlConnection::Fetch(PlStream &stream) {
-	auto chunk = stream.Fetch();
+	unique_ptr<DataChunk> chunk;
+	// a stream that a Poll found to have failed is closed: DuckDB would say that, and not the error
+	if (!stream.HasError()) {
+		chunk = stream.Fetch();
+	}
 	if (stream.HasError()) {
 		ThrowAtPlace(stream.GetErrorObject(), stream.text);
 	}

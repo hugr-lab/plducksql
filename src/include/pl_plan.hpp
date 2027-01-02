@@ -24,8 +24,12 @@ enum class PlPlanType : uint8_t {
 	ROLLBACK,
 	WHOLE_TRANSACTION,
 	//! A RUN whose text is made at run time
-	EXECUTE
+	EXECUTE,
+	//! A step of another extension. Its children are the leaves that it runs
+	FOREIGN
 };
+
+class PhysicalPlStep;
 
 //! A step of the procedure plan: control flow is ours, a RUN holds a query for DuckDB to plan
 struct PlPlanNode {
@@ -74,6 +78,8 @@ struct PlPlanNode {
 	QualifiedName procedure;
 	vector<FunctionArgument> arguments;
 	bool returns_rows = false;
+	//! FOREIGN: in the physical plan, which lives longer
+	optional_ptr<const PhysicalPlStep> foreign;
 	//! TRY: a BLOCK of the statements, then one for each handler. IF: a BLOCK for each branch. LOOP over a query: its
 	//! RUN or EXECUTE, then the body
 	vector<unique_ptr<PlPlanNode>> children;

@@ -259,6 +259,8 @@ string PlPlanNode::TypeName() const {
 		return "WHOLE TRANSACTION";
 	case PlPlanType::EXECUTE:
 		return "EXECUTE";
+	case PlPlanType::FOREIGN:
+		return "FOREIGN";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }
@@ -361,6 +363,8 @@ string PlPlanNode::ToString() const {
 			                        return name + argument.GetExpression().ToString();
 		                        }) +
 		       ")";
+	case PlPlanType::FOREIGN:
+		return "";
 	}
 	throw InternalException("plducksql: unknown node of a plan");
 }

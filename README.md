@@ -40,8 +40,16 @@ argument is joined into the text as it is can run anything. Pass values with `US
 ### The plan of a block
 
 `EXPLAIN DO $$ .. $$` shows the steps of a block with their queries and runs nothing. The steps are nodes of DuckDB's
-plan, so an optimizer of another extension sees them; `SET plducksql_optimizer = false` hides them from it. Variables
-count towards `memory_limit`, as the rows of table variables do.
+plan, so an optimizer of another extension may rewrite them ([how](docs/EMBEDDING.md#rewriting-the-plan-of-a-do));
+`SET plducksql_optimizer = false` hides them from it. Variables count towards `memory_limit`, as the rows of table
+variables do.
+
+Two settings of a connection, or with `SET GLOBAL` of all, keep a body from taking every core:
+
+- `plducksql_threads`: how many threads one query of a body, a function or a procedure may take. 0, the default, is no
+  limit. Building the hash table of a large join is not held to it.
+- `plducksql_parallel_steps`: how many steps of a block may run at the same time, 1 by default. Only an optimizer of
+  another extension puts steps together; this extension has none that does.
 
 ## Build and test
 

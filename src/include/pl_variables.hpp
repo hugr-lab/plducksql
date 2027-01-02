@@ -41,8 +41,19 @@ PlMarkedStatement MarkVariables(SQLStatement &statement, const vector<PlQueryVar
                                 optional_ptr<const vector<Value>> values = nullptr,
                                 const Identifier &table = Identifier());
 
+//! What a statement calls by name. A name of a WITH is among the tables
+struct PlStatementNames {
+	//! Of variables, as GetVariableNames gives them
+	vector<vector<Identifier>> variables;
+	//! Of the database: those that it reads, and those that it changes
+	vector<QualifiedName> tables;
+	vector<QualifiedName> changed_tables;
+	//! In FROM too
+	vector<QualifiedName> functions;
+};
+
 //! The same look at what the statement does, which changes nothing
-PlMarkedStatement LookAtStatement(SQLStatement &statement);
+PlMarkedStatement LookAtStatement(SQLStatement &statement, optional_ptr<PlStatementNames> names = nullptr);
 
 //! Finds the variable that names without their mark, as in label.name.field, mean. Returns how many of them are its
 //! name: 2 with the label, 0 when the variable has no fields. Throws for a field of a record that has no row yet. A

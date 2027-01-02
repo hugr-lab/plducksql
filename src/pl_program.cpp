@@ -235,6 +235,8 @@ private:
 			return Rows(node);
 		case PlPlanType::TABLE:
 			return Table(node);
+		case PlPlanType::FOREIGN:
+			return Foreign(node);
 		case PlPlanType::TRY:
 			return Try(node);
 		case PlPlanType::TRANSACTION:
@@ -253,6 +255,28 @@ private:
 			return Execute(node, PlStepType::EXECUTE);
 		}
 		throw InternalException("plducksql: unknown node of a plan");
+	}
+
+	void Foreign(PlPlanNode &node) {
+		if (program.is_function) {
+			throw NotImplementedException("a step of another extension in a function");
+		}
+		auto index = program.steps.size();
+		PlStep step(PlStepType::FOREIGN, node.location);
+		step.foreign = node.foreign;
+		step.visible = VisibleVariables();
+		program.steps.push_back(std::move(step));
+		vector<idx_t> leaves;
+		for (auto &child : node.children) {
+			if (child->declared_type || (child->type != PlPlanType::ASSIGN && child->type != PlPlanType::RUN)) {
+				throw InvalidInputException("a step of another extension runs assignments and queries, not %s",
+				                            child->TypeName());
+			}
+			leaves.push_back(program.steps.size());
+			Node(*child);
+		}
+		program.steps[index].leaves = std::move(leaves);
+		program.steps[index].target = program.steps.size();
 	}
 
 	void Nodes(vector<unique_ptr<PlPlanNode>> &nodes) {
@@ -563,6 +587,9 @@ private:
 			program.steps.back().sets_state = true;
 			return;
 		}
+		if (!child.statement) {
+			throw InvalidInputException("an optimizer put %s in the place of a query", child.TypeName());
+		}
 		Run(std::move(child.statement), location, {}, true);
 	}
 
@@ -730,6 +757,8 @@ private:
 		auto &query = *node.children[0];
 		if (query.type == PlPlanType::EXECUTE) {
 			open_step.dynamic = TakeDynamic(*query.dynamic);
+		} else if (!query.statement) {
+			throw InvalidInputException("an optimizer put %s in the place of a query", query.TypeName());
 		} else {
 			open_step.statement = std::move(query.statement);
 			LookAtTables(open_step, *open_step.statement);
