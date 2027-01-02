@@ -10,5 +10,6 @@ void CheckEqual(const duckdb::string &actual, const duckdb::string &expected, co
 void TestTree();
 //! test_nodes.cpp
 void TestNodes();
+void TestRewriter();
 //! test_executor.cpp
 void TestExecutor();

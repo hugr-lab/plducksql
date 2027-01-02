@@ -21,13 +21,23 @@ if(BUILD_UNITTESTS
    AND NOT EXTENSION_TESTS_ONLY
    AND NOT EMSCRIPTEN)
   add_executable(
-    plducksql_cpp_test test/cpp/main.cpp test/cpp/test_executor.cpp
-                       test/cpp/test_nodes.cpp test/cpp/test_tree.cpp)
+    plducksql_cpp_test
+    test/cpp/main.cpp test/cpp/test_executor.cpp test/cpp/test_nodes.cpp
+    test/cpp/test_rewriter.cpp test/cpp/test_tree.cpp
+    test/rewriter/rewriter_extension.cpp)
   target_include_directories(
     plducksql_cpp_test
     PRIVATE ${CMAKE_SOURCE_DIR}/extension/core_functions/include)
   target_link_libraries(plducksql_cpp_test plducksql_extension
                         core_functions_extension duckdb_static)
+
+  # an extension of somebody else that rewrites the plan of a DO, as a file:
+  # scripts/ci/test_with_rewriter.sh
+  if(NOT WIN32)
+    build_loadable_extension(
+      plducksql_test_rewriter " " test/rewriter/rewriter_extension.cpp
+      ${PLDUCKSQL_SOURCES})
+  endif()
 
   # another extension that builds the language into itself: from the list alone
   add_executable(plducksql_host_test test/host/test_host.cpp

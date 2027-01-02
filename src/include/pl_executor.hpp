@@ -150,6 +150,8 @@ public:
 	unique_ptr<PlRows> TakeRows();
 
 private:
+	friend class StepFrame;
+
 	PlExecutor(unique_ptr<PlHome> own_home, const PlProgram &program, idx_t count);
 	PlExecutor(PlHome &home, const PlProgram &program, idx_t count, optional_ptr<PlCallStack> stack);
 
@@ -182,6 +184,10 @@ private:
 		unique_ptr<PlConnection> connection;
 		unique_ptr<PlStream> stream;
 		int64_t rows_given = 0;
+		//! A leaf that runs beside others: its query, with the connection above, until the step takes it
+		unique_ptr<PlStream> started;
+		//! .. whether it may. Not set: nobody has looked
+		optional<bool> only_reads;
 		//! CALL: what bound belongs to
 		shared_ptr<PlProcedure> procedure;
 		//! .. and the same with the types of the arguments, if it has a parameter of type ANY
@@ -276,6 +282,18 @@ private:
 	void RunQueryForRecord(const PlStep &step);
 	//! The row as a value. Its number of rows is added to the counts
 	Value RunQueryForRecordOfRow(const PlStep &step, idx_t row, vector<int64_t> &counts);
+	//! Gives a step of another extension a frame
+	void RunForeign(const PlStep &step);
+	//! All steps of the leaf
+	void RunLeaf(const PlStep &step, idx_t leaf);
+	void RunLeaves(const PlStep &step, const vector<idx_t> &leaves);
+	//! .. that one at a time. What was started before an error is given up, and its leaves run one by one
+	void RunLeavesTogether(const PlStep &step, const vector<idx_t> &leaves, idx_t limit);
+	//! Whether its query may run beside those of the leaves, which come before it
+	bool CanStart(const PlStep &step, idx_t leaf, const vector<idx_t> &running);
+	void StartLeaf(const PlStep &step, idx_t leaf);
+	//! Gives the connection of a leaf back
+	void EndLeaf(const PlStep &step, idx_t leaf);
 	//! Sets FOUND and ROW_COUNT of the taken rows
 	void StoreCounts(const vector<int64_t> &counts);
 	//! Starts it on the first of the idle connections

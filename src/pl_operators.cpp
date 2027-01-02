@@ -43,11 +43,10 @@ InsertionOrderPreservingMap<string> TextToParams(const string &text) {
 //===--------------------------------------------------------------------===//
 // Physical nodes
 //===--------------------------------------------------------------------===//
-class PhysicalPlNode : public PhysicalOperator {
+class PhysicalPlNode : public PhysicalPl {
 public:
 	PhysicalPlNode(PhysicalPlan &plan, unique_ptr<PlPlanNode> node_p, string text)
-	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 0), plan_type(node_p->type),
-	      text(std::move(text)), node(std::move(node_p)) {
+	    : PhysicalPl(plan, PlNodeKind::STEP), plan_type(node_p->type), text(std::move(text)), node(std::move(node_p)) {
 	}
 
 	PlPlanType plan_type;
@@ -66,10 +65,9 @@ public:
 };
 
 //! The only one that DuckDB runs: what is below became the steps of its program
-class PhysicalPlRoot : public PhysicalOperator {
+class PhysicalPlRoot : public PhysicalPl {
 public:
-	explicit PhysicalPlRoot(PhysicalPlan &plan)
-	    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 0) {
+	explicit PhysicalPlRoot(PhysicalPlan &plan) : PhysicalPl(plan, PlNodeKind::ROOT) {
 	}
 
 	unique_ptr<PlProgram> program;
@@ -97,18 +95,25 @@ protected:
 };
 
 PhysicalOperator &CreateChild(ClientContext &context, PhysicalPlanGenerator &planner, LogicalOperator &child) {
-	if (child.type != LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR ||
-	    child.Cast<LogicalExtensionOperator>().GetExtensionName() != PL_EXTENSION_NAME) {
-		throw NotImplementedException("an optimizer put the operator %s into the plan of a DO, which takes only its "
-		                              "own. SET %s = false keeps optimizers out of it",
+	auto pl = GetPl(child);
+	if (!pl || pl->kind == PlNodeKind::ROOT) {
+		throw NotImplementedException("an optimizer put the operator %s into the plan of a DO, which takes only steps "
+		                              "of a body. SET %s = false keeps optimizers out of it",
 		                              child.GetName(), PL_OPTIMIZER_SETTING);
 	}
-	return child.Cast<LogicalExtensionOperator>().CreatePlan(context, planner);
+	return pl->CreatePlan(context, planner);
 }
 
 //! Puts the tree together again
 unique_ptr<PlPlanNode> TakeNode(PhysicalOperator &op) {
-	auto node = std::move(op.Cast<PhysicalPlNode>().node);
+	unique_ptr<PlPlanNode> node;
+	if (op.Cast<PhysicalPl>().kind == PlNodeKind::FOREIGN) {
+		auto &step = op.Cast<PhysicalPlStep>();
+		node = make_uniq<PlPlanNode>(PlPlanType::FOREIGN, step.location);
+		node->foreign = step;
+	} else {
+		node = std::move(op.Cast<PhysicalPlNode>().node);
+	}
 	for (auto &child : op.children) {
 		node->children.push_back(TakeNode(child.get()));
 	}
@@ -219,6 +224,46 @@ string LogicalPlNode::GetName() const {
 
 InsertionOrderPreservingMap<string> LogicalPlNode::ParamsToString() const {
 	return TextToParams(NodeText(*node));
+}
+
+optional_ptr<LogicalPl> GetPl(LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR ||
+	    op.Cast<LogicalExtensionOperator>().GetExtensionName() != PL_EXTENSION_NAME) {
+		return nullptr;
+	}
+	return op.Cast<LogicalPl>();
+}
+
+optional_ptr<const LogicalPl> GetPl(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR ||
+	    op.Cast<LogicalExtensionOperator>().GetExtensionName() != PL_EXTENSION_NAME) {
+		return nullptr;
+	}
+	return op.Cast<LogicalPl>();
+}
+
+optional_ptr<LogicalPlRoot> FindPlRoot(LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_EXPLAIN) {
+		return FindPlRoot(*plan.children[0]);
+	}
+	auto pl = GetPl(plan);
+	if (!pl || pl->kind != PlNodeKind::ROOT) {
+		return nullptr;
+	}
+	return pl->Cast<LogicalPlRoot>();
+}
+
+PhysicalPl::PhysicalPl(PhysicalPlan &plan, PlNodeKind kind)
+    : PhysicalOperator(plan, PhysicalOperatorType::EXTENSION, {LogicalType::BOOLEAN}, 0), kind(kind) {
+}
+
+PhysicalOperator &LogicalPlStep::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
+	auto &result = MakeStep(context, planner);
+	result.location = location;
+	for (auto &child : children) {
+		result.children.push_back(CreateChild(context, planner, *child));
+	}
+	return result;
 }
 
 PhysicalOperator &LogicalPlNode::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {

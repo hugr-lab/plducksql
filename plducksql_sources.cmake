@@ -5,6 +5,7 @@ set(PLDUCKSQL_INCLUDE_DIR ${CMAKE_CURRENT_LIST_DIR}/src/include)
 set(PLDUCKSQL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_batch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_connection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/pl_effects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_error.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_executor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_function.cpp
@@ -21,5 +22,6 @@ set(PLDUCKSQL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_storage.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_table_function.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_table_variable.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/pl_threads.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_tree.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_variables.cpp)

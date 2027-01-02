@@ -133,3 +133,20 @@ BLOCK	(empty)
 ASSIGN	r RECORD := NULL
 LOOP	FOR r MATERIALIZE
 RUN	SELECT 1 AS a
+
+# a step that failed because the record had no row is reached again when it has one
+statement ok
+CREATE OR REPLACE TABLE reached (v INT);
+
+statement ok
+DO $$ DECLARE r RECORD; a INT; BEGIN
+  FOR k IN FROM range(2) LOOP
+    BEGIN a := SELECT r.x + n FROM range(1, 2) t(n); EXCEPTION WHEN OTHERS THEN r := SELECT 5 AS x; END;
+  END LOOP;
+  INSERT INTO reached VALUES (a);
+END $$;
+
+query I
+FROM reached;
+----
+6
