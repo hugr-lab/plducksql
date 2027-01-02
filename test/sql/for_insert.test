@@ -1,0 +1,264 @@
+# name: test/sql/for_insert.test
+# description: FOR loops that only insert: the same rows, FOUND, ROW_COUNT and errors as a loop that runs turn by turn
+# group: [sql]
+
+require plducksql
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE src AS SELECT i, 's' || i AS s, i % 3 AS g, {'x': i, 'y': {'z': -i}} AS p FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE dst (a BIGINT, b VARCHAR DEFAULT 'none', n BIGINT);
+
+statement ok
+CREATE TABLE seen (what VARCHAR, f BOOLEAN, n BIGINT);
+
+# --- rows, and their order --------------------------------------------------------------------------------
+
+statement ok
+DO $$ DECLARE k INT := 3; f BOOLEAN; n BIGINT; BEGIN
+  FOR r IN SELECT i, s AS name FROM src ORDER BY i DESC LOOP INSERT INTO dst VALUES (r.i + k, upper(r.name), k); END LOOP;
+  f := found; n := row_count;
+  INSERT INTO seen VALUES ('loop', f, n);
+END $$;
+
+query IIII
+SELECT count(*), sum(a), min(b), max(n) FROM dst;
+----
+5000	12512500	S0	3
+
+query I
+SELECT count(*) FROM (SELECT a, lag(a) OVER (ORDER BY rowid) AS before FROM dst) WHERE before <= a;
+----
+0
+
+statement ok
+DO $$ DECLARE f BOOLEAN := true; n BIGINT; BEGIN
+  FOR r IN SELECT i, s FROM src WHERE i < 0 LOOP INSERT INTO dst VALUES (r.i, r.s, 0); END LOOP;
+  f := found; n := row_count;
+  INSERT INTO seen VALUES ('nothing', f, n);
+END $$;
+
+query III
+SELECT * FROM seen ORDER BY what;
+----
+loop	true	5000
+nothing	false	0
+
+statement ok
+DELETE FROM dst;
+
+# a list of columns, one value, a field, several variables, a query with a UNION, a star
+statement ok
+DO $$ BEGIN
+  FOR i IN FROM range(2) LOOP INSERT INTO dst (n, a) VALUES (i, i + 10); END LOOP;
+  FOR i IN SELECT i FROM src WHERE i = 7 LOOP INSERT INTO dst VALUES (i, i::VARCHAR, NULL); END LOOP;
+  FOR p IN SELECT p FROM src WHERE i = 8 LOOP INSERT INTO dst VALUES (p.x, 'field', p.y.z); END LOOP;
+  FOR r IN SELECT i, p FROM src WHERE i = 9 LOOP INSERT INTO dst VALUES (r.p.x, 'deep', r.p.y.z); END LOOP;
+  FOR (x, y) IN SELECT g, count(*) FROM src GROUP BY g ORDER BY g LOOP INSERT INTO dst VALUES (x, 'pair', y); END LOOP;
+  FOR r IN SELECT 1 AS a, 'u' AS b UNION ALL SELECT 2, 'v' LOOP INSERT INTO dst VALUES (r.a, r.b, 0); END LOOP;
+  FOR r IN SELECT * FROM src WHERE i = 11 LOOP INSERT INTO dst VALUES (r.i, r.s, r.g); END LOOP;
+  <<l>> FOR r IN SELECT i, s FROM src WHERE i = 12 LOOP INSERT INTO dst VALUES (l.r.i, r.s, 1); END LOOP;
+END $$;
+
+query III
+SELECT * FROM dst ORDER BY rowid;
+----
+10	none	0
+11	none	1
+7	7	NULL
+8	field	-8
+9	deep	-9
+0	pair	1667
+1	pair	1667
+2	pair	1666
+1	u	0
+2	v	0
+11	s11	2
+12	s12	1
+
+statement ok
+DELETE FROM dst;
+
+# --- what has to stay a loop --------------------------------------------------------------------------------
+
+# the variable from outside keeps the last row
+statement ok
+DO $$ DECLARE r RECORD; BEGIN
+  FOR r IN SELECT i, s FROM src WHERE i < 3 ORDER BY i LOOP INSERT INTO dst VALUES (r.i, r.s, 0); END LOOP;
+  INSERT INTO dst VALUES (r.i, 'last', 0);
+END $$;
+
+query III
+SELECT * FROM dst WHERE b = 'last';
+----
+2	last	0
+
+# an aggregate is none in VALUES, and a name that the query does not have
+statement error
+DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (sum(r.i), 'sum', 0); END LOOP; END $$;
+----
+aggregate
+
+statement error
+DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.nobody, 'x', 0); END LOOP; END $$;
+----
+nobody
+
+# an error of the query can be caught, and that of a write cannot: the two stay apart where a handler may be, also one
+# around the call of a procedure
+statement ok
+CREATE TABLE small (a INT CHECK (a < 3));
+
+statement ok
+DO $$ BEGIN
+  FOR r IN SELECT i::INT AS i, error('stop') AS e FROM src LOOP INSERT INTO small VALUES (coalesce(r.i, r.e::INT)); END LOOP;
+EXCEPTION WHEN OTHERS THEN INSERT INTO seen SELECT 'handler', true, count(*) FROM small;
+END $$;
+
+statement ok
+CREATE PROCEDURE fill() AS $$ BEGIN
+  FOR r IN SELECT i::INT AS i, error('stop') AS e FROM src LOOP INSERT INTO small VALUES (coalesce(r.i, r.e::INT)); END LOOP;
+END $$;
+
+statement ok
+DO $$ BEGIN
+  BEGIN CALL fill(); EXCEPTION WHEN OTHERS THEN INSERT INTO seen VALUES ('call', true, 0); END;
+  BEGIN
+    EXECUTE 'FOR r IN SELECT i::INT AS i, error(''stop'') AS e FROM src LOOP INSERT INTO small VALUES (coalesce(r.i, r.e::INT)); END LOOP;';
+  EXCEPTION WHEN OTHERS THEN INSERT INTO seen VALUES ('text', true, 0); END;
+END $$;
+
+query II
+SELECT what, n FROM seen WHERE what IN ('call', 'handler', 'text') ORDER BY what;
+----
+call	0
+handler	0
+text	0
+
+# the error of a column that nobody reads
+statement error
+DO $$ BEGIN FOR r IN SELECT i, error('stop') AS e FROM src LOOP INSERT INTO dst VALUES (r.i, 'x', 0); END LOOP; END $$;
+----
+stop
+
+# without a handler nothing stays
+statement error
+DO $$ BEGIN FOR r IN SELECT i, s FROM src ORDER BY i LOOP INSERT INTO small VALUES (r.i); END LOOP; END $$;
+----
+CHECK constraint failed
+
+query I
+SELECT count(*) FROM small;
+----
+0
+
+# rows that reference one another, in a table that the block makes
+statement ok
+DO $$ BEGIN
+  CREATE TABLE tree (id BIGINT PRIMARY KEY, parent BIGINT REFERENCES tree (id));
+  FOR r IN SELECT i, nullif(i - 1, -1) AS p FROM src WHERE i < 10 ORDER BY i LOOP
+    INSERT INTO tree VALUES (r.i, r.p);
+  END LOOP;
+END $$;
+
+query I
+SELECT count(*) FROM tree;
+----
+10
+
+# --- table variables, functions and procedures --------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION twice(n BIGINT) RETURNS TABLE (x BIGINT, c BIGINT) AS $$ DECLARE t TABLE (x BIGINT); c BIGINT; BEGIN
+  FOR i IN FROM range(n) LOOP INSERT INTO t VALUES (i * 2); END LOOP;
+  c := row_count;
+  RETURN QUERY SELECT x, c FROM t;
+END $$;
+
+query III
+SELECT n, count(x), max(c) FROM range(4) q(n) LEFT JOIN LATERAL (FROM twice(n)) ON true GROUP BY n ORDER BY n;
+----
+0	0	NULL
+1	1	1
+2	2	2
+3	3	3
+
+query II
+SELECT count(*), sum(x) FROM twice(50000);
+----
+50000	2499950000
+
+# --- IN MEMORY --------------------------------------------------------------------------------------------
+
+statement ok
+DO $$ DECLARE t TABLE (i BIGINT, s VARCHAR) IN MEMORY; memory INT := 1; BEGIN
+  t := SELECT i, 'some text that is not short ' || i FROM range(1000) r(i);
+  INSERT INTO t VALUES (1, NULL);
+  DELETE FROM dst;
+  INSERT INTO dst SELECT count(*), max(s), memory FROM t;
+END $$;
+
+query III
+FROM dst;
+----
+1001	some text that is not short 999	1
+
+# it gets what a join or a sort would get: the operator_memory_limit of the connection
+statement ok
+SET operator_memory_limit = '4MB';
+
+statement error
+DO $$ DECLARE t TABLE (i BIGINT, s VARCHAR) IN MEMORY; BEGIN
+  t := SELECT i, 'some text that is not short ' || i FROM range(1000000) r(i);
+END $$;
+----
+a table variable IN MEMORY needs
+
+# a handler can take the error, and the table has the rows from before
+statement ok
+DO $$ DECLARE t TABLE (i BIGINT, s VARCHAR) IN MEMORY; BEGIN
+  INSERT INTO t VALUES (1, 'a'), (2, 'b');
+  BEGIN
+    t := SELECT i, 'some text that is not short ' || i FROM range(1000000) r(i);
+  EXCEPTION WHEN out_of_memory THEN INSERT INTO seen SELECT 'assign', true, count(*) FROM t; END;
+  BEGIN
+    t := SELECT i, 'some text that is not short ' || i FROM range(1000000) r(i);
+  EXCEPTION WHEN out_of_memory THEN INSERT INTO seen SELECT 'again', true, count(*) FROM t; END;
+  BEGIN
+    INSERT INTO t SELECT i, 'some text that is not short ' || i FROM range(1000000) r(i);
+  EXCEPTION WHEN SQLSTATE '53200' THEN INSERT INTO seen SELECT 'insert', true, count(*) FROM t; END;
+  INSERT INTO t VALUES (3, 'c');
+  INSERT INTO seen SELECT 'after', true, count(*) FROM t;
+END $$;
+
+query II
+SELECT what, n FROM seen WHERE what IN ('again', 'assign', 'insert', 'after') ORDER BY what;
+----
+after	3
+again	2
+assign	2
+insert	2
+
+# one that is not IN MEMORY goes to disk when it has to
+statement ok
+DO $$ DECLARE t TABLE (i BIGINT, s VARCHAR); n BIGINT; BEGIN
+  t := SELECT i, 'some text that is not short ' || i FROM range(1000000) r(i);
+  n := SELECT count(*) FROM t;
+  IF n <> 1000000 THEN RAISE EXCEPTION '%', n; END IF;
+END $$;
+
+statement ok
+RESET operator_memory_limit;
+
+# replaced again and again: what it had is given back
+statement ok
+SET operator_memory_limit = '64MB';
+
+statement ok
+DO $$ DECLARE t TABLE (i BIGINT, s VARCHAR) IN MEMORY; BEGIN
+  FOR k IN FROM range(30) LOOP t := SELECT i, 'some text that is not short ' || i FROM range(200000) r(i); END LOOP;
+END $$;

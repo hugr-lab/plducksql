@@ -1,0 +1,203 @@
+# name: test/sql/plan_for.test
+# description: Which FOR loops over a query become one INSERT
+# group: [sql]
+
+require plducksql
+
+statement ok
+CREATE TABLE src (i INT, s VARCHAR);
+
+statement ok
+CREATE TABLE dst (a INT, b VARCHAR);
+
+statement ok
+CREATE TABLE with_key (a INT PRIMARY KEY, b VARCHAR);
+
+statement ok
+CREATE TABLE child (a INT REFERENCES with_key (a), b VARCHAR);
+
+statement ok
+CREATE VIEW over_dst AS SELECT a, b FROM dst;
+
+statement ok
+CREATE MACRO plus(a) AS a + 1;
+
+statement ok
+CREATE MACRO total(a) AS sum(a);
+
+statement ok
+CREATE SEQUENCE seq;
+
+# --- one INSERT ---------------------------------------------------------------------------------------------
+
+# a record
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<!REGEX>:.*Pl Loop.*
+
+# in an IF
+query II
+EXPLAIN DO $$ BEGIN IF true THEN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END IF; END $$;
+----
+physical_plan	<!REGEX>:.*Pl Loop.*
+
+# a value of its own, and a macro
+query II
+EXPLAIN DO $$ BEGIN FOR i IN FROM range(3) LOOP INSERT INTO dst (a) VALUES (plus(i)); END LOOP; END $$;
+----
+physical_plan	<!REGEX>:.*Pl Loop.*
+
+# a variable per column
+query II
+EXPLAIN DO $$ BEGIN FOR (x, y) IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (x, y); END LOOP; END $$;
+----
+physical_plan	<!REGEX>:.*Pl Loop.*
+
+# a table that the block makes
+query II
+EXPLAIN DO $$ BEGIN CREATE TABLE made (a INT, b VARCHAR); FOR r IN SELECT i, s FROM src LOOP INSERT INTO made VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<!REGEX>:.*Pl Loop.*
+
+# MATERIALIZE
+query II
+EXPLAIN DO $$ BEGIN FOR r IN MATERIALIZE SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<!REGEX>:.*Pl Loop.*
+
+# --- a loop ------------------------------------------------------------------------------------------------
+
+# the query reads the table, also through a view
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT a AS i, b AS s FROM over_dst LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# a volatile function
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i + nextval('seq'), r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# .. in the query
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i + random() AS i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# a query in a value
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, (SELECT max(s) FROM src) || r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# an aggregate, also in a macro
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (sum(r.i), r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# ..
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (total(r.i), r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# a handler around it
+query II
+EXPLAIN DO $$ BEGIN BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; EXCEPTION WHEN OTHERS THEN DELETE FROM dst; END; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# the number of columns is not known
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT * FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# a column that nobody reads
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, 'x'); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# the record itself
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r::VARCHAR || r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# a name that the query has twice
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# ON CONFLICT, RETURNING and several rows
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO with_key VALUES (r.i, r.s) ON CONFLICT DO NOTHING; END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# ..
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s), (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# a foreign key
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO child VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# two statements
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); DELETE FROM dst; END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# names that may mean something else when the loop is reached
+query II
+EXPLAIN DO $$ BEGIN EXECUTE 'DROP TABLE dst'; FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# ..
+query II
+EXPLAIN DO $$ BEGIN CREATE VIEW v AS FROM src; FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# .. and once more in the same block
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i FROM src LOOP INSERT INTO dst (a) VALUES (total(r)); END LOOP; FOR r IN SELECT i FROM src LOOP INSERT INTO dst (a) VALUES (total(r)); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*Pl Loop.*
+
+# the record is one from outside
+query II
+EXPLAIN DO $$ DECLARE r RECORD; BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+# the order of the rows is given up
+statement ok
+SET preserve_insertion_order = false;
+
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<REGEX>:.*Pl Loop.*
+
+statement ok
+RESET preserve_insertion_order;
+
+statement ok
+SET plducksql_optimizer = false;
+
+query II
+EXPLAIN DO $$ BEGIN FOR r IN SELECT i, s FROM src LOOP INSERT INTO dst VALUES (r.i, r.s); END LOOP; END $$;
+----
+physical_plan	<!REGEX>:.*Pl Run.*

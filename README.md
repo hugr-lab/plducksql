@@ -42,7 +42,12 @@ argument is joined into the text as it is can run anything. Pass values with `US
 `EXPLAIN DO $$ .. $$` shows the steps of a block with their queries and runs nothing. The steps are nodes of DuckDB's
 plan, so an optimizer of another extension may rewrite them ([how](docs/EMBEDDING.md#rewriting-the-plan-of-a-body));
 `SET plducksql_optimizer = false` hides them from it. The same holds for the bodies of procedures and functions, which
-`EXPLAIN` does not show. Variables count towards `memory_limit`, as the rows of table variables do.
+`EXPLAIN` does not show. Variables count towards `memory_limit`, as the rows of table variables do. Those go to disk when
+memory is short; `DECLARE t TABLE (a INT) IN MEMORY` keeps them from it, within `operator_memory_limit`, and is an error
+when they do not fit.
+
+A `FOR` over a query whose body is one `INSERT .. VALUES` runs as one `INSERT .. SELECT` where that gives the same. Name
+the columns of the query and use them all: with `SELECT *` from a table it stays a loop.
 
 A function whose body is assignments and one `RETURN` or `RETURN QUERY` becomes a part of the query that calls it, as a
 macro does, so filters get into it. It still sees the names of its author and not the temporary tables of the caller.

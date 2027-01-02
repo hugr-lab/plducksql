@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/test/sql"
 for file in test/sql/*.test; do
 	# these are about the plans themselves
-	case "$(basename "$file")" in plan_nodes.test | plan_inline.test) continue ;; esac
+	case "$(basename "$file")" in plan_*.test) continue ;; esac
 	awk '{ print }
 	     /^require plducksql$/ || /^restart/ { print "\nstatement ok\nSET GLOBAL plducksql_optimizer = false;" }' \
 		"$file" >"$tmp/$file"

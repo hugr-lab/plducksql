@@ -15,6 +15,7 @@ struct PlTable {
 	vector<Identifier> columns;
 	vector<LogicalType> types;
 	bool is_shared = false;
+	bool in_memory = false;
 	//! It came into AT through USING: only read
 	bool is_input = false;
 };

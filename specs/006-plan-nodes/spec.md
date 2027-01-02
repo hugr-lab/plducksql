@@ -1,6 +1,6 @@
 # Spec 006: the steps of a body as nodes of DuckDB's plan
 
-- **Status**: accepted
+- **Status**: implemented
 - **Date**: 2027-01-02
 - **Author**: Vladimir Gribanov
 
@@ -121,8 +121,10 @@ steer, and the work is DuckDB's:
   body have the `operator_memory_limit` of the caller.
 - What has rows spills to disk: table variables, rows read ahead and rows of the result, as today. A single value does
   not: DuckDB needs it whole. One that does not fit is an out of memory error, and rows belong in a table variable.
-- `t TABLE (..) IN MEMORY` keeps a table variable from being spilled, for one that is small and read in each turn of a
-  loop. It is counted all the same, and an error when it does not fit.
+- `t TABLE (..) IN MEMORY` keeps a table variable from being spilled. It reserves its memory with DuckDB's
+  `TemporaryMemoryManager`, as a join, a sort and an aggregate do: within the `operator_memory_limit` of the connection,
+  and the others see it and go to disk earlier. When it is not given enough, that is the error `53200`. An
+  assignment or an `INSERT` of a query has then changed nothing; of `INSERT .. VALUES` the row may be there.
 
 ### Cores
 
@@ -139,8 +141,22 @@ steer, and the work is DuckDB's:
 ### The first rewriter
 
 It comes with this extension and uses nothing but the contract: a `FOR` over a query whose body is one
-`INSERT .. VALUES` becomes `INSERT .. SELECT`. Not when the query reads the table that is written, when a value calls
-a volatile function, or when a handler around the loop catches an error: the rows before it would stay today.
+`INSERT .. VALUES` becomes `INSERT .. SELECT`. It gives the same rows in the same order, `FOUND` and `ROW_COUNT`. The loop
+stays where that, or an error, could be another one:
+
+- The query reads the table that is written, or the table has a trigger or a foreign key.
+- A volatile function; in a value also a query, an aggregate, or something that is not sure to be a scalar function.
+- The text of the query does not say how many columns it has, as with `SELECT *` from a table, or the row leaves one of
+  them out: DuckDB would not compute it, and its error would be lost.
+- `ON CONFLICT`, `RETURNING`, `WITH`, several rows, or `preserve_insertion_order = false`.
+- The variable is a `RECORD` from outside of the loop: it keeps the last row.
+- A handler around the loop could catch the error of the query, and cannot catch that of a write. A procedure and the text
+  of an `EXECUTE` do not know what is around their call. So they fold only what goes into a table variable of their own.
+- The body runs a `CALL` or an `EXECUTE`, or creates something other than a table: names may then mean something else
+  when the loop is reached.
+
+Two errors change their place: one of the query names the line of the `INSERT`, and one of binding the `INSERT` comes also
+when the query has no row.
 
 ### Steps
 
@@ -150,7 +166,7 @@ a volatile function, or when a handler around the loop catches an error: the row
    cores; a test extension with a rewriter and an operator. An operator that is not a step of a body is still an error.
 3. **Done.** Procedures, functions and the text of an `EXECUTE`.
 4. **Done.** Bodies put into the caller's plan.
-5. The rewriter of `FOR`; `IN MEMORY`.
+5. **Done.** The rewriter of `FOR`; `IN MEMORY`.
 
 ## Enforcement & security
 
@@ -215,6 +231,16 @@ Step 4, Apple silicon, a function over 20,000,000 rows against the version befor
 | a call that gives one row, from a loop | 305 µs | 225 µs | 110 µs |
 
 A call that cannot be put there takes 30 to 60 µs more than before: its body is read once more when it is bound.
+
+Step 5, the same machine, against the same loop turn by turn (`plducksql_optimizer = false`):
+
+| | turn by turn | one `INSERT` |
+| --- | --- | --- |
+| 20,000 rows into a table | 2.5 s | 2 ms |
+| 1,000,000 rows into a table variable of a function | 750 ms | 11 ms |
+
+`IN MEMORY` is no faster while there is memory enough: a query over 1,000 rows, 5,000 times, takes 0.69 s with and without
+it. It is for a table that must not go to disk.
 
 Not tried: a table with a trigger; a rewriter in a file of its own on Windows.
 

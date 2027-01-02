@@ -456,6 +456,7 @@ private:
 		PlTable table;
 		table.name = node.targets[0];
 		table.is_shared = node.is_shared;
+		table.in_memory = node.in_memory;
 		for (auto &column : node.GetColumns()) {
 			auto type = column.second;
 			Binder::CreateBinder(context)->BindLogicalType(type);

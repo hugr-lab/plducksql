@@ -11,7 +11,7 @@ mkdir -p "$tmp/test/sql"
 rewriter="$PWD/build/release/extension/plducksql/plducksql_test_rewriter.duckdb_extension"
 for file in test/sql/*.test; do
 	# these are about the plans themselves
-	case "$(basename "$file")" in plan_nodes.test | plan_inline.test) continue ;; esac
+	case "$(basename "$file")" in plan_*.test) continue ;; esac
 	awk -v rewriter="$rewriter" '{ print }
 	     /^require plducksql$/ || /^restart/ {
 	       print "\nstatement ok\nLOAD '"'"'" rewriter "'"'"';"
