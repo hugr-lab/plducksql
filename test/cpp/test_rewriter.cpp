@@ -151,6 +151,12 @@ static void TestErrors(Connection &con) {
 		              "INSERT INTO res SELECT count(*) FROM big; END $$",
 		          "4999950000 7 8 100000");
 	}
+	// a query that starts when another one has failed already. It depends on the moment: so many times
+	CheckSame(con,
+	          begin + "b := 0; FOR k IN FROM range(300) LOOP BEGIN c := SELECT count(*) FROM small; " +
+	              "a := SELECT error('fast')::INT; c := SELECT max(v) FROM small; EXCEPTION WHEN OTHERS THEN " +
+	              "IF SQLERRM LIKE '%fast%' THEN b := b + c; END IF; END; END LOOP; INSERT INTO res VALUES (b); END $$",
+	          "3000");
 	// more than one row, which the step finds and not DuckDB
 	CheckSame(con, begin + "a := SELECT i FROM big; " + good + "END $$", "NULL", "more than one row");
 	CheckSame(con,

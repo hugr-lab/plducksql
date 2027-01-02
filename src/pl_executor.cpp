@@ -1309,7 +1309,8 @@ void PlExecutor::RunLeavesTogether(const PlStep &step, const vector<idx_t> &leav
 		EndLeaf(step, leaf);
 	}
 	auto is_alone = running.empty() || (running.size() == 1 && current == step.leaves[running[0]]);
-	if (is_alone || !CanBeCaught(*error)) {
+	// a query that starts after another one has failed finds the transaction aborted: the error itself is still to come
+	if (is_alone || (!CanBeCaught(*error) && !PlConnection::IsAborted(*error))) {
 		error->Throw();
 	}
 	// one that fails stops the others, and which one that is depends on the moment. All that ran only read: one by one
