@@ -101,6 +101,8 @@ a dynamic statement is known only when it runs; it is a node too, and goes throu
   plan: an error stops a whole DuckDB executor, so what `TRY` guards needs its own; a plan has one transaction; an
   `EXIT` leaves the middle of a query; a recursive CTE, DuckDB's own loop, refuses writes. A loop that only reads may
   become DuckDB pipelines later.
+  [Spec 006](../006-plan-nodes/spec.md) changes how they are shown to DuckDB: as operators below one source, which
+  other extensions may rewrite. How they run stays.
 - The executor runs the nodes as flat code with jumps, so deep recursion does not use up the thread's stack.
 - **Vectorised**: the unit of work is DuckDB's `DataChunk`, a batch of up to 2048 calls. A variable is a column, a call
   is a row, and control flow splits and merges lists of rows. A query runs once for the batch where its meaning allows

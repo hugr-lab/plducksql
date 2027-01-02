@@ -9,6 +9,7 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/storage/buffer_manager.hpp"
 
 namespace plducksql {
 
@@ -91,6 +92,35 @@ struct PlOpenTransaction {
 struct PlResults {
 	vector<Value> values;
 	vector<unique_ptr<PlRows>> tables;
+};
+
+//! Takes a part of memory_limit for memory that DuckDB does not count itself
+class PlReservation {
+public:
+	explicit PlReservation(BufferManager &manager) : manager(manager) {
+	}
+	~PlReservation() {
+		manager.FreeReservedMemory(size);
+	}
+	PlReservation(const PlReservation &) = delete;
+	PlReservation &operator=(const PlReservation &) = delete;
+
+	//! Throws when there is not that much, the size is the old one then
+	void Resize(idx_t new_size) {
+		if (new_size > size) {
+			manager.ReserveMemory(new_size - size);
+		} else {
+			manager.FreeReservedMemory(size - new_size);
+		}
+		size = new_size;
+	}
+	idx_t GetSize() const {
+		return size;
+	}
+
+private:
+	BufferManager &manager;
+	idx_t size = 0;
 };
 
 //! Runs a program for up to a vector of rows at once: each row has variables and a place of its own, and the rows that
@@ -200,6 +230,10 @@ private:
 	void Assign(const PlStep &step);
 	//! Sets the variable of the taken rows
 	void Store(idx_t slot, Vector &value);
+	//! Copies the values of the taken rows to their places
+	void CopyTaken(Vector &value, Vector &variable) const;
+	//! Counts what the variable holds from now on towards memory_limit. Throws when that is too much
+	void CountMemory(idx_t slot, const Vector &variable);
 	//! The taken rows go on to the next step
 	void Advance();
 	//! Runs the query of the step for each of the taken rows
@@ -338,6 +372,9 @@ private:
 	bool has_ended = false;
 	DataChunk slice;
 	SelectionVector true_rows;
+	//! What the variables take, all and each. Empty until the first step: the parameters are set from outside
+	PlReservation reserved;
+	vector<idx_t> sizes;
 	//! Made when a procedure is called first
 	unique_ptr<PlCallStack> own_stack;
 	optional_ptr<PlCallStack> stack;

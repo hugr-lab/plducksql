@@ -27,6 +27,8 @@ Implement `PlPlatform` (`pl_platform.hpp`), one object for each statement of a u
 - **A `DO` that nobody checks runs with all rights.** The platform has to see every statement of a user, and to refuse
   the other statements of the language, `CREATE FUNCTION`, `CREATE PROCEDURE` and `DROP PROCEDURE`, if a user may not
   run them.
+- `EXPLAIN ANALYZE DO` runs the block. `CheckPlStatement` and `GetPlBlock` look below an `EXPLAIN`, so give them the
+  whole statement.
 - The names of variables are marked in what the platform gets. `GetVariableNames` tells one from a column and
   `GetTableVariable` a table variable from a table (`pl_marks.hpp`): a table variable needs no right.
 - The body of a stored procedure or function is not shown. The right to call it is decided at `CALL`, and in queries

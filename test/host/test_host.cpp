@@ -247,6 +247,8 @@ static void TestBlocks(Connection &admin, Connection &user) {
 	CheckEqual(
 	    ErrorOf(user, "DO $$ BEGIN INSERT INTO log SELECT 1; IF false THEN SELECT * FROM secret; END IF; END $$"),
 	    "Permission Error: no right to read \"secret\"", "a branch that is never taken");
+	CheckEqual(ErrorOf(user, "EXPLAIN ANALYZE DO $$ BEGIN SELECT * FROM secret; END $$"),
+	           "Permission Error: no right to read \"secret\"", "a block below an EXPLAIN");
 	CheckEqual(ValueOf(admin, "SELECT count(*) FROM log"), "0", "nothing ran before it");
 	CheckEqual(ErrorOf(user, "DO $$ DECLARE n INT; BEGIN n := 1 + (SELECT count(*) FROM secret); END $$"),
 	           "Permission Error: no right to read \"secret\"", "a query in an expression");
