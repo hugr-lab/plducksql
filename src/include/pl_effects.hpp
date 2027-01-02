@@ -12,4 +12,7 @@ namespace plducksql {
 //! more after an error. Goes by the names of what it calls, without binding it
 bool OnlyReads(ClientContext &context, SQLStatement &statement);
 
+//! A function in FROM may do anything, postgres_execute and checkpoint are ones. These only read
+bool IsReadingTableFunction(const Identifier &name);
+
 } // namespace plducksql

@@ -94,10 +94,24 @@ steer, and the work is DuckDB's:
 
 - An expression runs in DuckDB's `ExpressionExecutor`, for up to 2048 rows at once, and a query of a function runs once
   for all of them where its meaning allows. Both are so today and stay so.
-- **A body that is one expression or one query is put into the caller's plan**, as a macro is: `RETURN expression`, and
-  `RETURN QUERY query` of a table function. Assignments before it that are used once are put in their place. Then
-  filters, parallel scans and the remote rewriter reach into it. Not for a `VOLATILE` function, a handler, or a type
-  check that would get lost.
+- **A body that is one expression or one query is put into the caller's plan**, as a macro is. Then filters, the choice
+  of columns and parallel scans reach into it:
+  - `RETURN expression`, when the function is created, with the rules of
+    [spec 003](../003-functions-and-procedures/spec.md). Assignments before it go into its place when each value is read
+    exactly once, and not in a part that may be skipped, as that of a `CASE`: its error would be lost.
+  - `RETURN QUERY query` of a table function, when a call whose arguments are known is bound: `FROM f(1)`, `f($1)` and
+    a call in another such body. Assignments before it are computed at that moment. They hold no query and nothing that
+    another moment would change, as `now()` does.
+- **The names stay those of the author**: the search path, and the caller's temporary tables are not seen. Conflicts of
+  names are found as before.
+- **What would change an answer or an error is not put there**, and the call runs as before: a `VOLATILE` function; a
+  handler; a cast to a column of the result that may fail, as nobody may read that column; a function that asks for the
+  search path, as `current_schema()`; a function in `FROM` that is not known to only read files or count; a function
+  inside itself; a limit in `plducksql_threads`; an error while the query is bound, which comes again with its place.
+- A query that reads a remote database stays a call as well: it is sent whole, where a part of a plan would be a scan.
+- `FROM t, f(t.x)` stays a call too. It runs for 2048 rows at once, with one query for all of them where that is possible.
+- An error while the query runs no longer names the line of the body, as with a macro. Of two assignments that fail, the
+  error may be that of the second.
 - What cannot be put there stays a node, and each query in it is still a plan of DuckDB with all its operators.
 
 ### Memory
@@ -135,7 +149,7 @@ a volatile function, or when a handler around the loop catches an error: the row
 2. **Done.** The contract: what a node says of itself, the frame and steps of somebody else, for a `DO`; the limits of
    cores; a test extension with a rewriter and an operator. An operator that is not a step of a body is still an error.
 3. **Done.** Procedures, functions and the text of an `EXECUTE`.
-4. Bodies put into the caller's plan.
+4. **Done.** Bodies put into the caller's plan.
 5. The rewriter of `FOR`; `IN MEMORY`.
 
 ## Enforcement & security
@@ -144,6 +158,10 @@ a volatile function, or when a handler around the loop catches an error: the row
   that changes. A rewriter is code in the process, installed by an administrator, and is trusted as any optimizer is. It
   only gets statements that the platform has already rewritten.
 - The finished text of an `EXECUTE` is checked when it is reached, before its nodes are made.
+- A function in the caller's plan shows what is in it: its tables in `EXPLAIN`, and with a condition of the caller below
+  its own, how many hidden rows that meets in `EXPLAIN ANALYZE`. Where functions hide rows from their callers, a platform
+  sets `plducksql_inline = false` and keeps users from changing it. DuckDB itself leaves a condition that may fail above
+  a join, so no hidden value was found in an error.
 
 ## Testing
 
@@ -186,6 +204,17 @@ Step 2, Apple silicon:
 - With PostgreSQL attached, reads of it and of DuckDB give the same answers as one by one, rows that are not committed too.
 
 Step 3: without a rewriter the calls of functions and procedures and an `EXECUTE` take as long as before.
+
+Step 4, Apple silicon, a function over 20,000,000 rows against the version before and a macro:
+
+| | before | now | macro |
+| --- | --- | --- | --- |
+| `FROM f(5) WHERE i = ..` | 135 ms | 6 ms | 1 ms |
+| `FROM f(5) GROUP BY g` | 253 ms | 12 ms | 9 ms |
+| a function of two assignments and a `RETURN`, for each row | 112 ms | 6 ms | 5 ms |
+| a call that gives one row, from a loop | 305 µs | 225 µs | 110 µs |
+
+A call that cannot be put there takes 30 to 60 µs more than before: its body is read once more when it is bound.
 
 Not tried: a table with a trigger; a rewriter in a file of its own on Windows.
 

@@ -1,0 +1,125 @@
+# name: test/sql/plan_inline.test
+# description: spec 006, step 4 - which bodies become a part of the caller's plan
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE t AS SELECT i, i % 10 AS g, 's' || i AS s FROM range(5000) r(i);
+
+statement ok
+CREATE FUNCTION f(n BIGINT) RETURNS TABLE (a BIGINT, b VARCHAR) AS $$ BEGIN
+  RETURN QUERY SELECT i, s FROM t WHERE i >= n;
+END $$;
+
+# the filter of the caller is in the scan, the column that nobody reads is not
+query II
+EXPLAIN SELECT b FROM f(5) WHERE a = 77;
+----
+physical_plan	<REGEX>:.*Seq Scan.*Projections: s .*Filters: i = 77.*
+
+query II
+EXPLAIN SELECT b FROM f(5) WHERE a = 77;
+----
+physical_plan	<!REGEX>:.*(?i:plducksql).*
+
+statement ok
+CREATE FUNCTION steps(n BIGINT) RETURNS TABLE (a HUGEINT) AS $$
+DECLARE x BIGINT := n * 2;
+BEGIN
+  x := x + 1;
+  RETURN QUERY SELECT i FROM t WHERE i < x;
+  RETURN;
+END $$;
+
+# a call in a body, whose argument is a variable of it
+statement ok
+CREATE FUNCTION outer_f(n BIGINT) RETURNS TABLE (a BIGINT) AS $$ BEGIN
+  RETURN QUERY SELECT q.a + n FROM f(n) AS q WHERE q.a < n + 2;
+END $$;
+
+foreach call steps(3) outer_f(7) f(3+4) f(NULL)
+
+query II
+EXPLAIN FROM {call};
+----
+physical_plan	<!REGEX>:.*(?i:plducksql).*
+
+endloop
+
+statement ok
+CREATE FUNCTION price(net DECIMAL(9, 2), rate INT) RETURNS DECIMAL(9, 2) AS $$ DECLARE tax DECIMAL(9, 1); BEGIN
+  tax := net * rate / 100; RETURN net + tax;
+END $$;
+
+query II
+EXPLAIN SELECT price(i, 19) FROM t;
+----
+physical_plan	<!REGEX>:.*(?i:plducksql).*
+
+# --- these stay calls --------------------------------------------------------------------------------------
+
+statement ok
+CREATE FUNCTION is_volatile() RETURNS TABLE (a BIGINT) VOLATILE AS $$ BEGIN RETURN QUERY SELECT i FROM t; END $$;
+
+statement ok
+CREATE FUNCTION narrow() RETURNS TABLE (a TINYINT) AS $$ BEGIN RETURN QUERY SELECT i FROM t; END $$;
+
+statement ok
+CREATE FUNCTION handled() RETURNS TABLE (a BIGINT) AS $$ BEGIN
+  RETURN QUERY SELECT i FROM t; EXCEPTION WHEN OTHERS THEN RETURN;
+END $$;
+
+statement ok
+CREATE FUNCTION queries() RETURNS TABLE (a BIGINT) AS $$ DECLARE n BIGINT := (SELECT max(i) FROM t); BEGIN
+  RETURN QUERY SELECT i FROM t WHERE i = n;
+END $$;
+
+statement ok
+CREATE FUNCTION today() RETURNS TABLE (a DOUBLE) AS $$ DECLARE d DOUBLE := epoch(now()); BEGIN
+  RETURN QUERY SELECT d FROM t;
+END $$;
+
+statement ok
+CREATE FUNCTION names() RETURNS TABLE (a VARCHAR) AS $$ BEGIN RETURN QUERY SELECT current_schema() FROM t; END $$;
+
+statement ok
+CREATE FUNCTION two() RETURNS TABLE (a BIGINT) AS $$ BEGIN
+  RETURN QUERY SELECT i FROM t; RETURN QUERY SELECT i FROM t;
+END $$;
+
+foreach name is_volatile narrow handled queries today names two
+
+query II
+EXPLAIN FROM {name}();
+----
+physical_plan	<REGEX>:.*(?i:plducksql.rows).*
+
+endloop
+
+# the limit of threads is one for the queries of a body, and the settings keep bodies apart
+foreach setting plducksql_threads=1 plducksql_optimizer=false plducksql_inline=false
+
+statement ok
+SET {setting};
+
+query II
+EXPLAIN FROM f(1);
+----
+physical_plan	<REGEX>:.*(?i:plducksql.rows).*
+
+statement ok
+RESET plducksql_threads;
+
+statement ok
+RESET plducksql_optimizer;
+
+statement ok
+RESET plducksql_inline;
+
+endloop

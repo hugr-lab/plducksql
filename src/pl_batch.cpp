@@ -72,6 +72,8 @@ bool HasOneAnswer(LogicalOperator &plan) {
 	return result;
 }
 
+} // namespace
+
 bool ReadsRemote(ClientContext &context, const StatementProperties &properties) {
 	auto &manager = DatabaseManager::Get(context);
 	if (manager.GetRemoteCatalogCount() == 0) {
@@ -85,8 +87,6 @@ bool ReadsRemote(ClientContext &context, const StatementProperties &properties) 
 	}
 	return false;
 }
-
-} // namespace
 
 PlQueryLook LookAtQuery(ClientContext &context, unique_ptr<SQLStatement> query,
                         const identifier_map_t<BoundParameterData> &parameters) {

@@ -179,7 +179,8 @@ It is stored as a plain macro and never reaches the executor, when the macro mea
 
 A macro is read with the names of its caller, so a query in it would look for its tables on the caller's path, and a
 type or a function of the author might not be found. This is narrower than spec 001, which inlined any single `RETURN`.
-A function that returns a query gets its speed from the batch.
+A function that returns a query gets its speed from the batch. [Spec 006](../006-plan-nodes/spec.md) adds assignments
+before the `RETURN`, and functions of one `RETURN QUERY`.
 
 ### A procedure
 

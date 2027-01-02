@@ -3,6 +3,7 @@
 #include "pl_connection.hpp"
 #include "pl_executor.hpp"
 #include "pl_grammar.hpp"
+#include "pl_inline.hpp"
 #include "pl_operators.hpp"
 #include "pl_storage.hpp"
 
@@ -42,6 +43,8 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+
+#include <algorithm>
 
 namespace plducksql {
 
@@ -294,8 +297,8 @@ private:
 	reference_set_t<CatalogEntry> visited;
 };
 
-//! What a function of a single RETURN becomes. Nothing if that would change what a name in it means: a macro is
-//! looked at with the names of its caller
+//! What a function becomes that is a single RETURN, or has assignments before it that go into its expression. Nothing
+//! if that would change what a name in it means: a macro is looked at with the names of its caller
 class Inliner {
 public:
 	//! The definition has the types as they were written, the signature has them bound
@@ -304,11 +307,10 @@ public:
 	}
 
 	unique_ptr<ParsedExpression> Inline(const PlBlock &block) {
-		if (!block.variables.empty() || !block.handlers.empty() || block.statements.size() != 1 ||
-		    block.statements[0]->type != PlNodeType::EXIT) {
+		if (!block.handlers.empty() || block.statements.empty() || block.statements.back()->type != PlNodeType::EXIT) {
 			return nullptr;
 		}
-		auto &exit = block.statements[0]->Cast<PlExit>();
+		auto &exit = block.statements.back()->Cast<PlExit>();
 		if (!exit.value || !signature.returns || !IsBuiltIn(definition.returns)) {
 			return nullptr;
 		}
@@ -322,12 +324,81 @@ public:
 			}
 			has_default = has_default || definition.defaults[i];
 		}
+		if (!Assignments(block)) {
+			return nullptr;
+		}
 		auto result = exit.value->Copy();
 		Expression(result);
+		for (auto &variable : variables) {
+			// the error of a value that nobody reads would be lost
+			is_possible = is_possible && variable.IsDone();
+		}
 		return is_possible ? make_uniq<CastExpression>(*signature.returns, std::move(result)) : nullptr;
 	}
 
 private:
+	//! What stands for a variable at this point of the body
+	struct Variable {
+		Identifier name;
+		LogicalType type;
+		//! Not set: NULL
+		unique_ptr<ParsedExpression> value;
+		bool is_used = false;
+
+		bool IsDone() const {
+			return !value || is_used;
+		}
+	};
+
+	bool Assignments(const PlBlock &block) {
+		label = block.label;
+		for (auto &variable : block.variables) {
+			if (variable.is_table || variable.is_transaction || variable.IsRecord() || !IsBuiltIn(variable.type)) {
+				return false;
+			}
+			auto type = variable.type;
+			Binder::CreateBinder(context)->BindLogicalType(type);
+			auto value = variable.value ? variable.value->Copy() : nullptr;
+			if (value) {
+				Expression(value);
+			}
+			variables.push_back({variable.name, std::move(type), std::move(value)});
+		}
+		for (idx_t i = 0; i + 1 < block.statements.size() && is_possible; i++) {
+			if (block.statements[i]->type != PlNodeType::ASSIGN) {
+				return false;
+			}
+			auto &assign = block.statements[i]->Cast<PlAssign>();
+			if (!assign.expression || assign.targets.size() != 1) {
+				return false;
+			}
+			auto value = assign.expression->Copy();
+			Expression(value);
+			auto target = std::find_if(variables.begin(), variables.end(),
+			                           [&](const Variable &variable) { return variable.name == assign.targets[0]; });
+			if (target == variables.end() || !target->IsDone()) {
+				return false;
+			}
+			target->value = std::move(value);
+			target->is_used = false;
+		}
+		return is_possible;
+	}
+
+	//! A value goes to one place: two would compute it twice. Not to one that may be skipped, where its error would be
+	void Use(unique_ptr<ParsedExpression> &expression, Variable &variable) {
+		if (!variable.value) {
+			expression = make_uniq<CastExpression>(variable.type, ConstantExpression::FromValue(Value()));
+			return;
+		}
+		if (variable.is_used || optional_depth > 0) {
+			is_possible = false;
+			return;
+		}
+		variable.is_used = true;
+		expression = make_uniq<CastExpression>(variable.type, variable.value->Copy());
+	}
+
 	bool IsBuiltIn(const LogicalType &type) {
 		return !TypeVisitor::Contains(type, [&](const LogicalType &part) {
 			return part.id() == LogicalTypeId::UNBOUND ? !IsBuiltIn(*UnboundType::GetTypeExpression(part))
@@ -355,6 +426,17 @@ private:
 		switch (expression->GetExpressionClass()) {
 		case ExpressionClass::COLUMN_REF: {
 			auto &names = expression->Cast<ColumnRefExpression>().ColumnNames();
+			for (auto &variable : variables) {
+				if (names.size() > 1 && variable.name == names[0]) {
+					// a field goes before a label of the same name
+					is_possible = false;
+					return;
+				}
+				if ((names.size() == 1 && variable.name == names[0]) ||
+				    (names.size() == 2 && !label.empty() && label == names[0] && variable.name == names[1])) {
+					return Use(expression, variable);
+				}
+			}
 			auto labelled = names.size() > 1 && names[0] == signature.name;
 			auto &name = names[labelled ? 1 : 0];
 			for (auto &parameter : signature.parameters) {
@@ -394,11 +476,21 @@ private:
 		default:
 			break;
 		}
+		auto type = expression->GetExpressionClass();
+		// CASE, AND, OR, and among the operators COALESCE and TRY
+		auto is_optional =
+		    type == ExpressionClass::CASE || type == ExpressionClass::CONJUNCTION || type == ExpressionClass::OPERATOR;
+		optional_depth += is_optional ? 1 : 0;
 		ParsedExpressionIterator::EnumerateChildren(*expression,
 		                                            [&](unique_ptr<ParsedExpression> &child) { Expression(child); });
+		optional_depth -= is_optional ? 1 : 0;
 	}
 
 	ClientContext &context;
+	Identifier label;
+	vector<Variable> variables;
+	//! How many of the expressions around this place may leave out a part of theirs
+	idx_t optional_depth = 0;
 	const PlFunctionDefinition &definition;
 	const PlSignature &signature;
 	bool is_possible = true;
@@ -481,17 +573,6 @@ string PlFunctionDefinition::ToString() const {
 
 namespace {
 
-bool IsConstant(const Expression &expression) {
-	if (expression.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
-	    expression.Cast<BoundFunctionExpression>().Function().GetStability() != FunctionStability::CONSISTENT) {
-		return false;
-	}
-	bool result = true;
-	ExpressionIterator::EnumerateChildren(expression,
-	                                      [&](const Expression &child) { result = result && IsConstant(child); });
-	return result;
-}
-
 //! DuckDB computes a default once, when the macro is created: one that changes would stand still
 void CheckDefault(ClientContext &context, const ParsedExpression &value, const PlParameter &parameter) {
 	auto name = parameter.name.GetIdentifierName();
@@ -500,7 +581,7 @@ void CheckDefault(ClientContext &context, const ParsedExpression &value, const P
 	}
 	StatementProperties properties;
 	auto bound = BindPlExpression(context, value.Copy(), parameter.GetTargetType(), {}, {}, properties);
-	if (!bound->IsFoldable() || !IsConstant(*bound)) {
+	if (!bound->IsFoldable() || !IsConsistent(*bound)) {
 		throw BinderException("the default of \"%s\" is a constant: use NULL and compute the value in the body", name);
 	}
 	ExpressionExecutor::EvaluateScalar(context, *bound);
@@ -631,7 +712,8 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 		macro = MakeTableMacro(CallName(stability, true), definition, header);
 	} else {
 		auto scalar_macro = make_uniq<ScalarMacroFunction>();
-		if (stability != FunctionStability::VOLATILE) {
+		// the body may be volatile though its author says it is not: its value is the same for equal arguments then
+		if (stability != FunctionStability::VOLATILE && check.stability != FunctionStability::VOLATILE) {
 			scalar_macro->expression = Inliner(home_context, definition, signature).Inline(*block);
 		}
 		if (scalar_macro->expression) {

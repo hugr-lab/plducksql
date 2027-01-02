@@ -322,7 +322,8 @@ static void TestRoutines(Connection &con) {
 	           "rows of a step");
 	CheckEqual(ValueOf(con, "SELECT list(guarded(x) ORDER BY x) FROM args WHERE x < 6"), "[-1, 1, 1, 1, 1, -1]",
 	           "rows of a step with a handler");
-	Do(con, "RESET threads");
+	// as TestRewriter has set it: RESET gives as many as there are cores
+	Do(con, "SET threads = 8");
 	// an error of the step itself, in a function
 	Do(con, "SET rewriter = 'wrong'");
 	auto error = ErrorOf(con, plus);

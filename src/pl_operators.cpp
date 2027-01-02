@@ -1,6 +1,7 @@
 #include "pl_operators.hpp"
 
 #include "pl_executor.hpp"
+#include "pl_inline.hpp"
 #include "pl_marks.hpp"
 #include "pl_threads.hpp"
 
@@ -296,12 +297,6 @@ PhysicalOperator &LogicalPlRoot::CreatePlan(ClientContext &context, PhysicalPlan
 	return result;
 }
 
-static bool HasNodes(ClientContext &context) {
-	Value setting;
-	return !context.TryGetCurrentSetting(Identifier(PL_OPTIMIZER_SETTING), setting) || setting.IsNull() ||
-	       BooleanValue::Get(setting);
-}
-
 //! Whether anybody but this extension looks at plans
 static bool HasRewriters(ClientContext &context) {
 	if (!Settings::Get<EnableOptimizerSetting>(context) ||
@@ -335,7 +330,7 @@ static void Rewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOp
 
 unique_ptr<PlProgram> CompilePlBody(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
                                     const PlSignature &signature) {
-	if (!HasNodes(context) || !HasRewriters(context)) {
+	if (!IsPlSettingOn(context, PL_OPTIMIZER_SETTING) || !HasRewriters(context)) {
 		// the same program, without the way over the nodes
 		return CompilePlBlock(context, std::move(block), body, signature);
 	}
@@ -366,7 +361,7 @@ unique_ptr<PlProgram> CompilePlBody(ClientContext &context, unique_ptr<PlBlock> 
 ParserExtensionPlanResult PlanPlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body) {
 	auto info = make_shared_ptr<DoInfo>();
 	ParserExtensionPlanResult result;
-	if (!HasNodes(context)) {
+	if (!IsPlSettingOn(context, PL_OPTIMIZER_SETTING)) {
 		info->program = CompilePlBlock(context, std::move(block), body);
 		result.modified_databases = info->program->properties.modified_databases;
 	} else {

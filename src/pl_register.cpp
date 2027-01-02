@@ -3,6 +3,7 @@
 #include "pl_executor.hpp"
 #include "pl_function.hpp"
 #include "pl_grammar.hpp"
+#include "pl_inline.hpp"
 #include "pl_operators.hpp"
 #include "pl_plan_function.hpp"
 #include "pl_procedure.hpp"
@@ -60,6 +61,7 @@ void RegisterPlducksql(ExtensionLoader &loader, const string &version) {
 	RegisterPlFunctions(loader);
 	RegisterPlProcedures(loader);
 	RegisterPlTableFunctions(loader);
+	RegisterPlInline(loader);
 	RegisterPlOperators(loader);
 	RegisterPlThreads(loader);
 	RegisterPlGrammar(loader);
