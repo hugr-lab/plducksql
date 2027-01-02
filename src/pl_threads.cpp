@@ -8,6 +8,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
@@ -132,6 +133,37 @@ bool CallsNoParallel(const Expression &expression) {
 	return result;
 }
 
+//! DuckDB tries a condition of a scan on the statistics of a column first, and holds their lock meanwhile. A body that
+//! reads the same column would wait for its own thread. A volatile function is only called for the rows
+void CallForRowsOnly(Expression &expression) {
+	if (IsPlCall(expression)) {
+		expression.Cast<BoundFunctionExpression>().FunctionMutable().SetStability(FunctionStability::VOLATILE);
+	}
+	ExpressionIterator::EnumerateChildren(expression, [](Expression &child) { CallForRowsOnly(child); });
+}
+
+void CallForRowsOnly(TableFilter &filter) {
+	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
+		CallForRowsOnly(*filter.Cast<ExpressionFilter>().expr);
+	}
+}
+
+//! After the optimizers of DuckDB, which have put the conditions there
+void CallForRowsOnly(LogicalOperator &op) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &filters = op.Cast<LogicalGet>().table_filters;
+		for (auto &entry : filters) {
+			CallForRowsOnly(entry.Filter());
+		}
+		for (auto &filter : filters.GetMultiColumnFilters()) {
+			CallForRowsOnly(*filter);
+		}
+	}
+	for (auto &child : op.children) {
+		CallForRowsOnly(*child);
+	}
+}
+
 bool CallsNoParallel(const TableFilter &filter) {
 	return filter.filter_type == TableFilterType::EXPRESSION_FILTER &&
 	       CallsNoParallel(*filter.Cast<ExpressionFilter>().expr);
@@ -157,7 +189,8 @@ bool CallsNoParallel(LogicalOperator &op) {
 	return result;
 }
 
-void LimitQuery(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+void PreparePlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	CallForRowsOnly(*plan);
 	auto limit = input.context.registered_state->Get<ThreadLimit>(PL_THREADS_SETTING);
 	if (CallsNoParallel(*plan)) {
 		// the other threads would only wait for their turn
@@ -208,13 +241,13 @@ void SharePlTurns(ClientContext &caller, ClientContext &context) {
 }
 
 bool IsPlThreads(const OptimizerExtension &extension) {
-	return extension.optimize_function == LimitQuery;
+	return extension.optimize_function == PreparePlan;
 }
 
 void RegisterPlThreads(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	OptimizerExtension extension;
-	extension.optimize_function = LimitQuery;
+	extension.optimize_function = PreparePlan;
 	OptimizerExtension::Register(config, std::move(extension));
 	config.AddExtensionOption(Identifier(PL_THREADS_SETTING),
 	                          "How many threads one query of a plducksql body may take, 0: no limit",

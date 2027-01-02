@@ -46,7 +46,9 @@ bool IsRepeatableCall(const Identifier &function);
 //! The scalar function that gives a list of rows for each call, by the name of the table function
 const char *GetListFunction(const Identifier &table_function);
 
-//! Whether it calls a function with NO_PARALLEL
+//! Whether it runs the body of a function
+bool IsPlCall(const Expression &expression);
+//! .. of one with NO_PARALLEL
 bool IsNoParallelCall(const Expression &expression);
 
 //! Throws when functions that call each other are about to use up the stack of the thread

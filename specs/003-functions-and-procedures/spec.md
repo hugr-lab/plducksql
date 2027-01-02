@@ -302,6 +302,8 @@ Measured, one thread, the same machine: 5 million calls with two arguments take 
 - An error in a function does not abort the transaction by itself, as the function wrote nothing: `TRY(f(x))` works, and
   the statement that failed decides, as with DuckDB's own functions.
 - `nextval` is a write. It is refused by `CREATE` in an expression, and by the call in a query.
+- In the condition of a scan a function is called for the rows only. DuckDB would also try it on the statistics of a
+  column, under their lock, and a body that reads the same column would wait for its own thread for ever.
 - Volatility that is not given follows from the body: a volatile function makes it `VOLATILE`, a query `STABLE`.
 
 ### Steps

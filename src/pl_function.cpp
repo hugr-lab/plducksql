@@ -771,14 +771,20 @@ const char *GetListFunction(const Identifier &table_function) {
 	                                                       : PL_CALL_VOLATILE;
 }
 
-bool IsNoParallelCall(const Expression &expression) {
+bool IsPlCall(const Expression &expression) {
 	if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
-	auto &call = expression.Cast<BoundFunctionExpression>();
-	auto &name = call.Function().GetName();
-	return (IsRepeatableCall(name) || name == Identifier(PL_CALL_VOLATILE)) && call.BindInfo() &&
-	       call.BindInfo()->Cast<CallData>().header.no_parallel;
+	auto &name = expression.Cast<BoundFunctionExpression>().Function().GetName();
+	return IsRepeatableCall(name) || name == Identifier(PL_CALL_VOLATILE);
+}
+
+bool IsNoParallelCall(const Expression &expression) {
+	if (!IsPlCall(expression)) {
+		return false;
+	}
+	auto &info = expression.Cast<BoundFunctionExpression>().BindInfo();
+	return info && info->Cast<CallData>().header.no_parallel;
 }
 
 void CheckPlDepth(ClientContext &context, const char *kind, const string &name) {
