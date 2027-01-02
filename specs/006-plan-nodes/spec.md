@@ -1,6 +1,6 @@
 # Spec 006: the steps of a body as nodes of DuckDB's plan
 
-- **Status**: draft
+- **Status**: accepted
 - **Date**: 2027-01-02
 - **Author**: Vladimir Gribanov
 
@@ -17,6 +17,9 @@ into one query, or run steps at the same time.
 - A loop that inserts a row per turn costs a query per turn: 121 ms for 1000 rows, where the same as one
   `INSERT .. SELECT` takes 0.4 ms. Two independent reads that keep one thread busy each take 63 ms one after the other
   and 32 ms together (Apple silicon, measured with a prototype).
+- A function whose body is one query or one expression is still a closed step for the query that calls it: no filter gets
+  into it, and DuckDB cannot plan the two as one.
+- The variables of a body are not counted towards `memory_limit`, and nothing says how many cores a body may take.
 - The queries of a body do go through all of DuckDB today, also through the optimizers of others and the rewriter that
   sends a query to an attached remote database. That has to stay so, and no test holds it.
 
@@ -66,6 +69,37 @@ Their bodies become the same nodes and go through the same rewriters when they a
 calls is the result. A function runs for a batch of rows at once: a step of somebody else says whether it can, and
 otherwise its function runs a row at a time.
 
+### As much as possible in DuckDB's own operators
+
+DuckDB's operators and functions are vectorised, parallel and keep to its limits. So the nodes of this extension only
+steer, and the work is DuckDB's:
+
+- An expression runs in DuckDB's `ExpressionExecutor`, for up to 2048 rows at once, and a query of a function runs once
+  for all of them where its meaning allows. Both are so today and stay so.
+- **A body that is one expression or one query is put into the caller's plan**, as a macro is: `RETURN expression`, and
+  `RETURN QUERY query` of a table function. Assignments before it that are used once are put in their place. Then
+  filters, parallel scans and the remote rewriter reach into it. Not for a `VOLATILE` function, a handler, or a type
+  check that would get lost.
+- What cannot be put there stays a node, and each query in it is still a plan of DuckDB with all its operators.
+
+### Memory
+
+- All that a body keeps is counted towards `memory_limit`: table variables, rows read ahead, rows of the result, and
+  from step 1 on also the variables. The queries of a body have the `operator_memory_limit` of the caller.
+- What has rows spills to disk: table variables, rows read ahead and rows of the result, as today. A single value does
+  not: DuckDB needs it whole. One that does not fit is an out of memory error, and rows belong in a table variable.
+- `t TABLE (..) IN MEMORY` keeps a table variable from being spilled, for one that is small and read in each turn of a
+  loop. It is counted all the same, and an error when it does not fit.
+
+### Cores
+
+- All queries of a body share the threads of DuckDB, `threads` in number. Steps at the same time never add threads.
+- `SET plducksql_parallel_steps = n` is how many steps of one call may run at the same time. The default is 1: a
+  rewriter may then mark steps, and they run one by one.
+- DuckDB has no limit of threads for one query. Step 2 tries to add one for the queries of a body, `plducksql_threads`,
+  by an operator in their plans that allows no more than so many threads, which DuckDB's pipelines respect. If that
+  costs more than it gives, the setting is left out and this spec says so.
+
 ### The first rewriter
 
 It comes with this extension and uses nothing but the contract: a `FOR` over a query whose body is one
@@ -74,10 +108,12 @@ a volatile function, or when a handler around the loop catches an error: the row
 
 ### Steps
 
-1. Nodes for `DO`, logical and physical, over the executor of today; `EXPLAIN`; a test for a remote database.
-2. The frame and steps of somebody else; a test extension with a rewriter and an operator of its own.
+1. Nodes for `DO`, logical and physical, over the executor of today; `EXPLAIN`; variables counted towards
+   `memory_limit`; a test for a remote database.
+2. The frame and steps of somebody else, and the limits of cores; a test extension with a rewriter and an operator.
 3. Procedures and functions.
-4. The rewriter of `FOR`.
+4. Bodies put into the caller's plan.
+5. The rewriter of `FOR`; `IN MEMORY`.
 
 ## Enforcement & security
 
@@ -92,6 +128,11 @@ a volatile function, or when a handler around the loop catches an error: the row
 - An extension in the tests, a file of its own, that folds a loop and runs two reads at the same time; in a transaction
   with uncommitted rows, a temporary table and an attached database, and with errors in both.
 - A toy remote database that records what it is sent: a query of a body, with variables and in a loop, arrives whole.
+- Memory: variables, table variables and results larger than `memory_limit`, with and without `IN MEMORY`; the limit is
+  kept, files are written where it is said above, and nothing is left after an error.
+- Cores: the number of threads that are busy under each setting.
+- A function put into the caller's plan and the same one kept as a node: the same answers and errors, and the speed of
+  a macro.
 - Speed: a `DO` of one statement and one of 50 `IF`, against the version before.
 - AddressSanitizer and ThreadSanitizer.
 
@@ -117,5 +158,9 @@ Not tried: a remote database behind the nodes, functions and procedures, a rewri
 
 ## Follow-ups
 
-Rewriters for independent reads and for more kinds of loops; `FOR` turns at the same time. Several row sets and
-messages are spec 007.
+- Several row sets and messages: spec 007.
+- **Aggregate functions and casts written in the language**, each with a spec of its own. An aggregate has to be
+  vectorised to be of use, and the nodes are made with that in mind: its state is a row of variables for each group, so
+  one step works on the states of many groups at once, and a body made of DuckDB's own aggregates is put into the plan
+  as those. Its states count towards the limits and spill as the rest does.
+- Rewriters for independent reads and for more kinds of loops; `FOR` turns at the same time.
