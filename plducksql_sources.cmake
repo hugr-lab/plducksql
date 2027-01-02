@@ -8,6 +8,7 @@ set(PLDUCKSQL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_effects.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_error.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_executor.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/pl_fold.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_function.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_grammar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_inline.cpp

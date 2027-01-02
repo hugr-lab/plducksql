@@ -144,7 +144,8 @@ A table that lives in the call and not in the database: a work list, the rows fo
   each call its own. One marked `SHARED` belongs to the outermost call, and all calls of the same function or procedure
   below it see it; two outermost calls never share.
 - **How it is kept**: DuckDB's `ColumnDataCollection`, one for the variable in all calls of the batch, with the number
-  of the call as a hidden column. It counts towards `memory_limit` and spills to disk.
+  of the call as a hidden column. It counts towards `memory_limit` and spills to disk. One that is
+  declared `IN MEMORY` does not ([spec 006](../006-plan-nodes/spec.md)).
 - **It is read on a batch.** In the query of a step `t` becomes the rows of the collection with the number of the call
   at hand, so one query serves all calls. `INSERT INTO t` adds the rows of all calls at once in the same way.
 - **Names**: a table variable and a table of the database that answer to the same bare name are an error in a query, as

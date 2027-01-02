@@ -388,13 +388,14 @@ private:
 		return result;
 	}
 
-	// PlTableVariable <- ColId PlColumns ';'
+	// PlTableVariable <- ColId PlColumns PlInMemory? ';'
 	PlVariable TableVariable(ParseResult &parse_result) {
 		auto &list = parse_result.Cast<ListParseResult>();
 		PlVariable result;
 		result.name = Name(list.GetChild(0));
 		result.location = parse_result.GetLocation();
 		result.is_table = true;
+		result.in_memory = list.Child<OptionalParseResult>(2).HasResult();
 		result.type = LogicalType::STRUCT(ReadColumns(transformer, list.GetChild(1)));
 		return result;
 	}
@@ -1083,7 +1084,8 @@ constexpr const char *BODY_RULES[] = {
     "PlTransactionVariable <- ColId 'TRANSACTION' PlOn? ';'",
     "PlOn <- 'ON' ColId",
     "PlSharedVariable <- 'SHARED' PlTableVariable",
-    "PlTableVariable <- ColId PlColumns ';'",
+    "PlTableVariable <- ColId PlColumns PlInMemory? ';'",
+    "PlInMemory <- 'IN' 'MEMORY'",
     "PlColumns <- 'TABLE' Parens(List(PlVariableColumn))",
     "PlVariableColumn <- ColId Type",
     "PlValueVariable <- ColId PlType PlValue? ';'",

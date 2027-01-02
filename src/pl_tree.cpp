@@ -108,6 +108,7 @@ unique_ptr<PlBlock> PlBlock::CopyBlock() const {
 		copy.type = variable.type;
 		copy.is_table = variable.is_table;
 		copy.is_shared = variable.is_shared;
+		copy.in_memory = variable.in_memory;
 		copy.is_transaction = variable.is_transaction;
 		copy.database = variable.database;
 		copy.value = CopyOf(variable.value);

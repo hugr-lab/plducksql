@@ -1,6 +1,7 @@
 #include "pl_operators.hpp"
 
 #include "pl_executor.hpp"
+#include "pl_fold.hpp"
 #include "pl_inline.hpp"
 #include "pl_marks.hpp"
 #include "pl_threads.hpp"
@@ -297,14 +298,14 @@ PhysicalOperator &LogicalPlRoot::CreatePlan(ClientContext &context, PhysicalPlan
 	return result;
 }
 
-//! Whether anybody but this extension looks at plans
-static bool HasRewriters(ClientContext &context) {
+//! Whether anybody looks at plans who may have something to do in this one
+static bool HasRewriters(ClientContext &context, PlBlock &block) {
 	if (!Settings::Get<EnableOptimizerSetting>(context) ||
 	    Optimizer::OptimizerDisabled(context, OptimizerType::EXTENSION)) {
 		return false;
 	}
 	for (auto &extension : OptimizerExtension::Iterate(context)) {
-		if (!IsPlThreads(extension)) {
+		if (IsPlFold(extension) ? HasInsertLoop(block) : !IsPlThreads(extension)) {
 			return true;
 		}
 	}
@@ -330,7 +331,7 @@ static void Rewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOp
 
 unique_ptr<PlProgram> CompilePlBody(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
                                     const PlSignature &signature) {
-	if (!IsPlSettingOn(context, PL_OPTIMIZER_SETTING) || !HasRewriters(context)) {
+	if (!IsPlSettingOn(context, PL_OPTIMIZER_SETTING) || !HasRewriters(context, *block)) {
 		// the same program, without the way over the nodes
 		return CompilePlBlock(context, std::move(block), body, signature);
 	}

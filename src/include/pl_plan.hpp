@@ -56,6 +56,7 @@ struct PlPlanNode {
 	idx_t retries = 0;
 	//! TABLE
 	bool is_shared = false;
+	bool in_memory = false;
 	//! ASSIGN of a declaration: the type of the variable, see PlVariable::RECORD. TABLE: a STRUCT of the columns
 	optional<LogicalType> declared_type;
 	//! BLOCK in an IF: the last branch, without a condition

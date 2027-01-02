@@ -19,7 +19,7 @@ constexpr const char *PL_OPTIMIZER_SETTING = "plducksql_optimizer";
 
 //! What GetExtensionName gives for the nodes below. The number is the version of this header: it grows with each change
 //! of it. A rewriter that was built with another one does not find its nodes and so leaves the plan alone
-constexpr const char *PL_EXTENSION_NAME = "plducksql/2";
+constexpr const char *PL_EXTENSION_NAME = "plducksql/3";
 
 enum class PlNodeKind : uint8_t {
 	//! The DO, procedure or function

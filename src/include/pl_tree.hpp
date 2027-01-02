@@ -80,6 +80,8 @@ struct PlVariable {
 	bool is_table = false;
 	//! SHARED: one table for the outermost call of a procedure and all its own calls below
 	bool is_shared = false;
+	//! IN MEMORY: a table that is never written to disk
+	bool in_memory = false;
 	//! t TRANSACTION [ON database]: neither a type nor a value
 	bool is_transaction = false;
 	//! The only one it may write to, may be empty

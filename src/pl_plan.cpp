@@ -59,6 +59,7 @@ unique_ptr<PlPlanNode> BuildBlock(PlBlock &block) {
 			table->targets.push_back(variable.name);
 			table->declared_type = variable.type;
 			table->is_shared = variable.is_shared;
+			table->in_memory = variable.in_memory;
 			result->children.push_back(std::move(table));
 			continue;
 		}
@@ -339,7 +340,7 @@ string PlPlanNode::ToString() const {
 		                        [](const pair<Identifier, LogicalType> &column) {
 			                        return Quoted(column.first) + " " + column.second.ToString();
 		                        }) +
-		       ")";
+		       ")" + (in_memory ? " IN MEMORY" : "");
 	}
 	case PlPlanType::TRANSACTION:
 	case PlPlanType::BEGIN:

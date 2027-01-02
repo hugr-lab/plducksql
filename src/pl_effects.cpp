@@ -148,7 +148,9 @@ private:
 			is_known = false;
 			return;
 		}
-		if (Find(CatalogType::TABLE_MACRO_ENTRY, name)) {
+		auto in_from = Find(CatalogType::TABLE_MACRO_ENTRY, name);
+		if (in_from && (in_from->type == CatalogType::TABLE_MACRO_ENTRY || !IsReadingTableFunction(name.Name()))) {
+			// the catalog gives table functions here too, as range
 			return Unknown();
 		}
 		if (name.Name() == Identifier("error")) {

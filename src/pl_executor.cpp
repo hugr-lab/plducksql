@@ -42,9 +42,39 @@ static vector<LogicalType> WithNumber(const vector<LogicalType> &columns) {
 	return result;
 }
 
-PlRows::PlRows(ClientContext &context, const vector<LogicalType> &columns)
-    : buffer_manager(BufferManager::GetBufferManager(context)),
-      rows(make_shared_ptr<ColumnDataCollection>(buffer_manager, WithNumber(columns))) {
+PlRows::PlRows(ClientContext &context, const vector<LogicalType> &columns, bool in_memory)
+    : context(context), buffer_manager(BufferManager::GetBufferManager(context)),
+      memory(in_memory ? TemporaryMemoryManager::Get(context).Register(context) : nullptr),
+      rows(MakeRows(WithNumber(columns))) {
+	if (memory) {
+		memory->SetZero();
+	}
+}
+
+void PlRows::Reserve(idx_t size) {
+	if (!memory || size <= memory->GetRemainingSize()) {
+		return;
+	}
+	auto before = memory->GetRemainingSize();
+	memory->SetRemainingSizeAndUpdateReservation(context, size);
+	// without a directory for files the manager gives all that is asked for, and always a minimum
+	auto given = MinValue(memory->GetReservation(), buffer_manager.GetOperatorMemoryLimit());
+	if (given < size) {
+		// it has asked for nothing then: the next time is checked again
+		memory->SetRemainingSize(before);
+		memory->UpdateReservation(context);
+		throw OutOfMemoryException("a table variable IN MEMORY needs %s, and may have %s. See memory_limit and "
+		                           "operator_memory_limit, or leave out IN MEMORY",
+		                           StringUtil::BytesToHumanReadableString(size),
+		                           StringUtil::BytesToHumanReadableString(given));
+	}
+}
+
+shared_ptr<ColumnDataCollection> PlRows::MakeRows(vector<LogicalType> types) const {
+	if (memory) {
+		return make_shared_ptr<ColumnDataCollection>(buffer_manager.GetBufferAllocator(), std::move(types));
+	}
+	return make_shared_ptr<ColumnDataCollection>(buffer_manager, std::move(types));
 }
 
 void PlRows::Append(ClientContext &context, Vector &numbers, vector<Vector> &values, idx_t count) {
@@ -63,12 +93,15 @@ void PlRows::Append(ClientContext &context, Vector &numbers, vector<Vector> &val
 	}
 	chunk.SetChildCardinality(count);
 	rows->Append(chunk);
+	Reserve(rows->AllocationSize());
 }
 
 void PlRows::Append(PlRows &other) {
-	if (other.Count() > idx_t(10) * STANDARD_VECTOR_SIZE) {
+	if (!memory && !other.memory && other.Count() > idx_t(10) * STANDARD_VECTOR_SIZE) {
 		return rows->Combine(*other.rows);
 	}
+	// before the first row: after an error the table is as it was
+	Reserve(rows->AllocationSize() + other.rows->SizeInBytes());
 	// a loop would leave as many small pieces of memory as it has turns
 	for (auto &chunk : other.rows->Chunks()) {
 		rows->Append(chunk);
@@ -76,6 +109,7 @@ void PlRows::Append(PlRows &other) {
 }
 
 void PlRows::AppendCopy(const PlRows &other) {
+	Reserve(rows->AllocationSize() + other.rows->SizeInBytes());
 	for (auto &chunk : other.rows->Chunks()) {
 		rows->Append(chunk);
 	}
@@ -97,7 +131,10 @@ void PlRows::Clear() {
 	is_scanning = false;
 	scan = ColumnDataScanState();
 	// one made from the old rows would share their memory and keep it
-	rows = make_shared_ptr<ColumnDataCollection>(buffer_manager, rows->Types());
+	rows = MakeRows(rows->Types());
+	if (memory) {
+		memory->SetZero();
+	}
 }
 
 void PlRows::Remove(const SelectionVector &calls, idx_t count) {
@@ -213,7 +250,8 @@ PlExecutor::PlExecutor(PlHome &home, const PlProgram &program, idx_t count, opti
 	}
 	for (idx_t i = 0; i < program.tables.size(); i++) {
 		auto &table = program.tables[i];
-		tables.push_back(table.is_shared ? GetSharedTable(i) : make_shared_ptr<PlRows>(context, table.types));
+		tables.push_back(table.is_shared ? GetSharedTable(i)
+		                                 : make_shared_ptr<PlRows>(context, table.types, table.in_memory));
 	}
 }
 
@@ -228,7 +266,8 @@ shared_ptr<PlRows> PlExecutor::GetSharedTable(idx_t index) {
 			}
 		}
 	}
-	return make_shared_ptr<PlRows>(context, program.tables[index].types);
+	auto &table = program.tables[index];
+	return make_shared_ptr<PlRows>(context, table.types, table.in_memory);
 }
 
 void PlExecutor::Run() {
@@ -1438,6 +1477,8 @@ void PlExecutor::AddFound(const PlStep &step, PlRows &found) {
 	auto &table = *tables[step.table.GetIndex()];
 	FinishStreams(table);
 	if (step.replaces) {
+		// the old rows stay when the new ones do not fit
+		table.Reserve(found.GetCollection()->SizeInBytes());
 		table.Remove(rows, row_count);
 	}
 	table.Append(found);

@@ -10,6 +10,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/temporary_memory_manager.hpp"
 
 namespace plducksql {
 
@@ -43,7 +44,9 @@ public:
 //! What RETURN NEXT and RETURN QUERY gave, or a table variable: the number of the call, then the columns
 class PlRows {
 public:
-	PlRows(ClientContext &context, const vector<LogicalType> &columns);
+	//! In memory: no file is written. It reserves its memory as a join or a sort does, within the operator_memory_limit
+	//! of the connection, and gets an error when it is not given enough
+	PlRows(ClientContext &context, const vector<LogicalType> &columns, bool in_memory = false);
 
 	//! The values are cast to the columns. The numbers are BIGINT, as many as there are rows
 	void Append(ClientContext &context, Vector &numbers, vector<Vector> &values, idx_t count);
@@ -52,6 +55,8 @@ public:
 	void AppendCopy(const PlRows &other);
 	//! The next rows without the numbers, copied: they do not need this object. No rows at the end
 	void Scan(DataChunk &result);
+	//! In memory: an error when it may not have this much. Nothing for others
+	void Reserve(idx_t size);
 	//! Drops the rows. Who reads them at this moment keeps them
 	void Clear();
 	//! .. those of some calls
@@ -66,7 +71,12 @@ public:
 	void GetLists(Vector &result, idx_t call_count) const;
 
 private:
+	shared_ptr<ColumnDataCollection> MakeRows(vector<LogicalType> types) const;
+
+	ClientContext &context;
 	BufferManager &buffer_manager;
+	//! Only in memory. Others that reserve see it, and go to disk earlier
+	unique_ptr<TemporaryMemoryState> memory;
 	shared_ptr<ColumnDataCollection> rows;
 	ColumnDataScanState scan;
 	bool is_scanning = false;
