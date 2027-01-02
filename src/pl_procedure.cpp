@@ -275,10 +275,12 @@ struct ListState : public GlobalTableFunctionState {
 
 unique_ptr<FunctionData> BindList(ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
                                   vector<Identifier> &names) {
-	names = {Identifier("database_name"), Identifier("schema_name"), Identifier("name"),       Identifier("kind"),
-	         Identifier("parameters"),    Identifier("returns"),     Identifier("volatility"), Identifier("source")};
+	names = {Identifier("database_name"), Identifier("schema_name"), Identifier("name"),
+	         Identifier("kind"),          Identifier("parameters"),  Identifier("returns"),
+	         Identifier("volatility"),    Identifier("source"),      Identifier("properties")};
 	return_types = vector<LogicalType>(names.size(), LogicalType::VARCHAR);
 	return_types[4] = LogicalType::LIST(ParameterType());
+	return_types[8] = LogicalType::LIST(LogicalType::VARCHAR);
 	return nullptr;
 }
 
@@ -293,6 +295,10 @@ vector<Value> ListRow(const CatalogEntry &entry, const PlStoredObject &object) {
 		    Value::STRUCT(ParameterType(), {Value(header.parameters[i]), Value(header.types[i]), Value(header.modes[i]),
 		                                    has_default ? Value(value->ToString()) : Value()}));
 	}
+	vector<Value> properties;
+	for (auto &property : header.GetProperties()) {
+		properties.emplace_back(property);
+	}
 	auto text = [](const string &value) {
 		return value.empty() ? Value() : Value(value);
 	};
@@ -303,7 +309,8 @@ vector<Value> ListRow(const CatalogEntry &entry, const PlStoredObject &object) {
 	        Value::LIST(ParameterType(), std::move(parameters)),
 	        text(header.ReturnsToString()),
 	        text(object.volatility),
-	        Value(object.body)};
+	        Value(object.body),
+	        Value::LIST(LogicalType::VARCHAR, std::move(properties))};
 }
 
 unique_ptr<GlobalTableFunctionState> InitList(ClientContext &context, TableFunctionInitInput &) {

@@ -60,6 +60,11 @@ Two settings of a connection, or with `SET GLOBAL` of all, keep a body from taki
 - `plducksql_parallel_steps`: how many steps of a block may run at the same time, 1 by default. Only an optimizer of
   another extension puts steps together; this extension has none that does.
 
+A body that reaches something which takes one caller at a time says so, in a function or a procedure:
+`CREATE FUNCTION f(x INT) RETURNS INT WITH (NO_PARALLEL) AS $$ .. $$`. A query then never calls it from two threads at
+once, and no step of it runs beside another. The whole query that calls such a function gets one thread for each of its
+pipelines, so it is slower too.
+
 ## Build and test
 
 ```sh

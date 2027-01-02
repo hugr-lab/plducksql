@@ -197,6 +197,8 @@ struct PlProgram {
 	bool is_function = false;
 	//! Each call runs alone: it has an EXECUTE, or a step of another extension that takes one row
 	bool is_row_by_row = false;
+	//! NO_PARALLEL: no step runs at the same time as another one
+	bool no_parallel = false;
 	//! Where the value of a function or the return code of a procedure is at the end
 	idx_t result_slot = 0;
 	//! RETURNS TABLE: the types of the columns

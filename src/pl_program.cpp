@@ -148,6 +148,7 @@ public:
 				program.columns.push_back(column.second);
 			}
 		}
+		program.no_parallel = signature.no_parallel;
 		if (signature.is_procedure) {
 			return Procedure(plan);
 		}

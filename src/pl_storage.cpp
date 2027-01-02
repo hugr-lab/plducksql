@@ -25,7 +25,7 @@ namespace plducksql {
 
 namespace {
 
-constexpr const char *FORMAT_VERSION = "1";
+constexpr const char *FORMAT_VERSION = "2";
 //! The field of the mark for a missing argument
 constexpr const char *MISSING = "plducksql_missing";
 constexpr const char *TAG_HEADER = "plducksql_header";
@@ -166,6 +166,7 @@ Value PlHeader::ToValue() const {
 	result.emplace_back(Identifier("modes"), ToList(modes));
 	result.emplace_back(Identifier("returns"), Value(returns));
 	result.emplace_back(Identifier("path"), Value(path));
+	result.emplace_back(Identifier("properties"), ToList(GetProperties()));
 	return Value::STRUCT(std::move(result));
 }
 
@@ -195,6 +196,13 @@ PlHeader PlHeader::FromValue(const Value &value) {
 	result.modes = FromList(fields[7]);
 	result.returns = StringValue::Get(fields[8]);
 	result.path = StringValue::Get(fields[9]);
+	for (auto &property : FromList(fields[10])) {
+		if (property != PL_NO_PARALLEL) {
+			throw BinderException("the function \"%s\" has a property that this plducksql does not know: %s",
+			                      result.name, property);
+		}
+		result.no_parallel = true;
+	}
 	if (result.types.size() != result.parameters.size() || result.modes.size() != result.parameters.size()) {
 		throw BinderException("the header of the function \"%s\" is damaged, create it again", result.name);
 	}
@@ -212,6 +220,7 @@ PlSignature PlHeader::GetSignature(ClientContext &context) const {
 		}
 	}
 	result.is_procedure = kind == PROCEDURE;
+	result.no_parallel = no_parallel;
 	if (kind == FUNCTION) {
 		result.returns = ParseType(context, returns);
 	} else if (!returns.empty()) {
@@ -224,6 +233,10 @@ PlSignature PlHeader::GetSignature(ClientContext &context) const {
 		throw BinderException("the header of the function \"%s\" is damaged, create it again", name);
 	}
 	return result;
+}
+
+vector<string> PlHeader::GetProperties() const {
+	return no_parallel ? vector<string> {PL_NO_PARALLEL} : vector<string>();
 }
 
 string PlHeader::ReturnsToString() const {

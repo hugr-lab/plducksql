@@ -9,6 +9,7 @@
 #include "pl_platform.hpp"
 #include "pl_procedure.hpp"
 #include "pl_program.hpp"
+#include "pl_storage.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/exception/parser_exception.hpp"
@@ -922,6 +923,31 @@ void AddParameters(PEGTransformer &transformer, PlFunctionDefinition &definition
 	}
 }
 
+// WithOptionList <- 'WITH' RelOptionList, RelOptionList <- Parens(List(RelOption)): rules of DuckDB
+void ReadProperties(PEGTransformer &transformer, PlFunctionDefinition &definition, OptionalParseResult &with) {
+	if (!with.HasResult()) {
+		return;
+	}
+	auto &parens = with.GetResult().Cast<ListParseResult>().Child<ListParseResult>(1).GetChild(0);
+	for (auto &item :
+	     PEGTransformerFactory::ExtractParseResultsFromList(PEGTransformerFactory::ExtractResultFromParens(parens))) {
+		// RelOption <- RelOptionName RelOptionArgumentOpt?
+		auto &property = item.get().Cast<ListParseResult>();
+		auto name = transformer.Transform<Identifier>(property.GetChild(0));
+		if (name != Identifier(PL_NO_PARALLEL)) {
+			throw ParserException(property.GetLocation(), "there is no property \"%s\", only %s",
+			                      name.GetIdentifierName(), PL_NO_PARALLEL);
+		}
+		if (property.Child<OptionalParseResult>(1).HasResult()) {
+			throw ParserException(property.GetLocation(), "%s has no value", PL_NO_PARALLEL);
+		}
+		if (definition.no_parallel) {
+			throw ParserException(property.GetLocation(), "%s stands twice", PL_NO_PARALLEL);
+		}
+		definition.no_parallel = true;
+	}
+}
+
 //! Reads the body, the last part of both statements
 arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
                                                  unique_ptr<PlFunctionDefinition> definition, ParseResult &literal) {
@@ -949,7 +975,7 @@ arena_ptr<TransformResultValue> FinishDefinition(PEGTransformer &transformer,
 }
 
 // PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName Parens(List(PlFunctionParameter)?)
-//                     'RETURNS' PlReturns PlVolatility? 'AS' StringLiteral
+//                     'RETURNS' PlReturns PlVolatility? WithOptionList? 'AS' StringLiteral
 arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto result = make_uniq<PlFunctionDefinition>();
@@ -971,11 +997,12 @@ arena_ptr<TransformResultValue> FinalizeCreateFunction(PEGTransformer &transform
 		                    : StringUtil::CIEquals(word, "PlStable")  ? FunctionStability::CONSISTENT_WITHIN_QUERY
 		                                                              : FunctionStability::VOLATILE;
 	}
-	return FinishDefinition(transformer, std::move(result), list.GetChild(9));
+	ReadProperties(transformer, *result, list.Child<OptionalParseResult>(8));
+	return FinishDefinition(transformer, std::move(result), list.GetChild(10));
 }
 
 // PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName Parens(List(PlProcedureParameter)?)
-//                      PlProcedureReturns? 'AS' StringLiteral
+//                      PlProcedureReturns? WithOptionList? 'AS' StringLiteral
 arena_ptr<TransformResultValue> FinalizeCreateProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
 	auto &list = parse_result.Cast<ListParseResult>();
 	auto result = make_uniq<PlFunctionDefinition>();
@@ -988,7 +1015,8 @@ arena_ptr<TransformResultValue> FinalizeCreateProcedure(PEGTransformer &transfor
 		// PlProcedureReturns <- 'RETURNS' PlReturnsTable
 		result->columns = ReadColumns(transformer, returns.GetResult().Cast<ListParseResult>().GetChild(1));
 	}
-	return FinishDefinition(transformer, std::move(result), list.GetChild(7));
+	ReadProperties(transformer, *result, list.Child<OptionalParseResult>(6));
+	return FinishDefinition(transformer, std::move(result), list.GetChild(8));
 }
 
 arena_ptr<TransformProcess> StartCreateProcedure(PEGTransformer &transformer, ParseResult &parse_result) {
@@ -1035,10 +1063,12 @@ public:
 		    GrammarChange::AddChoice("ExplainableStatements", "PlDo"),
 		    GrammarChange::AddRule(
 		        "PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
-		        "Parens(List(PlFunctionParameter)?) 'RETURNS' PlReturns PlVolatility? 'AS' StringLiteral",
+		        "Parens(List(PlFunctionParameter)?) 'RETURNS' PlReturns PlVolatility? WithOptionList? 'AS' "
+		        "StringLiteral",
 		        StartCreateFunction),
 		    GrammarChange::AddRule("PlCreateProcedure <- 'CREATE' OrReplace? 'PROCEDURE' QualifiedName "
-		                           "Parens(List(PlProcedureParameter)?) PlProcedureReturns? 'AS' StringLiteral",
+		                           "Parens(List(PlProcedureParameter)?) PlProcedureReturns? WithOptionList? 'AS' "
+		                           "StringLiteral",
 		                           StartCreateProcedure),
 		    GrammarChange::AddRule("PlDropProcedure <- 'DROP' 'PROCEDURE' IfExists? QualifiedName", StartDropProcedure),
 		    GrammarChange::AddRule("PlFunctionParameter <- PlVariadicParameter / PlParameter"),

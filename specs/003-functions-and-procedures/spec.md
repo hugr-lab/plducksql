@@ -40,9 +40,9 @@ SELECT id, path_cost(id) FROM tree;
 
 | Part | Forms |
 | --- | --- |
-| scalar function | `CREATE [OR REPLACE] FUNCTION f(a type [DEFAULT value], ..) RETURNS type [IMMUTABLE \| STABLE \| VOLATILE] AS $$ .. $$` |
+| scalar function | `CREATE [OR REPLACE] FUNCTION f(a type [DEFAULT value], ..) RETURNS type [IMMUTABLE \| STABLE \| VOLATILE] [WITH (NO_PARALLEL)] AS $$ .. $$` |
 | table function | the same with `RETURNS TABLE (a type, ..)` |
-| procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] AS $$ .. $$` |
+| procedure | `CREATE [OR REPLACE] PROCEDURE p([IN \| OUT \| INOUT] a type [DEFAULT value], ..) [RETURNS TABLE (..)] [WITH (NO_PARALLEL)] AS $$ .. $$` |
 | parameter of any type, any number of values | `a ANY`, `a ANY[]`; `VARIADIC xs type[]` as the last one |
 | call | `f(x)` in an expression, `FROM f(x)` and `FROM t, f(t.x)`, `CALL p(..)`; arguments by place or by name |
 | call in a body | `CALL p(a, x);` with a variable in the place of an `OUT` or `INOUT` parameter; `rc := CALL p(a, x);` takes the return code, `RETURN QUERY CALL p(a, x);` the rows |
@@ -173,8 +173,6 @@ loop, `INSERT INTO t SELECT ..` 55 µs, a lookup in a table of 1000 rows 0.1 ms.
 
 ### Properties
 
-**Status of this section**: draft, not built.
-
 ```sql
 CREATE FUNCTION next_page(url VARCHAR) RETURNS VARCHAR STABLE WITH (NO_PARALLEL) AS $$ .. $$;
 CREATE PROCEDURE load_day(d DATE) WITH (NO_PARALLEL) AS $$ .. $$;
@@ -185,15 +183,19 @@ CREATE PROCEDURE load_day(d DATE) WITH (NO_PARALLEL) AS $$ .. $$;
   name that stands twice and a value where none belongs are errors of `CREATE`.
 - **`NO_PARALLEL`** is the only one for now. It is for a body that reaches something which takes one caller at a time: a
   service with a limit, a file, an extension that is not safe on several threads. It says two things:
-  - No step of the body runs at the same time as another one, whatever `plducksql_parallel_steps` says.
+  - No step of the body runs at the same time as another one, whatever `plducksql_parallel_steps` says. So the rows of a
+    `FOR` are read before its first turn, as with `MATERIALIZE`, and a function with rows runs to its end before the
+    first one leaves: `LIMIT` does not end it early.
   - **Within one query the function is never called from two threads at once**, as with `PARALLEL UNSAFE` in PostgreSQL.
 - **What it does not say.** One query of the body still takes several threads: `plducksql_threads` is for that. Calls from
   other queries and connections do not wait for each other. It holds for this body, not for what the body calls. Calls
   still come in batches, and in no defined order.
-- **How the calls are kept apart.** All of the calling query runs on one thread for each pipeline, by the operator that
-  `plducksql_threads` uses. That is not enough: DuckDB runs the sides of a `UNION ALL` at the same time (two scans under a
-  limit of 1 took 0.74 s and 1.48 s of processor time). So the calls of one query also wait for one another. A call that
-  the function makes of itself, through a query of its body, does not wait: it would never end.
+- **How the calls are kept apart.** All of a query with the call in an expression, or for each row of a table, runs on
+  one thread for each pipeline, by the operator that `plducksql_threads` uses. That is not enough: DuckDB runs the sides
+  of a `UNION ALL` at the same time (two scans under a limit of 1 took 0.74 s and 1.48 s of processor time). So the calls
+  of one query also wait for one another: all those of functions with `NO_PARALLEL`, also when another function makes
+  them. The calls that such a body makes do not wait for the one they belong to, that would never end: they take turns
+  among themselves.
 - **The price** is the speed of the whole query, not only of the call. Who needs the rest in parallel puts it into a table
   first.
 - **Never put into the caller's plan**, neither as a macro nor as a query ([spec 006](../006-plan-nodes/spec.md)): there

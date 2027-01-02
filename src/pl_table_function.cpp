@@ -7,6 +7,7 @@
 #include "pl_operators.hpp"
 #include "pl_procedure.hpp"
 #include "pl_storage.hpp"
+#include "pl_threads.hpp"
 
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -47,10 +48,11 @@ struct RowsState : public GlobalTableFunctionState {
 	bool has_given = false;
 	bool has_ended = false;
 
-	void Start(ClientContext &context, const PlTableCall &call) {
+	void Start(ClientContext &context, const PlTableCall &call, const PlAlone &alone) {
 		executor.reset();
 		program.reset();
 		home = make_uniq<PlConnection>(context, call.path);
+		alone.Enter(home->GetContext());
 		auto &names = home->GetContext();
 		auto block = ParsePlFunctionBody(names, call.object.body, call.signature);
 		program = CompilePlBody(names, std::move(block), call.object.body, call.signature);
@@ -99,9 +101,11 @@ OperatorResultType RunRows(ExecutionContext &execution, TableFunctionInput &inpu
 	CheckPlDepth(context, "function", call.object.header.name);
 	RunPlFunction(context, !state.has_given, [&]() {
 		if (!state.has_given) {
-			state.Start(context, call);
-			if (MetaTransaction::Get(context).ModifiedDatabase()) {
-				// the statement around may write to a table that the function reads
+			PlAlone alone(context, call.signature.no_parallel);
+			state.Start(context, call, alone);
+			if (call.signature.no_parallel || MetaTransaction::Get(context).ModifiedDatabase()) {
+				// the statement around may write to a table that the function reads. With NO_PARALLEL no query of the
+				// body is to go on between two rows
 				state.executor->Run();
 			}
 		}

@@ -738,6 +738,7 @@ PlSignature PlExecutor::ReadText(const PlStep &step, string &text, vector<Value>
 	PlSignature result;
 	result.is_text = true;
 	result.only_reads = program.is_function;
+	result.no_parallel = program.no_parallel;
 	if (dynamic.values_slot.IsValid()) {
 		auto row = frame.data[dynamic.values_slot.GetIndex()].GetValue(0);
 		auto &fields = StructValue::GetChildren(row);
@@ -1275,8 +1276,8 @@ void PlExecutor::RunLeaf(const PlStep &step, idx_t leaf) {
 
 void PlExecutor::RunLeaves(const PlStep &step, const vector<idx_t> &leaves) {
 	Value limit;
-	if (count == 1 && context.TryGetCurrentSetting(Identifier(PL_PARALLEL_SETTING), limit) && !limit.IsNull() &&
-	    UBigIntValue::Get(limit) > 1) {
+	if (count == 1 && !program.no_parallel && context.TryGetCurrentSetting(Identifier(PL_PARALLEL_SETTING), limit) &&
+	    !limit.IsNull() && UBigIntValue::Get(limit) > 1) {
 		return RunLeavesTogether(step, leaves, UBigIntValue::Get(limit));
 	}
 	for (auto leaf : leaves) {
@@ -1767,7 +1768,9 @@ void PlExecutor::Open(const PlStep &step) {
 			SetType(step.targets[0], cursor->row_type);
 		}
 		// a query for each of many rows would keep as many connections open
-		auto can_stream = step.is_counter || (row_count == 1 && !is_split && !UsesOtherDatabases());
+		// with NO_PARALLEL the query is not to go on while the loop runs
+		auto can_stream =
+		    step.is_counter || (row_count == 1 && !is_split && !program.no_parallel && !UsesOtherDatabases());
 		if (can_stream && !step.materialize && stream->GetStatementProperties().modified_databases.empty()) {
 			cursor->stream = std::move(stream);
 			cursor->connection = std::move(home.connections.back());

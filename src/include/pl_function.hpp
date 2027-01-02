@@ -6,6 +6,7 @@
 #include "duckdb/parser/qualified_name.hpp"
 
 namespace duckdb {
+class Expression;
 class ExtensionLoader;
 } // namespace duckdb
 
@@ -25,6 +26,8 @@ struct PlFunctionDefinition {
 	child_list_t<LogicalType> columns;
 	//! Not set: it follows from the body
 	optional<FunctionStability> stability;
+	//! WITH (NO_PARALLEL)
+	bool no_parallel = false;
 	//! As it was written: it is what the database keeps
 	string body;
 	unique_ptr<PlBlock> block;
@@ -42,6 +45,9 @@ bool IsRepeatableCall(const Identifier &function);
 
 //! The scalar function that gives a list of rows for each call, by the name of the table function
 const char *GetListFunction(const Identifier &table_function);
+
+//! Whether it calls a function with NO_PARALLEL
+bool IsNoParallelCall(const Expression &expression);
 
 //! Throws when functions that call each other are about to use up the stack of the thread
 void CheckPlDepth(ClientContext &context, const char *kind, const string &name);

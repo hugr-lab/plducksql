@@ -1,16 +1,29 @@
 #include "pl_threads.hpp"
 
+#include "pl_function.hpp"
+
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 namespace plducksql {
 
+//! In the context of the user's connection, and of all that its query runs
+struct PlTurns : public ClientContextState {
+	mutex lock;
+};
+
 namespace {
+
+constexpr const char *TURNS = "plducksql_turns";
 
 //! In the context of a body that has a limit
 struct ThreadLimit : public ClientContextState {
@@ -95,6 +108,8 @@ void AddLimits(unique_ptr<LogicalOperator> &op, idx_t count) {
 	}
 	switch (op->type) {
 	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+	case LogicalOperatorType::LOGICAL_CTE_REF:
 	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
 	case LogicalOperatorType::LOGICAL_DISTINCT:
 	case LogicalOperatorType::LOGICAL_ORDER_BY:
@@ -110,9 +125,44 @@ void AddLimits(unique_ptr<LogicalOperator> &op, idx_t count) {
 	op = std::move(limit);
 }
 
-void OptimizeBody(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+bool CallsNoParallel(const Expression &expression) {
+	auto result = IsNoParallelCall(expression);
+	ExpressionIterator::EnumerateChildren(expression,
+	                                      [&](const Expression &child) { result = result || CallsNoParallel(child); });
+	return result;
+}
+
+bool CallsNoParallel(const TableFilter &filter) {
+	return filter.filter_type == TableFilterType::EXPRESSION_FILTER &&
+	       CallsNoParallel(*filter.Cast<ExpressionFilter>().expr);
+}
+
+bool CallsNoParallel(LogicalOperator &op) {
+	bool result = false;
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](unique_ptr<Expression> *expression) { result = result || CallsNoParallel(**expression); });
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		// conditions that DuckDB has put into the scan
+		auto &filters = op.Cast<LogicalGet>().table_filters;
+		for (auto &entry : filters) {
+			result = result || CallsNoParallel(entry.Filter());
+		}
+		for (auto &filter : filters.GetMultiColumnFilters()) {
+			result = result || CallsNoParallel(*filter);
+		}
+	}
+	for (auto &child : op.children) {
+		result = result || CallsNoParallel(*child);
+	}
+	return result;
+}
+
+void LimitQuery(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	auto limit = input.context.registered_state->Get<ThreadLimit>(PL_THREADS_SETTING);
-	if (limit) {
+	if (CallsNoParallel(*plan)) {
+		// the other threads would only wait for their turn
+		AddLimits(plan, 1);
+	} else if (limit) {
 		AddLimits(plan, limit->count);
 	}
 }
@@ -136,14 +186,35 @@ void LimitPlThreads(ClientContext &caller, ClientContext &context) {
 	}
 }
 
+PlAlone::PlAlone(ClientContext &caller, bool no_parallel) {
+	if (!no_parallel) {
+		return;
+	}
+	turns = caller.registered_state->GetOrCreate<PlTurns>(TURNS);
+	turn = unique_lock<mutex>(turns->lock);
+	// the query may have been cancelled meanwhile
+	caller.BlockingInterruptCheck();
+}
+
+void PlAlone::Enter(ClientContext &context) const {
+	if (turns) {
+		context.registered_state->Remove(TURNS);
+		context.registered_state->Insert(TURNS, make_shared_ptr<PlTurns>());
+	}
+}
+
+void SharePlTurns(ClientContext &caller, ClientContext &context) {
+	context.registered_state->Insert(TURNS, caller.registered_state->GetOrCreate<PlTurns>(TURNS));
+}
+
 bool IsPlThreads(const OptimizerExtension &extension) {
-	return extension.optimize_function == OptimizeBody;
+	return extension.optimize_function == LimitQuery;
 }
 
 void RegisterPlThreads(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	OptimizerExtension extension;
-	extension.optimize_function = OptimizeBody;
+	extension.optimize_function = LimitQuery;
 	OptimizerExtension::Register(config, std::move(extension));
 	config.AddExtensionOption(Identifier(PL_THREADS_SETTING),
 	                          "How many threads one query of a plducksql body may take, 0: no limit",

@@ -311,7 +311,7 @@ optional_ptr<const Value> FindInlinedVariable(ClientContext &context, const Iden
 unique_ptr<LogicalOperator> PlanPlBody(Binder &binder, const PlTableCall &call, TableIndex table_index) {
 	auto &context = binder.context;
 	if (!IsPlSettingOn(context, PL_INLINE_SETTING) || !IsPlSettingOn(context, PL_OPTIMIZER_SETTING) ||
-	    HasPlThreadLimit(context)) {
+	    HasPlThreadLimit(context) || call.signature.no_parallel) {
 		return nullptr;
 	}
 	auto state = context.registered_state->GetOrCreate<InliningState>(INLINING);

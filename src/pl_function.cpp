@@ -6,6 +6,7 @@
 #include "pl_inline.hpp"
 #include "pl_operators.hpp"
 #include "pl_storage.hpp"
+#include "pl_threads.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -177,8 +178,10 @@ void RunOneByOne(const CallData &call, const PlProgram &program, ClientContext &
 
 void RunCall(const CallData &call, ClientContext &context, DataChunk &arguments, idx_t count, bool is_constant,
              Vector &result) {
+	PlAlone alone(context, call.header.no_parallel);
 	// not longer than this call: it must be gone before the transaction ends
 	PlConnection home(context, call.path);
+	alone.Enter(home.GetContext());
 	auto &program = call.GetProgram(home.GetContext());
 	if (program.is_row_by_row && count > 1) {
 		return RunOneByOne(call, program, home.GetContext(), arguments, count, result);
@@ -542,6 +545,7 @@ unique_ptr<PlFunctionDefinition> PlFunctionDefinition::Copy() const {
 	result->returns = returns;
 	result->columns = columns;
 	result->stability = stability;
+	result->no_parallel = no_parallel;
 	result->body = body;
 	result->block = block->CopyBlock();
 	return result;
@@ -567,6 +571,9 @@ string PlFunctionDefinition::ToString() const {
 	}
 	if (stability) {
 		result += string(" ") + StabilityName(*stability);
+	}
+	if (no_parallel) {
+		result += string(" WITH (") + PL_NO_PARALLEL + ")";
 	}
 	return result + " AS " + SQLString::ToString(body);
 }
@@ -647,6 +654,7 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 	header.kind = definition.is_procedure ? PlHeader::PROCEDURE
 	              : has_rows              ? PlHeader::TABLE_FUNCTION
 	                                      : PlHeader::FUNCTION;
+	header.no_parallel = definition.no_parallel;
 	PlSignature signature {definition.name.Name(), {}, {}, {}, definition.is_procedure};
 	auto binder = Binder::CreateBinder(home_context);
 	if (has_rows) {
@@ -713,7 +721,9 @@ void CreatePlFunction(ClientContext &context, const PlFunctionDefinition &defini
 	} else {
 		auto scalar_macro = make_uniq<ScalarMacroFunction>();
 		// the body may be volatile though its author says it is not: its value is the same for equal arguments then
-		if (stability != FunctionStability::VOLATILE && check.stability != FunctionStability::VOLATILE) {
+		// NO_PARALLEL needs a call that can wait
+		if (stability != FunctionStability::VOLATILE && check.stability != FunctionStability::VOLATILE &&
+		    !definition.no_parallel) {
 			scalar_macro->expression = Inliner(home_context, definition, signature).Inline(*block);
 		}
 		if (scalar_macro->expression) {
@@ -759,6 +769,16 @@ const char *GetListFunction(const Identifier &table_function) {
 	return table_function == Identifier(PL_ROWS_IMMUTABLE) ? PL_CALL_IMMUTABLE
 	       : table_function == Identifier(PL_ROWS_STABLE)  ? PL_CALL_STABLE
 	                                                       : PL_CALL_VOLATILE;
+}
+
+bool IsNoParallelCall(const Expression &expression) {
+	if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return false;
+	}
+	auto &call = expression.Cast<BoundFunctionExpression>();
+	auto &name = call.Function().GetName();
+	return (IsRepeatableCall(name) || name == Identifier(PL_CALL_VOLATILE)) && call.BindInfo() &&
+	       call.BindInfo()->Cast<CallData>().header.no_parallel;
 }
 
 void CheckPlDepth(ClientContext &context, const char *kind, const string &name) {

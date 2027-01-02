@@ -399,6 +399,8 @@ struct PlSignature {
 	bool is_text = false;
 	//! .. in a function
 	bool only_reads = false;
+	//! Nothing in the body runs at the same time as something else in it
+	bool no_parallel = false;
 
 public:
 	bool HasAny() const;
