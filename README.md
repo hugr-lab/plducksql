@@ -37,12 +37,12 @@ A text runs with the rights of the body around it. In a procedure those are the 
 argument is joined into the text as it is can run anything. Pass values with `USING`, names through `quote_ident`, and
 `quote_literal` where a value has to stand in the text itself.
 
-### The plan of a block
+### The plan of a body
 
 `EXPLAIN DO $$ .. $$` shows the steps of a block with their queries and runs nothing. The steps are nodes of DuckDB's
-plan, so an optimizer of another extension may rewrite them ([how](docs/EMBEDDING.md#rewriting-the-plan-of-a-do));
-`SET plducksql_optimizer = false` hides them from it. Variables count towards `memory_limit`, as the rows of table
-variables do.
+plan, so an optimizer of another extension may rewrite them ([how](docs/EMBEDDING.md#rewriting-the-plan-of-a-body));
+`SET plducksql_optimizer = false` hides them from it. The same holds for the bodies of procedures and functions, which
+`EXPLAIN` does not show. Variables count towards `memory_limit`, as the rows of table variables do.
 
 Two settings of a connection, or with `SET GLOBAL` of all, keep a body from taking every core:
 

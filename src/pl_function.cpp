@@ -3,6 +3,7 @@
 #include "pl_connection.hpp"
 #include "pl_executor.hpp"
 #include "pl_grammar.hpp"
+#include "pl_operators.hpp"
 #include "pl_storage.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -92,7 +93,7 @@ struct CallData : public FunctionData {
 		const lock_guard<mutex> guard(lock);
 		if (!program) {
 			auto block = ParsePlFunctionBody(home, body, signature);
-			program = CompilePlBlock(home, std::move(block), body, signature);
+			program = CompilePlBody(home, std::move(block), body, signature);
 		}
 		return *program;
 	}
@@ -176,7 +177,7 @@ void RunCall(const CallData &call, ClientContext &context, DataChunk &arguments,
 	// not longer than this call: it must be gone before the transaction ends
 	PlConnection home(context, call.path);
 	auto &program = call.GetProgram(home.GetContext());
-	if (program.has_dynamic && count > 1) {
+	if (program.is_row_by_row && count > 1) {
 		return RunOneByOne(call, program, home.GetContext(), arguments, count, result);
 	}
 	PlExecutor executor(home.GetContext(), program, count);

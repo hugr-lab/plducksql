@@ -1,4 +1,4 @@
-// An extension of somebody else, in a binary of its own: it changes the plan of a DO through pl_operators.hpp and
+// An extension of somebody else, in a binary of its own: it changes the plan of a body through pl_operators.hpp and
 // DuckDB's OptimizerExtension. It has the sources of plducksql in it and never registers them
 #include "pl_marks.hpp"
 #include "pl_operators.hpp"
@@ -31,11 +31,13 @@ namespace {
 //! together  neighbours that only read, and do not read what one before them sets, run at the same time
 //! all       all neighbours that a step may run are given to RunTogether, which has to sort them out
 //! double    an assignment runs as a leaf, then its variable gets twice the value
+//! batch     the same for all rows of a function at once
+//! rows      an assignment runs as a leaf, then its variable gets the number of rows that the step has
 //! tell      fails with what the nodes of the outer block say of themselves
 //! wrong     a step that uses a variable that is not there
 constexpr const char *SETTING = "rewriter";
 
-enum class StepKind : uint8_t { TOGETHER, TWICE, WRONG };
+enum class StepKind : uint8_t { TOGETHER, TWICE, TWICE_BATCH, ROWS, WRONG };
 
 class PhysicalStep : public PhysicalPlStep {
 public:
@@ -49,6 +51,9 @@ public:
 	string GetName() const override {
 		return "REWRITER_STEP";
 	}
+	bool CanBatch() const override {
+		return step != StepKind::TWICE;
+	}
 	void Run(PlFrame &frame) const override {
 		if (step == StepKind::WRONG) {
 			frame.Get(Identifier("nobody"));
@@ -60,6 +65,23 @@ public:
 			if (!value.IsNull() && frame.GetType(variable).IsNumeric()) {
 				frame.Set(variable, Value::DOUBLE(value.GetValue<double>() * 2));
 			}
+			return;
+		}
+		if (step == StepKind::TWICE_BATCH) {
+			frame.Run(0);
+			auto values = frame.GetAll(variable);
+			Vector doubled(LogicalType::BIGINT, frame.RowCount());
+			for (idx_t i = 0; i < frame.RowCount(); i++) {
+				auto value = values.GetValue(i);
+				doubled.SetValue(i, value.IsNull() ? Value() : Value::BIGINT(value.GetValue<int64_t>() * 2));
+			}
+			FlatVector::SetSize(doubled, count_t(frame.RowCount()));
+			frame.SetAll(variable, doubled);
+			return;
+		}
+		if (step == StepKind::ROWS) {
+			frame.Run(0);
+			frame.Set(variable, Value::UBIGINT(frame.RowCount()));
 			return;
 		}
 		vector<idx_t> leaves;
@@ -141,7 +163,7 @@ private:
 		}
 		if (Does("together") || Does("all")) {
 			Group(op);
-		} else if (Does("double") || Does("wrong")) {
+		} else if (Does("double") || Does("batch") || Does("rows") || Does("wrong")) {
 			Wrap(op);
 		}
 	}
@@ -202,7 +224,10 @@ private:
 			if (!node || node->type != PlPlanType::ASSIGN || node->declared_type) {
 				continue;
 			}
-			auto kind = Does("double") ? StepKind::TWICE : StepKind::WRONG;
+			auto kind = Does("double")  ? StepKind::TWICE
+			            : Does("batch") ? StepKind::TWICE_BATCH
+			            : Does("rows")  ? StepKind::ROWS
+			                            : StepKind::WRONG;
 			auto step = make_uniq<LogicalStep>(binder.GenerateTableIndex(), kind, node->targets[0]);
 			step->location = node->location;
 			step->children.push_back(std::move(child));

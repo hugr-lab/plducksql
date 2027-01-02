@@ -1143,15 +1143,38 @@ public:
 		return executor.types[Find(variable).slot];
 	}
 	Value Get(const Identifier &variable) override {
-		return executor.frame.data[Find(variable).slot].GetValue(0);
+		auto slot = Find(variable).slot;
+		if (executor.row_count != 1) {
+			throw InvalidInputException("a step of another extension reads one value of \"%s\" where there are %llu",
+			                            variable.GetIdentifierName(), executor.row_count);
+		}
+		return executor.frame.data[slot].GetValue(executor.rows.get_index(0));
 	}
 	void Set(const Identifier &variable, const Value &value) override {
+		Vector values(value, count_t(executor.row_count));
+		SetAll(variable, values);
+	}
+	idx_t RowCount() const override {
+		return executor.row_count;
+	}
+	Vector GetAll(const Identifier &variable) override {
+		auto slot = Find(variable).slot;
+		Vector result(executor.types[slot], executor.row_count);
+		for (idx_t i = 0; i < executor.row_count; i++) {
+			auto row = executor.rows.get_index(i);
+			VectorOperations::Copy(executor.frame.data[slot], result, row + 1, row, i);
+		}
+		FlatVector::SetSize(result, count_t(executor.row_count));
+		return result;
+	}
+	void SetAll(const Identifier &variable, Vector &values) override {
 		auto &found = Find(variable);
 		if (found.is_record) {
-			CheckRecordType(value.type());
-			executor.SetType(found.slot, value.type());
+			CheckRecordType(values.GetType());
+			executor.SetType(found.slot, values.GetType());
 		}
-		Vector changed(value.CastAs(executor.context, executor.types[found.slot]), count_t(1));
+		Vector changed(executor.types[found.slot], executor.row_count);
+		VectorOperations::Cast(executor.context, values, changed, executor.row_count);
 		changed.Flatten();
 		executor.Store(found.slot, changed);
 	}
@@ -1191,10 +1214,11 @@ private:
 };
 
 void PlExecutor::RunForeign(const PlStep &step) {
-	D_ASSERT(count == 1);
 	StepFrame step_frame(*this, step);
 	step.foreign->Run(step_frame);
-	places[0] = step.target;
+	for (idx_t i = 0; i < row_count; i++) {
+		places[rows.get_index(i)] = step.target;
+	}
 }
 
 static idx_t GetLeafEnd(const PlStep &step, idx_t leaf) {
@@ -1212,7 +1236,7 @@ void PlExecutor::RunLeaf(const PlStep &step, idx_t leaf) {
 
 void PlExecutor::RunLeaves(const PlStep &step, const vector<idx_t> &leaves) {
 	Value limit;
-	if (context.TryGetCurrentSetting(Identifier(PL_PARALLEL_SETTING), limit) && !limit.IsNull() &&
+	if (count == 1 && context.TryGetCurrentSetting(Identifier(PL_PARALLEL_SETTING), limit) && !limit.IsNull() &&
 	    UBigIntValue::Get(limit) > 1) {
 		return RunLeavesTogether(step, leaves, UBigIntValue::Get(limit));
 	}
@@ -2114,7 +2138,7 @@ void PlExecutor::CallText(const PlStep &step) {
 	vector<Value> values;
 	auto signature = ReadText(step, text, values);
 	auto block = ReadBlock(step, text, signature);
-	shared_ptr<PlProgram> called = CompilePlBlock(context, std::move(block), text, signature);
+	shared_ptr<PlProgram> called = CompilePlBody(context, std::move(block), text, signature);
 	auto callee = make_uniq<PlExecutor>(home, called, *stack);
 	callee->StartWrites(called->properties);
 	for (idx_t i = 0; i < values.size(); i++) {

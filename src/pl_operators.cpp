@@ -2,6 +2,7 @@
 
 #include "pl_executor.hpp"
 #include "pl_marks.hpp"
+#include "pl_threads.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -11,6 +12,9 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parallel/meta_pipeline.hpp"
 #include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -67,14 +71,15 @@ public:
 //! The only one that DuckDB runs: what is below became the steps of its program
 class PhysicalPlRoot : public PhysicalPl {
 public:
-	explicit PhysicalPlRoot(PhysicalPlan &plan) : PhysicalPl(plan, PlNodeKind::ROOT) {
+	PhysicalPlRoot(PhysicalPlan &plan, string name) : PhysicalPl(plan, PlNodeKind::ROOT), name(std::move(name)) {
 	}
 
+	const string name;
 	unique_ptr<PlProgram> program;
 
 public:
 	string GetName() const override {
-		return "PL_DO";
+		return name;
 	}
 	bool IsSource() const override {
 		return true;
@@ -97,8 +102,8 @@ protected:
 PhysicalOperator &CreateChild(ClientContext &context, PhysicalPlanGenerator &planner, LogicalOperator &child) {
 	auto pl = GetPl(child);
 	if (!pl || pl->kind == PlNodeKind::ROOT) {
-		throw NotImplementedException("an optimizer put the operator %s into the plan of a DO, which takes only steps "
-		                              "of a body. SET %s = false keeps optimizers out of it",
+		throw NotImplementedException("an optimizer put the operator %s into the plan of a body, which takes only "
+		                              "steps of one. SET %s = false keeps optimizers out of it",
 		                              child.GetName(), PL_OPTIMIZER_SETTING);
 	}
 	return pl->CreatePlan(context, planner);
@@ -276,24 +281,92 @@ PhysicalOperator &LogicalPlNode::CreatePlan(ClientContext &context, PhysicalPlan
 }
 
 string LogicalPlRoot::GetName() const {
-	return "PL_DO";
+	return signature.is_procedure                        ? "PL_PROCEDURE"
+	       : signature.returns || signature.returns_rows ? "PL_FUNCTION"
+	       : signature.is_text                           ? "PL_TEXT"
+	                                                     : "PL_DO";
 }
 
 PhysicalOperator &LogicalPlRoot::CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) {
-	auto &result = planner.Make<PhysicalPlRoot>().Cast<PhysicalPlRoot>();
+	auto &result = planner.Make<PhysicalPlRoot>(GetName()).Cast<PhysicalPlRoot>();
 	auto &block = CreateChild(context, planner, *children[0]);
 	result.children.push_back(block);
 	auto plan = TakeNode(block);
-	result.program = CompilePlPlan(context, *plan, body);
+	result.program = CompilePlPlan(context, *plan, body, signature);
 	return result;
+}
+
+static bool HasNodes(ClientContext &context) {
+	Value setting;
+	return !context.TryGetCurrentSetting(Identifier(PL_OPTIMIZER_SETTING), setting) || setting.IsNull() ||
+	       BooleanValue::Get(setting);
+}
+
+//! Whether anybody but this extension looks at plans
+static bool HasRewriters(ClientContext &context) {
+	if (!Settings::Get<EnableOptimizerSetting>(context) ||
+	    Optimizer::OptimizerDisabled(context, OptimizerType::EXTENSION)) {
+		return false;
+	}
+	for (auto &extension : OptimizerExtension::Iterate(context)) {
+		if (!IsPlThreads(extension)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! What DuckDB's optimizer does for a statement, without its own part: that has nothing to do here
+static void Rewrite(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &plan) {
+	Optimizer optimizer(binder, context);
+	for (auto &extension : OptimizerExtension::Iterate(context)) {
+		if (extension.pre_optimize_function) {
+			OptimizerExtensionInput input {context, optimizer, extension.optimizer_info.get()};
+			extension.pre_optimize_function(input, plan);
+		}
+	}
+	for (auto &extension : OptimizerExtension::Iterate(context)) {
+		if (extension.optimize_function) {
+			OptimizerExtensionInput input {context, optimizer, extension.optimizer_info.get()};
+			extension.optimize_function(input, plan);
+		}
+	}
+}
+
+unique_ptr<PlProgram> CompilePlBody(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
+                                    const PlSignature &signature) {
+	if (!HasNodes(context) || !HasRewriters(context)) {
+		// the same program, without the way over the nodes
+		return CompilePlBlock(context, std::move(block), body, signature);
+	}
+	MarkPlNames(*block, body, signature);
+	auto binder = Binder::CreateBinder(context);
+	auto root = make_uniq<LogicalPlRoot>(binder->GenerateTableIndex(), body, signature);
+	root->children.push_back(MakeNode(*binder, BuildPlPlan(std::move(block)), false));
+	root->ResolveOperatorTypes();
+	unique_ptr<LogicalOperator> plan = std::move(root);
+	Rewrite(context, *binder, plan);
+	auto pl = GetPl(*plan);
+	if (!pl || pl->kind != PlNodeKind::ROOT) {
+		throw NotImplementedException("an optimizer put the operator %s above a body. SET %s = false keeps optimizers "
+		                              "out of it",
+		                              plan->GetName(), PL_OPTIMIZER_SETTING);
+	}
+	shared_ptr<PhysicalPlan> nodes = PhysicalPlanGenerator(context).Plan(std::move(plan));
+	reference<PhysicalOperator> top(nodes->Root());
+	while (top.get().type != PhysicalOperatorType::EXTENSION) {
+		// a check of vectors that DuckDB's own tests can switch on
+		top = top.get().children[0];
+	}
+	auto program = std::move(top.get().Cast<PhysicalPlRoot>().program);
+	program->nodes = std::move(nodes);
+	return program;
 }
 
 ParserExtensionPlanResult PlanPlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body) {
 	auto info = make_shared_ptr<DoInfo>();
 	ParserExtensionPlanResult result;
-	Value setting;
-	if (context.TryGetCurrentSetting(Identifier(PL_OPTIMIZER_SETTING), setting) && !setting.IsNull() &&
-	    !BooleanValue::Get(setting)) {
+	if (!HasNodes(context)) {
 		info->program = CompilePlBlock(context, std::move(block), body);
 		result.modified_databases = info->program->properties.modified_databases;
 	} else {
@@ -311,9 +384,10 @@ void RegisterPlOperators(ExtensionLoader &loader) {
 	PlannerExtension extension;
 	extension.post_bind_function = PostBind;
 	PlannerExtension::Register(config, std::move(extension));
-	config.AddExtensionOption(Identifier(PL_OPTIMIZER_SETTING),
-	                          "Whether the steps of a DO are nodes of DuckDB's plan, which optimizers may rewrite",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	config.AddExtensionOption(
+	    Identifier(PL_OPTIMIZER_SETTING),
+	    "Whether the steps of a plducksql body are nodes of DuckDB's plan, which optimizers may rewrite",
+	    LogicalType::BOOLEAN, Value::BOOLEAN(true));
 }
 
 } // namespace plducksql

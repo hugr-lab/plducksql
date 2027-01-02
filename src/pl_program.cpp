@@ -2,6 +2,7 @@
 
 #include "pl_error.hpp"
 #include "pl_marks.hpp"
+#include "pl_operators.hpp"
 #include "pl_procedure.hpp"
 #include "pl_variables.hpp"
 
@@ -196,7 +197,9 @@ private:
 		vector<Identifier> names;
 	};
 
-	void CheckFunction() const {
+	void CheckFunction() {
+		// after an error the rows of a batch go on one by one, from the step where they are: a leaf is none
+		program.is_row_by_row = program.is_row_by_row || (has_foreign && !program.tries.empty());
 		if (!program.properties.modified_databases.empty()) {
 			throw BinderException("a function only reads, it cannot call nextval or another function that writes");
 		}
@@ -258,9 +261,8 @@ private:
 	}
 
 	void Foreign(PlPlanNode &node) {
-		if (program.is_function) {
-			throw NotImplementedException("a step of another extension in a function");
-		}
+		program.is_row_by_row = program.is_row_by_row || !node.foreign->CanBatch();
+		has_foreign = true;
 		auto index = program.steps.size();
 		PlStep step(PlStepType::FOREIGN, node.location);
 		step.foreign = node.foreign;
@@ -602,7 +604,7 @@ private:
 
 	//! The text and the values are computed before the step. What types the values have may be known only then
 	PlDynamicStep TakeDynamic(PlDynamicSql &dynamic) {
-		program.has_dynamic = true;
+		program.is_row_by_row = true;
 		PlDynamicStep result;
 		result.platform = dynamic.platform;
 		result.text_slot = AddSlot(LogicalType::VARCHAR);
@@ -986,6 +988,7 @@ private:
 	//! The handlers around the current place
 	vector<idx_t> handling;
 	vector<Transaction> transactions;
+	bool has_foreign = false;
 };
 
 } // namespace

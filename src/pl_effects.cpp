@@ -188,6 +188,13 @@ public:
 	explicit NodeReader(ClientContext &context) : context(context), statements(context) {
 	}
 
+	//! The parameters are visible everywhere
+	void AddParameters(const PlSignature &signature) {
+		for (auto &parameter : signature.parameters) {
+			scope.push_back({parameter.name, parameter.type});
+		}
+	}
+
 	//! Takes the variables that are visible at the node. False: it is not below this one
 	bool FindScope(const LogicalOperator &op, const LogicalOperator &node) {
 		if (&op == &node) {
@@ -403,6 +410,7 @@ bool OnlyReads(ClientContext &context, SQLStatement &statement) {
 
 PlNodeEffects GetPlEffects(ClientContext &context, const LogicalPlRoot &root, const LogicalOperator &node) {
 	NodeReader reader(context);
+	reader.AddParameters(root.signature);
 	if (!reader.FindScope(root, node)) {
 		throw InvalidInputException("plducksql: the node is not in this plan");
 	}
