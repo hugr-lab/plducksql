@@ -19,10 +19,10 @@ constexpr const char *PL_OPTIMIZER_SETTING = "plducksql_optimizer";
 
 //! What GetExtensionName gives for the nodes below. The number is the version of this header: it grows with each change
 //! of it. A rewriter that was built with another one does not find its nodes and so leaves the plan alone
-constexpr const char *PL_EXTENSION_NAME = "plducksql/1";
+constexpr const char *PL_EXTENSION_NAME = "plducksql/2";
 
 enum class PlNodeKind : uint8_t {
-	//! The DO
+	//! The DO, procedure or function
 	ROOT,
 	//! A step of the body
 	STEP,
@@ -66,11 +66,16 @@ public:
 	PhysicalOperator &CreatePlan(ClientContext &context, PhysicalPlanGenerator &planner) override;
 };
 
-//! The DO. Its only child is the outer block
+//! A whole body. Its only child is the outer block
 class LogicalPlRoot : public LogicalPl {
 public:
-	LogicalPlRoot(TableIndex index, string body) : LogicalPl(PlNodeKind::ROOT, index), body(std::move(body)) {
+	LogicalPlRoot(TableIndex index, string body, PlSignature signature = PlSignature())
+	    : LogicalPl(PlNodeKind::ROOT, index), signature(std::move(signature)), body(std::move(body)) {
 	}
+
+	//! What surrounds it: the parameters are variables, their types are those of the arguments. A DO has no name, and
+	//! the text of an EXECUTE is_text
+	const PlSignature signature;
 
 	//! The text that the places of the nodes are in
 	string body;
@@ -83,7 +88,8 @@ public:
 //! The operator as a node of a body, nothing if it is none
 optional_ptr<LogicalPl> GetPl(LogicalOperator &op);
 optional_ptr<const LogicalPl> GetPl(const LogicalOperator &op);
-//! The DO of a plan, also below an EXPLAIN. Nothing for any other statement: where an optimizer begins
+//! The body that a plan is, also below an EXPLAIN. Nothing for any other statement: where an optimizer begins. That of
+//! a DO comes when DuckDB plans it, that of a procedure or function when it is compiled for its first call
 optional_ptr<LogicalPlRoot> FindPlRoot(LogicalOperator &plan);
 
 //===--------------------------------------------------------------------===//
@@ -117,8 +123,9 @@ PlNodeEffects GetPlEffects(ClientContext &context, const LogicalPlRoot &root, co
 //===--------------------------------------------------------------------===//
 // A step of another extension
 //===--------------------------------------------------------------------===//
-//! The block around a step of another extension while it runs, on the thread that runs the block. An error of a leaf is
-//! thrown and has to be let through: a handler of the block may be there for it
+//! The body around a step of another extension while it runs, on the thread that runs the body. An error of a leaf is
+//! thrown and has to be let through: a handler of the body may be there for it.
+//! A function runs for many calls at once, each with its own variables: a row is one of those that are at the step
 class PlFrame {
 public:
 	virtual ~PlFrame() = default;
@@ -127,17 +134,25 @@ public:
 	virtual ClientContext &GetContext() = 0;
 	//! Of the variables that are visible at the step, FOUND and ROW_COUNT too
 	virtual LogicalType GetType(const Identifier &variable) = 0;
+	//! For a single row
 	virtual Value Get(const Identifier &variable) = 0;
-	//! Casts the value to the type of the variable
+	//! Casts the value to the type of the variable. All rows get it
 	virtual void Set(const Identifier &variable, const Value &value) = 0;
+
+	//! 1, if the step has not said that it CanBatch
+	virtual idx_t RowCount() const = 0;
+	//! The values of all rows, flat
+	virtual Vector GetAll(const Identifier &variable) = 0;
+	//! Takes a value for each row, and casts them
+	virtual void SetAll(const Identifier &variable, Vector &values) = 0;
 
 	//! The leaves are the children of the step: assignments and queries
 	virtual idx_t LeafCount() const = 0;
-	//! Runs one as if it stood in the place of the step
+	//! Runs one, for all rows, as if it stood in the place of the step
 	virtual void Run(idx_t leaf) = 0;
 	//! Runs them with the same outcome as one after the other: what each sets, FOUND and ROW_COUNT, and the error of
 	//! the first that fails. Queries that are sure to only read, and to read nothing that one before them sets, run at
-	//! the same time, as many as plducksql_parallel_steps allows
+	//! the same time, as many as plducksql_parallel_steps allows, when there is a single row
 	virtual void RunTogether(const vector<idx_t> &leaves) = 0;
 };
 
@@ -158,7 +173,13 @@ public:
 	//! That of the logical operator
 	QueryLocation location;
 
-	//! Control has reached the step. It goes on with the next one after this
+	//! Whether Run takes more than one row. Otherwise a function with this step runs call by call
+	virtual bool CanBatch() const {
+		return false;
+	}
+	//! Control has reached the step. It goes on with the next one after this. Several threads may call the same
+	//! function at the same time, and the step lives as long as the body is kept: longer than the context that it was
+	//! made in
 	virtual void Run(PlFrame &frame) const = 0;
 };
 
@@ -181,6 +202,11 @@ protected:
 
 //! What DuckDB's binder gets for a DO. The nodes take the place of this table function after the binding
 ParserExtensionPlanResult PlanPlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body);
+
+//! The body of a procedure or function, or the text of an EXECUTE, to be run: makes the nodes, lets the optimizers of
+//! all extensions rewrite them and turns them into a program
+unique_ptr<PlProgram> CompilePlBody(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
+                                    const PlSignature &signature);
 
 void RegisterPlOperators(ExtensionLoader &loader);
 

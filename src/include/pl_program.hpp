@@ -8,6 +8,7 @@
 
 namespace duckdb {
 class ClientContext;
+class PhysicalPlan;
 } // namespace duckdb
 
 namespace plducksql {
@@ -194,8 +195,8 @@ struct PlProgram {
 	idx_t row_count_slot = 0;
 	//! A function only reads
 	bool is_function = false;
-	//! It has an EXECUTE: each call runs alone
-	bool has_dynamic = false;
+	//! Each call runs alone: it has an EXECUTE, or a step of another extension that takes one row
+	bool is_row_by_row = false;
 	//! Where the value of a function or the return code of a procedure is at the end
 	idx_t result_slot = 0;
 	//! RETURNS TABLE: the types of the columns
@@ -209,9 +210,12 @@ struct PlProgram {
 	Identifier name;
 	//! What the expressions write to, as nextval does
 	StatementProperties properties;
+	//! Holds the steps of other extensions. That of a DO is held by DuckDB
+	shared_ptr<PhysicalPlan> nodes;
 };
 
-//! Marks the names, if nobody did, makes the plan and binds the types. The parameters take the first slots of the frame
+//! Marks the names, if nobody did, makes the plan and binds the types. The parameters take the first slots of the
+//! frame. No optimizer sees it: to check a body. What runs comes from CompilePlBody
 unique_ptr<PlProgram> CompilePlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
                                      const PlSignature &signature = PlSignature());
 

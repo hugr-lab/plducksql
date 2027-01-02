@@ -79,9 +79,13 @@ executor of its own, hold here too.
 
 ### Procedures and functions
 
-Their bodies become the same nodes and go through the same rewriters when they are compiled. What is kept for later
-calls is the result. A function runs for a batch of rows at once: a step of somebody else says whether it can, and
-otherwise its function runs a row at a time.
+Their bodies, and the text of an `EXECUTE`, become the same nodes and go through the same rewriters when they are
+compiled. What is kept for later calls is the result, with the physical operators of others in it. `CREATE` only checks
+a body, without rewriters. When no other extension has registered an optimizer, the nodes are not made at all.
+
+A function runs for a batch of rows at once: a step of somebody else says whether it can, and otherwise its function runs
+a row at a time. So does one with a handler, as the rows of a batch go on one by one after an error. Steps run together
+only where there is a single row.
 
 ### As much as possible in DuckDB's own operators
 
@@ -130,7 +134,7 @@ a volatile function, or when a handler around the loop catches an error: the row
    `memory_limit`; a test for a remote database.
 2. **Done.** The contract: what a node says of itself, the frame and steps of somebody else, for a `DO`; the limits of
    cores; a test extension with a rewriter and an operator. An operator that is not a step of a body is still an error.
-3. Procedures and functions.
+3. **Done.** Procedures, functions and the text of an `EXECUTE`.
 4. Bodies put into the caller's plan.
 5. The rewriter of `FOR`; `IN MEMORY`.
 
@@ -181,7 +185,9 @@ Step 2, Apple silicon:
 - A block that nobody has changed takes as long as after step 1: 81 µs for one statement.
 - With PostgreSQL attached, reads of it and of DuckDB give the same answers as one by one, rows that are not committed too.
 
-Not tried: functions and procedures; a table with a trigger; a rewriter in a file of its own on Windows.
+Step 3: without a rewriter the calls of functions and procedures and an `EXECUTE` take as long as before.
+
+Not tried: a table with a trigger; a rewriter in a file of its own on Windows.
 
 ## Alternatives considered
 

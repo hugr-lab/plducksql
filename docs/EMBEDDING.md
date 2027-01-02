@@ -46,17 +46,19 @@ statements, expressions and types of DuckDB as leaves. A variable is a column na
 is shown in errors and never read. It refuses what a parsed body refuses: statements that are not allowed, `EXIT`
 outside a loop. A call is a `PlCall`, not a `CallStatement`.
 
-## Rewriting the plan of a DO
+## Rewriting the plan of a body
 
-An extension of its own, loaded beside this one, can change the steps of a `DO` before they run: put queries together,
-fold a loop, or put in a step that it runs itself. `test/rewriter/rewriter_extension.cpp` does all three, and CI runs the
-tests of the language with it.
+An extension of its own, loaded beside this one, can change the steps of a `DO`, a procedure or a function before they
+run: put queries together, fold a loop, or put in a step that it runs itself. `test/rewriter/rewriter_extension.cpp`
+does all three, and CI runs the tests of the language with it.
 
 It builds with the sources of this extension, as above, but does not call `RegisterPlducksql`. All that it uses is in
 `pl_operators.hpp`; `pl_marks.hpp` has the names of variables in statements. Both build against the same DuckDB commit.
 The name of the nodes has the version of the header in it: with another one `FindPlRoot` finds nothing and the plan stays.
 
-1. Register a `duckdb::OptimizerExtension` with a `pre_optimize_function`. `FindPlRoot(*plan)` gives the `DO`, or nothing.
+1. Register a `duckdb::OptimizerExtension` with a `pre_optimize_function`. `FindPlRoot(*plan)` gives the body, or nothing.
+   It comes when a `DO` is planned, and when a procedure, a function or the text of an `EXECUTE` is compiled: often once
+   for many calls. `signature` has the name and the parameters, which are variables of the body.
 2. Each node below is a `LogicalPlNode` with a `PlPlanNode`: its type, targets, expressions and statement. Nodes may be
    changed, moved, removed and replaced.
 3. `GetPlEffects(context, root, node)` says which variables and tables a node reads and sets, and whether it may leave the
@@ -70,7 +72,11 @@ The name of the nodes has the version of the header in it: with another one `Fin
   of several that run, those that are not done run again one by one, to give the error of the first.
 - Let an error of a child through: a handler of the block may be there for it.
 - A platform has checked the block before. What a rewriter adds is checked by nobody.
-- Steps of your own are for a `DO`, not yet for functions and procedures.
+- A function runs for many calls at once. A step whose `CanBatch` is true gets them as rows, with `RowCount`, `GetAll` and
+  `SetAll`; with any other step the function runs call by call, and so it does when it has an `EXCEPTION`. Children run
+  together only for a single row.
+- A step of a function may run on several threads at the same time, and is kept longer than the context it was made in.
+- `CREATE FUNCTION` and `CREATE PROCEDURE` check a body without the rewriters.
 
 `plducksql_threads` and `plducksql_parallel_steps` are settings like any other: a platform that relies on them has to
 refuse their `SET` to its users.

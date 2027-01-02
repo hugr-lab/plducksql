@@ -289,6 +289,85 @@ static void TestOthers(Connection &con) {
 	Do(con, "RESET rewriter");
 }
 
+//! Procedures, functions and the text of an EXECUTE. Each has names of its own: a body is compiled once for a plan
+static void TestRoutines(Connection &con) {
+	Do(con, "CREATE TABLE args AS SELECT range::INT AS x FROM range(5000)");
+	Do(con, "CREATE FUNCTION plus(x INT) RETURNS BIGINT VOLATILE AS $$ DECLARE y BIGINT := 0; BEGIN "
+	        "IF x % 3 = 0 THEN y := x + 1; ELSE y := x; END IF; RETURN y; END $$");
+	Do(con, "CREATE FUNCTION guarded(x INT) RETURNS BIGINT VOLATILE AS $$ DECLARE y BIGINT := 0; BEGIN "
+	        "BEGIN y := CASE WHEN x % 5 = 0 THEN error('five')::INT ELSE x END; "
+	        "EXCEPTION WHEN OTHERS THEN RETURN CASE WHEN SQLERRM = 'five' THEN -1 END; END; RETURN y; END $$");
+	Do(con, "CREATE FUNCTION pairs(x INT) RETURNS TABLE (v BIGINT) VOLATILE AS $$ DECLARE y BIGINT := 0; BEGIN "
+	        "y := x; RETURN NEXT y; y := x + 1; RETURN NEXT y; END $$");
+	const string plus = "SELECT sum(plus(x)) FROM args";
+	const string guarded = "SELECT sum(guarded(x)) FROM args";
+	const string pairs = "SELECT sum(v) FROM args, pairs(x)";
+	// 1667 of 5000 get one more; 1000 raise the error
+	CheckEqual(ValueOf(con, plus), "12499167", plus);
+	CheckEqual(ValueOf(con, guarded), "9999000", guarded);
+	CheckEqual(ValueOf(con, pairs), "25000000", pairs);
+	for (string what : {"double", "batch"}) {
+		Do(con, "SET rewriter = '" + what + "'");
+		CheckEqual(ValueOf(con, plus), "24998334", what + " " + plus);
+		CheckEqual(ValueOf(con, guarded), "19999000", what + " " + guarded);
+		CheckEqual(ValueOf(con, pairs), "50000000", what + " " + pairs);
+		CheckEqual(ValueOf(con, "SELECT sum(v) FROM pairs(4)"), "18", what + " a single call with rows");
+		// nothing was written in a handler's way, and the connection goes on
+		CheckEqual(ErrorOf(con, "SELECT 1"), "", what);
+	}
+	// the rows that are at the step: those of one branch. One by one where a handler is
+	Do(con, "SET rewriter = 'rows'");
+	Do(con, "SET threads = 1");
+	CheckEqual(ValueOf(con, "SELECT list(plus(x) ORDER BY x) FROM args WHERE x < 6"), "[2, 4, 4, 2, 4, 4]",
+	           "rows of a step");
+	CheckEqual(ValueOf(con, "SELECT list(guarded(x) ORDER BY x) FROM args WHERE x < 6"), "[-1, 1, 1, 1, 1, -1]",
+	           "rows of a step with a handler");
+	Do(con, "RESET threads");
+	// an error of the step itself, in a function
+	Do(con, "SET rewriter = 'wrong'");
+	auto error = ErrorOf(con, plus);
+	Check(StringUtil::Contains(error, "\"nobody\", which is no variable here"), "a wrong step in a function: " + error);
+
+	// a procedure, called by a client and by a block, and a loop that became a query
+	Do(con, "CREATE PROCEDURE fill(low INT, OUT last BIGINT) AS $$ BEGIN last := low; "
+	        "FOR r IN SELECT v FROM small LOOP INSERT INTO res VALUES (r + low); END LOOP; last := last + 1; END $$");
+	for (string what : {"", "fold", "all", "double"}) {
+		Do(con, "SET rewriter = '" + what + "'");
+		auto last = what == "double" ? "22" : "6";
+		Do(con, "DELETE FROM res");
+		CheckEqual(ValueOf(con, "CALL fill(5)"), last, "'" + what + "' CALL");
+		Do(con, "DO $$ DECLARE n BIGINT; BEGIN CALL fill(5, n); INSERT INTO res VALUES (n); END $$");
+		CheckEqual(ValueOf(con, "SELECT sum(v::INT) FROM res"), what == "double" ? "212" : "196",
+		           "'" + what + "' rows");
+		// the text of an EXECUTE
+		Do(con, "DELETE FROM res");
+		Do(con, "DO $$ BEGIN EXECUTE 'DECLARE a INT; BEGIN a := 4; INSERT INTO res VALUES (a); END'; END $$");
+		CheckEqual(ValueOf(con, "SELECT v FROM res"), what == "double" ? "8" : "4", "'" + what + "' EXECUTE");
+	}
+
+	// what the nodes say: the parameters are variables of the types that the call gave
+	Do(con, "SET rewriter = ''");
+	Do(con, "CREATE FUNCTION any_plus(x ANY) RETURNS BIGINT VOLATILE AS $$ DECLARE y BIGINT; BEGIN y := x + 1; "
+	        "RETURN y; END $$");
+	Do(con, "SET rewriter = 'tell'");
+	error = ErrorOf(con, "SELECT any_plus(x::SMALLINT) FROM args");
+	Check(StringUtil::Contains(error, "PL_ASSIGN reads[x:SMALLINT] sets[y:BIGINT] tables[] changes[]"),
+	      "a parameter: " + error);
+	// a body is only checked when it is created
+	Do(con, "CREATE FUNCTION told() RETURNS INT VOLATILE AS $$ BEGIN RETURN 1; END $$");
+	Check(!ErrorOf(con, "SELECT told()").empty(), "the rewriter sees a function");
+	// out of sight
+	for (string off :
+	     {"SET plducksql_optimizer = false", "SET disabled_optimizers = 'extension'", "PRAGMA disable_optimizer"}) {
+		Do(con, off);
+		CheckEqual(ValueOf(con, "SELECT told()"), "1", off);
+		Do(con, "RESET plducksql_optimizer");
+		Do(con, "RESET disabled_optimizers");
+		Do(con, "PRAGMA enable_optimizer");
+	}
+	Do(con, "RESET rewriter");
+}
+
 //! How many threads are in the function at the same time, and the most that were
 static atomic<int64_t> inside {0};
 static atomic<int64_t> most {0};
@@ -390,6 +469,7 @@ void TestRewriter() {
 	TestErrors(con);
 	TestTransaction(con);
 	TestOthers(con);
+	TestRoutines(con);
 	Do(con, "CREATE TABLE wide AS SELECT range AS i FROM range(1500000)");
 	Connection other(db);
 	con.BeginTransaction();

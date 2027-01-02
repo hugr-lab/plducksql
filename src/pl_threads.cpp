@@ -127,6 +127,10 @@ void LimitPlThreads(ClientContext &caller, ClientContext &context) {
 	}
 }
 
+bool IsPlThreads(const OptimizerExtension &extension) {
+	return extension.optimize_function == OptimizeBody;
+}
+
 void RegisterPlThreads(ExtensionLoader &loader) {
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	OptimizerExtension extension;

@@ -2,6 +2,7 @@
 
 #include "pl_executor.hpp"
 #include "pl_grammar.hpp"
+#include "pl_operators.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -44,7 +45,7 @@ namespace {
 unique_ptr<PlProgram> CompileProcedure(ClientContext &home, const PlStoredObject &object,
                                        const PlSignature &signature) {
 	auto block = ParsePlFunctionBody(home, object.body, signature);
-	auto program = CompilePlBlock(home, std::move(block), object.body, signature);
+	auto program = CompilePlBody(home, std::move(block), object.body, signature);
 	program->identity = object.header.ToValue().ToString() + object.body;
 	return program;
 }
