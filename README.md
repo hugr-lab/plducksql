@@ -37,6 +37,12 @@ A text runs with the rights of the body around it. In a procedure those are the 
 argument is joined into the text as it is can run anything. Pass values with `USING`, names through `quote_ident`, and
 `quote_literal` where a value has to stand in the text itself.
 
+### The plan of a block
+
+`EXPLAIN DO $$ .. $$` shows the steps of a block with their queries and runs nothing. The steps are nodes of DuckDB's
+plan, so an optimizer of another extension sees them; `SET plducksql_optimizer = false` hides them from it. Variables
+count towards `memory_limit`, as the rows of table variables do.
+
 ## Build and test
 
 ```sh

@@ -1,0 +1,172 @@
+# name: test/sql/plan_nodes.test
+# description: spec 006, step 1 - the steps of a DO as nodes of DuckDB's plan, and the memory of its variables
+# group: [sql]
+
+require plducksql
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE t (v INT);
+
+statement ok
+SET explain_output = 'physical_only';
+
+# --- EXPLAIN shows the steps and runs nothing ---
+
+query II
+EXPLAIN DO $$ DECLARE n INT := 1; BEGIN IF n = 1 THEN INSERT INTO t VALUES (n); END IF; END $$;
+----
+physical_plan	<REGEX>:.*Pl Do.*Pl Block.*Pl Assign.*Pl If.*n INTEGER := 1.*Pl Block.*WHEN \("n" = 1\).*Pl Run.*INSERT INTO t \(VALUES \("n"\)\).*
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+statement ok
+SET explain_output = 'all';
+
+query II
+EXPLAIN DO $$ BEGIN DELETE FROM t; END $$;
+----
+logical_plan	<REGEX>:.*Pl Run.*DELETE FROM t.*
+logical_opt	<REGEX>:.*Pl Run.*DELETE FROM t.*
+physical_plan	<REGEX>:.*Pl Run.*DELETE FROM t.*
+
+# every kind of node
+query II
+EXPLAIN (FORMAT json) DO $$ <<b>> DECLARE r RECORD; t2 TABLE (i INT); tx TRANSACTION; n INT; BEGIN
+  BEGIN tx; AT tx INTO n DO n := 1; END AT; COMMIT tx;
+  t2 := SELECT 1;
+  FOR r IN FROM t2 LOOP EXIT b WHEN r.i > 1; CONTINUE; END LOOP;
+  BEGIN EXECUTE 'SELECT 1'; EXCEPTION WHEN OTHERS THEN RAISE; END;
+END $$;
+----
+logical_plan	<REGEX>:.*PL_TRANSACTION.*PL_BEGIN.*PL_AT.*PL_COMMIT.*PL_LOOP.*PL_EXIT.*PL_TRY.*PL_EXECUTE.*PL_RAISE.*
+logical_opt	<REGEX>:.*PL_TABLE.*
+physical_plan	<REGEX>:.*PL_TABLE.*
+
+# mistakes are found as before
+statement error
+EXPLAIN DO $$ BEGIN nothing := 1; END $$;
+----
+nothing
+
+statement error
+EXPLAIN DO $$ DECLARE n INT; BEGIN n := no_such_function(1); END $$;
+----
+no_such_function
+
+# ANALYZE runs it
+query II
+EXPLAIN ANALYZE DO $$ BEGIN INSERT INTO t VALUES (1); END $$;
+----
+analyzed_plan	<REGEX>:.*INSERT INTO t.*
+
+query I
+SELECT count(*) FROM t;
+----
+1
+
+# not in a body
+statement error
+DO $$ BEGIN EXPLAIN DO 'BEGIN END'; END $$;
+----
+EXPLAIN is not allowed in a block
+
+# with a profile
+statement ok
+PRAGMA enable_profiling = 'no_output';
+
+statement ok
+DO $$ BEGIN INSERT INTO t VALUES (2); END $$;
+
+statement ok
+PRAGMA disable_profiling;
+
+# --- hidden from the optimizers ---
+
+statement ok
+SET plducksql_optimizer = false;
+
+query II
+EXPLAIN DO $$ BEGIN DELETE FROM t; END $$;
+----
+logical_plan	<!REGEX>:.*Pl Run.*
+logical_opt	<!REGEX>:.*Pl Run.*
+physical_plan	<!REGEX>:.*Pl Run.*
+
+statement ok
+DO $$ BEGIN DELETE FROM t; END $$;
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+statement ok
+RESET plducksql_optimizer;
+
+# --- variables count towards memory_limit ---
+
+statement ok
+CREATE FUNCTION reserved() RETURNS BIGINT VOLATILE AS $$ BEGIN
+  RETURN (SELECT sum(memory_usage_bytes) FROM duckdb_memory() WHERE tag = 'EXTENSION');
+END $$;
+
+statement ok
+DO $$ DECLARE s VARCHAR := ''; l INT[]; n BIGINT; BEGIN
+  s := repeat('x', 50000000);
+  n := reserved();
+  IF n < 50000000 OR n > 120000000 THEN RAISE EXCEPTION 'a text: %', n; END IF;
+  l := range(10000000);
+  n := reserved();
+  IF n < 90000000 THEN RAISE EXCEPTION 'a list: %', n; END IF;
+  -- a smaller value gives the rest back
+  s := 'short';
+  l := [1];
+  n := reserved();
+  IF n > 1000000 THEN RAISE EXCEPTION 'nothing was given back: %', n; END IF;
+  -- and a loop does not pile it up
+  FOR i IN FROM range(20) LOOP s := repeat('y', 10000000 + i::INT); END LOOP;
+  n := reserved();
+  IF n > 30000000 THEN RAISE EXCEPTION 'a loop: %', n; END IF;
+END $$;
+
+query I
+SELECT coalesce(sum(memory_usage_bytes), 0) FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+0
+
+statement ok
+SET memory_limit = '100MB';
+
+statement error
+DO $$ DECLARE a VARCHAR; b VARCHAR; BEGIN a := repeat('x', 60000000); b := repeat('y', 60000000); END $$;
+----
+Out of Memory Error
+
+# the variable keeps the value that it had
+statement ok
+DO $$ DECLARE a VARCHAR; b VARCHAR := 'old'; state VARCHAR; BEGIN
+  a := repeat('x', 60000000);
+  BEGIN b := repeat('y', 60000000); EXCEPTION WHEN OTHERS THEN state := sqlstate; END;
+  IF b <> 'old' OR state <> '53200' THEN RAISE EXCEPTION '% %', length(b), state; END IF;
+END $$;
+
+# the arguments of a procedure are variables too
+statement ok
+CREATE PROCEDURE takes(s VARCHAR, INOUT n BIGINT) AS $$ BEGIN n := reserved(); END $$;
+
+statement ok
+DO $$ DECLARE n BIGINT := 0; s VARCHAR := repeat('x', 20000000); BEGIN
+  CALL takes(s, n);
+  IF n < 40000000 THEN RAISE EXCEPTION '%', n; END IF;
+END $$;
+
+query I
+SELECT coalesce(sum(memory_usage_bytes), 0) FROM duckdb_memory() WHERE tag = 'EXTENSION';
+----
+0

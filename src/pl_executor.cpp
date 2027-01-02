@@ -181,7 +181,7 @@ PlExecutor::PlExecutor(PlHome &home, shared_ptr<PlProgram> program_p, PlCallStac
 PlExecutor::PlExecutor(PlHome &home, const PlProgram &program, idx_t count, optional_ptr<PlCallStack> stack)
     : home(home), context(home.context), program(program), count(count), types(program.slots), places(count, 0),
       rows(count), states(program.steps.size()), transactions(program.transactions.size()), true_rows(count),
-      stack(stack) {
+      reserved(BufferManager::GetBufferManager(home.context)), stack(stack) {
 	D_ASSERT(count > 0 && count <= STANDARD_VECTOR_SIZE);
 	for (auto &type : types) {
 		if (type.id() == LogicalTypeId::UNKNOWN) {
@@ -264,7 +264,30 @@ void PlExecutor::RunCalls() {
 	}
 }
 
+void PlExecutor::CountMemory(idx_t slot, const Vector &variable) {
+	if (sizes.empty()) {
+		// a parameter: the first step counts it with the others
+		return;
+	}
+	auto size = variable.GetAllocationSize();
+	if (size != sizes[slot]) {
+		reserved.Resize(reserved.GetSize() - sizes[slot] + size);
+		sizes[slot] = size;
+	}
+}
+
 bool PlExecutor::RunSteps(optional<ErrorData> &error) {
+	if (sizes.empty()) {
+		sizes.resize(types.size(), 0);
+		try {
+			for (idx_t slot = 0; slot < sizes.size(); slot++) {
+				CountMemory(slot, frame.data[slot]);
+			}
+		} catch (std::exception &ex) {
+			error = ErrorData(ex);
+			return false;
+		}
+	}
 	while (TakeStep()) {
 		auto &step = program.steps[current];
 		TryStep(step, error);
@@ -588,8 +611,16 @@ void PlExecutor::Store(idx_t slot, Vector &value) {
 		if (row_count < count) {
 			VectorOperations::Copy(variable, fresh, count, 0, 0);
 		}
+		CopyTaken(value, fresh);
+		// the old value stays when the new one does not fit
+		CountMemory(slot, fresh);
 		variable.Reference(fresh);
+		return;
 	}
+	CopyTaken(value, variable);
+}
+
+void PlExecutor::CopyTaken(Vector &value, Vector &variable) const {
 	if (row_count == count) {
 		VectorOperations::Copy(value, variable, count, 0, 0);
 	} else {
@@ -1567,20 +1598,18 @@ void PlExecutor::SetType(idx_t slot, const LogicalType &type) {
 			MakePlLimit("a record gets other columns while other rows still use it").Throw();
 		}
 	}
+	Vector column(type, count);
+	for (idx_t row = 0; row < count; row++) {
+		FlatVector::SetNull(column, row, true);
+	}
+	FlatVector::SetSize(column, count_t(count));
+	// before anything changes: it may fail
+	CountMemory(slot, column);
 	types[slot] = type;
 	DataChunk fresh;
 	fresh.InitializeEmpty(types);
 	for (idx_t i = 0; i < types.size(); i++) {
-		if (i != slot) {
-			fresh.data[i].Reference(frame.data[i]);
-			continue;
-		}
-		Vector column(type, count);
-		for (idx_t row = 0; row < count; row++) {
-			FlatVector::SetNull(column, row, true);
-		}
-		FlatVector::SetSize(column, count_t(count));
-		fresh.data[i].Reference(column);
+		fresh.data[i].Reference(i == slot ? column : frame.data[i]);
 	}
 	fresh.SetChildCardinality(count);
 	frame.Move(fresh);

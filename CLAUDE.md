@@ -32,6 +32,7 @@ GEN=ninja make                      # release: duckdb CLI + unittest + plducksql
 GEN=ninja make debug
 
 build/release/test/unittest 'test/sql/*'    # the sqllogictest suite (what CI runs)
+scripts/ci/test_without_nodes.sh            # the same with the steps of a DO hidden from DuckDB's optimizers
 build/release/extension/plducksql/plducksql_cpp_test    # what SQL cannot reach: the walk, many rows, cancelling
 build/release/extension/plducksql/plducksql_host_test   # the language inside another extension, with a platform
 scripts/ci/smoke_load.sh                    # the loadable, out of tree

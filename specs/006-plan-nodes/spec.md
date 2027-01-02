@@ -42,7 +42,10 @@ executor of its own, hold here too.
 - **What a node says of itself**: the variables that it reads and sets, with their types; the tables that it reads and
   writes; whether it may leave the order of the steps (`EXIT`, `RETURN`, `RAISE`). Where that is not known, as for
   `EXECUTE`, `CALL` or a function that may write, it says so, and a rewriter has to leave the node in its place.
-- `EXPLAIN DO $$ .. $$` shows the nodes after all optimizers, with the text of each query.
+- `EXPLAIN DO $$ .. $$` shows the nodes after all optimizers, with the text of each query. `EXPLAIN ANALYZE` runs the
+  block; DuckDB names every operator of an extension `EXTENSION` there, and times the block as a whole.
+- Types, and functions in expressions, are bound when the physical plan is made, after the optimizers. Which databases
+  the expressions write to, as `nextval` does, is therefore told to DuckDB when the block starts, not when it is bound.
 
 ### How it runs
 
@@ -84,8 +87,9 @@ steer, and the work is DuckDB's:
 
 ### Memory
 
-- All that a body keeps is counted towards `memory_limit`: table variables, rows read ahead, rows of the result, and
-  from step 1 on also the variables. The queries of a body have the `operator_memory_limit` of the caller.
+- All that a body keeps is counted towards `memory_limit`: table variables, rows read ahead, rows of the result, and the
+  variables. A value that does not fit is not assigned, and a handler can take the error, `53200`. The queries of a
+  body have the `operator_memory_limit` of the caller.
 - What has rows spills to disk: table variables, rows read ahead and rows of the result, as today. A single value does
   not: DuckDB needs it whole. One that does not fit is an out of memory error, and rows belong in a table variable.
 - `t TABLE (..) IN MEMORY` keeps a table variable from being spilled, for one that is small and read in each turn of a
@@ -110,8 +114,9 @@ a volatile function, or when a handler around the loop catches an error: the row
 
 ### Steps
 
-1. Nodes for `DO`, logical and physical, over the executor of today; `EXPLAIN`; variables counted towards
-   `memory_limit`; a test for a remote database.
+1. **Done.** Nodes for `DO`, logical and physical, over the executor of today; `EXPLAIN`; variables counted towards
+   `memory_limit`; a test for a remote database. What a node says of itself comes with the contract in step 2. Until
+   then an operator of somebody else in the plan is an error.
 2. The frame and steps of somebody else, and the limits of cores; a test extension with a rewriter and an operator.
 3. Procedures and functions.
 4. Bodies put into the caller's plan.
@@ -145,7 +150,9 @@ A prototype with nodes for blocks, assignments, queries and `FOR`:
 - DuckDB's optimizers and its check of plans leave the nodes alone.
 - Two reads at the same time gain nothing, 41 to 43 ms against 44, when each of them uses all cores by itself.
 - The nodes cost nothing that can be seen in a block of one statement, 90 µs, and about 0.4 ms in one of 50 `IF`, which
-  takes 1.4 ms. Step 1 has to find out where that goes.
+  takes 1.4 ms. Step 1 found 0.3 ms, about 1 µs for each of its 250 nodes, and a profile puts it into DuckDB: each of its
+  optimizers, and the search for correlated subqueries before them, walks the whole tree. `plducksql_optimizer = false`
+  saves it.
 - ThreadSanitizer and AddressSanitizer find nothing in reads at the same time, with functions, macros and a file.
 
 - A limit of 2 threads on one connection, over 30,000,000 rows: a sum, a `GROUP BY` of 1,000,000 groups and a join keep

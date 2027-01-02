@@ -207,6 +207,10 @@ struct PlProgram {
 unique_ptr<PlProgram> CompilePlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
                                      const PlSignature &signature = PlSignature());
 
+//! The second half of it: binds the types and takes the statements out of the plan
+unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, PlPlanNode &plan, const string &body,
+                                    const PlSignature &signature = PlSignature());
+
 //! Throws for a parameter of type ANY whose argument was a bare NULL: any value put into it would be lost
 void CheckHasType(const Identifier &variable, const LogicalType &type);
 

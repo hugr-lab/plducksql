@@ -4,6 +4,7 @@
 #include "pl_error.hpp"
 #include "pl_executor.hpp"
 #include "pl_function.hpp"
+#include "pl_operators.hpp"
 #include "pl_plan.hpp"
 #include "pl_platform.hpp"
 #include "pl_procedure.hpp"
@@ -29,6 +30,7 @@
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/extension_statement.hpp"
 #include "duckdb/parser/statement/multi_statement.hpp"
 #include "duckdb/planner/extension_callback.hpp"
@@ -60,42 +62,25 @@ struct BlockData : public ParserExtensionParseData {
 	}
 };
 
-struct DoInfo : public TableFunctionInfo {
-	unique_ptr<PlProgram> program;
-};
-
-struct DoBindData : public TableFunctionData {
-	explicit DoBindData(shared_ptr<TableFunctionInfo> info) : info(std::move(info)) {
+struct RunOnceData : public TableFunctionData {
+	explicit RunOnceData(shared_ptr<TableFunctionInfo> info) : info(std::move(info)) {
 	}
 	shared_ptr<TableFunctionInfo> info;
 };
 
-unique_ptr<FunctionData> BindBlock(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
-                                   vector<Identifier> &names) {
+unique_ptr<FunctionData> BindRunOnce(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                     vector<Identifier> &names) {
 	// a statement has a column even when it returns nothing
 	names = {Identifier("Success")};
 	return_types = {LogicalType::BOOLEAN};
-	return make_uniq<DoBindData>(input.table_function.function_info);
-}
-
-//! The whole block in one call, on one thread. No rows
-void RunBlock(ClientContext &context, TableFunctionInput &input, DataChunk &) {
-	auto &info = input.bind_data->Cast<DoBindData>().info->Cast<DoInfo>();
-	PlExecutor(context, *info.program, 1).Run();
+	return make_uniq<RunOnceData>(input.table_function.function_info);
 }
 
 ParserExtensionPlanResult PlanBlock(ParserExtensionInfo *, ClientContext &context,
                                     unique_ptr<ParserExtensionParseData> parse_data) {
 	CheckDuckDBSource(DuckDB::SourceID());
 	auto &data = parse_data->Cast<BlockData>();
-	auto info = make_shared_ptr<DoInfo>();
-	info->program = CompilePlBlock(context, std::move(data.block), data.body);
-
-	ParserExtensionPlanResult result;
-	result.function = TableFunction("plducksql_do", {}, RunBlock, BindBlock);
-	result.modified_databases = info->program->properties.modified_databases;
-	result.function.function_info = std::move(info);
-	return result;
+	return PlanPlBlock(context, std::move(data.block), data.body);
 }
 
 unique_ptr<SQLStatement> MakeStatement(unique_ptr<BlockData> data) {
@@ -122,7 +107,7 @@ struct CreateFunctionInfo : public TableFunctionInfo {
 };
 
 void RunCreateFunction(ClientContext &context, TableFunctionInput &input, DataChunk &) {
-	auto &info = input.bind_data->Cast<DoBindData>().info->Cast<CreateFunctionInfo>();
+	auto &info = input.bind_data->Cast<RunOnceData>().info->Cast<CreateFunctionInfo>();
 	CreatePlFunction(context, *info.definition);
 }
 
@@ -132,7 +117,7 @@ ParserExtensionPlanResult PlanCreateFunction(ParserExtensionInfo *, ClientContex
 	auto info = make_shared_ptr<CreateFunctionInfo>();
 	info->definition = std::move(parse_data->Cast<FunctionParseData>().definition);
 	ParserExtensionPlanResult result;
-	result.function = TableFunction("plducksql_create_function", {}, RunCreateFunction, BindBlock);
+	result.function = TableFunction("plducksql_create_function", {}, RunCreateFunction, BindRunOnce);
 	result.function.function_info = std::move(info);
 	return result;
 }
@@ -158,7 +143,7 @@ struct DropProcedureInfo : public TableFunctionInfo {
 };
 
 void RunDrop(ClientContext &context, TableFunctionInput &input, DataChunk &) {
-	auto &info = input.bind_data->Cast<DoBindData>().info->Cast<DropProcedureInfo>();
+	auto &info = input.bind_data->Cast<RunOnceData>().info->Cast<DropProcedureInfo>();
 	DropPlProcedure(context, info.name, info.if_exists);
 }
 
@@ -170,12 +155,16 @@ ParserExtensionPlanResult PlanDrop(ParserExtensionInfo *, ClientContext &,
 	info->name = data.name;
 	info->if_exists = data.if_exists;
 	ParserExtensionPlanResult result;
-	result.function = TableFunction("plducksql_drop_procedure", {}, RunDrop, BindBlock);
+	result.function = TableFunction("plducksql_drop_procedure", {}, RunDrop, BindRunOnce);
 	result.function.function_info = std::move(info);
 	return result;
 }
 
 optional_ptr<BlockData> GetBlockData(SQLStatement &statement) {
+	if (statement.type == StatementType::EXPLAIN_STATEMENT) {
+		// EXPLAIN ANALYZE runs it
+		return GetBlockData(*statement.Cast<ExplainStatement>().stmt);
+	}
 	if (statement.type != StatementType::EXTENSION_STATEMENT) {
 		return nullptr;
 	}
@@ -1042,6 +1031,7 @@ public:
 		return {
 		    GrammarChange::AddRule("PlDo <- 'DO' StringLiteral", StartDo),
 		    GrammarChange::PrependChoice("Statement", "PlDo"),
+		    GrammarChange::AddChoice("ExplainableStatements", "PlDo"),
 		    GrammarChange::AddRule(
 		        "PlCreateFunction <- 'CREATE' OrReplace? 'FUNCTION' QualifiedName "
 		        "Parens(List(PlFunctionParameter)?) 'RETURNS' PlReturns PlVolatility? 'AS' StringLiteral",

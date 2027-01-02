@@ -8,5 +8,7 @@ void CheckEqual(const duckdb::string &actual, const duckdb::string &expected, co
 
 //! test_tree.cpp
 void TestTree();
+//! test_nodes.cpp
+void TestNodes();
 //! test_executor.cpp
 void TestExecutor();

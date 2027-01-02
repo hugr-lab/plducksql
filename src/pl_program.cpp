@@ -998,7 +998,11 @@ void CheckHasType(const Identifier &variable, const LogicalType &type) {
 unique_ptr<PlProgram> CompilePlBlock(ClientContext &context, unique_ptr<PlBlock> block, const string &body,
                                      const PlSignature &signature) {
 	MarkPlNames(*block, body, signature);
-	auto plan = BuildPlPlan(std::move(block));
+	return CompilePlPlan(context, *BuildPlPlan(std::move(block)), body, signature);
+}
+
+unique_ptr<PlProgram> CompilePlPlan(ClientContext &context, PlPlanNode &plan, const string &body,
+                                    const PlSignature &signature) {
 	auto program = make_uniq<PlProgram>();
 	program->body = body;
 	program->name = signature.name;
@@ -1006,7 +1010,7 @@ unique_ptr<PlProgram> CompilePlBlock(ClientContext &context, unique_ptr<PlBlock>
 	Compiler compiler(context, *program, location);
 	ErrorData error;
 	try {
-		compiler.Compile(*plan, signature);
+		compiler.Compile(plan, signature);
 	} catch (std::exception &ex) {
 		error = ErrorAtPlace(ex, location, body, signature.name);
 	}

@@ -22,7 +22,7 @@ if(BUILD_UNITTESTS
    AND NOT EMSCRIPTEN)
   add_executable(
     plducksql_cpp_test test/cpp/main.cpp test/cpp/test_executor.cpp
-                       test/cpp/test_tree.cpp)
+                       test/cpp/test_nodes.cpp test/cpp/test_tree.cpp)
   target_include_directories(
     plducksql_cpp_test
     PRIVATE ${CMAKE_SOURCE_DIR}/extension/core_functions/include)

@@ -10,6 +10,7 @@ set(PLDUCKSQL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_function.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_grammar.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_marks.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/pl_operators.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_plan.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_plan_function.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/pl_platform.cpp

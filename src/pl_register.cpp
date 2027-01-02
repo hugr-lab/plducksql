@@ -3,6 +3,7 @@
 #include "pl_executor.hpp"
 #include "pl_function.hpp"
 #include "pl_grammar.hpp"
+#include "pl_operators.hpp"
 #include "pl_plan_function.hpp"
 #include "pl_procedure.hpp"
 #include "pl_table_function.hpp"
@@ -58,6 +59,7 @@ void RegisterPlducksql(ExtensionLoader &loader, const string &version) {
 	RegisterPlFunctions(loader);
 	RegisterPlProcedures(loader);
 	RegisterPlTableFunctions(loader);
+	RegisterPlOperators(loader);
 	RegisterPlGrammar(loader);
 	config.AddExtensionOption(Identifier(PL_BATCH_SETTING),
 	                          "From how many calls of a plducksql function on its queries run once for all, 0: never",
