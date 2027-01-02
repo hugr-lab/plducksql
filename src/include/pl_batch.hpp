@@ -25,6 +25,9 @@ struct PlQueryLook {
 PlQueryLook LookAtQuery(ClientContext &context, unique_ptr<SQLStatement> query,
                         const identifier_map_t<BoundParameterData> &parameters);
 
+//! Whether one of the databases that are read takes whole queries as text
+bool ReadsRemote(ClientContext &context, const StatementProperties &properties);
+
 //! The query for all rows at once. The columns of the batch are the number of the row and the variables, whose names in
 //! the query are columns of PL_BATCH. The result: the number of the row, NULL if the query gave it nothing, its columns
 unique_ptr<SQLStatement> MakeBatchQuery(unique_ptr<SelectStatement> query, unique_ptr<ColumnDataCollection> batch,

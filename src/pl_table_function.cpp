@@ -3,6 +3,7 @@
 #include "pl_executor.hpp"
 #include "pl_function.hpp"
 #include "pl_grammar.hpp"
+#include "pl_inline.hpp"
 #include "pl_operators.hpp"
 #include "pl_procedure.hpp"
 #include "pl_storage.hpp"
@@ -122,13 +123,31 @@ unique_ptr<Expression> Column(const LogicalType &type, TableIndex table, idx_t c
 	return make_uniq<BoundColumnRefExpression>(type, ColumnBinding(table, ProjectionIndex(column)));
 }
 
+//! FROM f(1): the query of the body, if the body is no more than that
+unique_ptr<LogicalOperator> PlanOneCall(ClientContext &context, TableFunctionBindInput &input,
+                                        const vector<Value> &inputs, TableIndex bind_index, vector<Identifier> &names) {
+	if (input.table_function.GetName() == Identifier(PL_ROWS_VOLATILE)) {
+		return nullptr;
+	}
+	auto call = ReadPlTableCall(context, inputs, PlHeader::TABLE_FUNCTION);
+	CheckNotCalled(context, call.object.header.name);
+	auto result = PlanPlBody(*input.binder, call, bind_index);
+	auto &rows = call.signature.returns_rows;
+	if (result && rows) {
+		for (auto &column : StructType::GetChildTypes(*rows)) {
+			names.push_back(column.first);
+		}
+	}
+	return result;
+}
+
 //! SELECT row.a, row.b FROM (SELECT unnest(call(body, header, arguments)) AS row FROM <input>)
 unique_ptr<LogicalOperator> PlanRows(ClientContext &context, TableFunctionBindInput &input, TableIndex bind_index,
                                      vector<Identifier> &names) {
-	if (!input.input_plan || !*input.input_plan) {
-		return nullptr;
-	}
 	CheckDuckDBSource(DuckDB::SourceID());
+	if (!input.input_plan || !*input.input_plan) {
+		return PlanOneCall(context, input, input.inputs, bind_index, names);
+	}
 	// SELECT body, header, row(arguments), made by DuckDB of the arguments of our function
 	auto &plan = *input.input_plan;
 	if (plan->type != LogicalOperatorType::LOGICAL_PROJECTION || plan->expressions.size() != 3 ||
@@ -139,6 +158,18 @@ unique_ptr<LogicalOperator> PlanRows(ClientContext &context, TableFunctionBindIn
 	auto header_value = ExpressionExecutor::EvaluateScalar(context, *plan->expressions[1]);
 	auto header = PlHeader::FromValue(header_value);
 	CheckNotCalled(context, header.name);
+	Value row;
+	if (plan->children[0]->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN && IsConsistent(*plan->expressions[2]) &&
+	    plan->expressions[2]->IsFoldable() &&
+	    ExpressionExecutor::TryEvaluateScalar(context, *plan->expressions[2], row)) {
+		// a variable of a body around this one: its value is known, but DuckDB goes by the name that was written
+		auto result = PlanOneCall(context, input, {body, header_value, row}, bind_index, names);
+		if (result) {
+			// DuckDB would put what is left here below the scan of the body
+			plan.reset();
+			return result;
+		}
+	}
 
 	auto &binder = *input.binder;
 	auto arguments = std::move(plan->expressions[2]->Cast<BoundFunctionExpression>().GetChildrenMutable());

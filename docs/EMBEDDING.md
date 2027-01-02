@@ -78,5 +78,9 @@ The name of the nodes has the version of the header in it: with another one `Fin
 - A step of a function may run on several threads at the same time, and is kept longer than the context it was made in.
 - `CREATE FUNCTION` and `CREATE PROCEDURE` check a body without the rewriters.
 
-`plducksql_threads` and `plducksql_parallel_steps` are settings like any other: a platform that relies on them has to
-refuse their `SET` to its users.
+A function of one `RETURN QUERY` has no nodes where its query is put into the plan of the caller: a rewriter sees it there
+as DuckDB's own operators. The plan then has tables that only the function may read. A platform whose checks or rules go
+by the tables of a plan, or whose functions hide rows from their callers, sets `plducksql_inline = false`.
+
+`plducksql_inline`, `plducksql_threads` and `plducksql_parallel_steps` are settings like any other: a platform that
+relies on them has to refuse their `SET` to its users.

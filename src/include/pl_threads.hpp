@@ -18,6 +18,9 @@ constexpr const char *PL_THREADS_SETTING = "plducksql_threads";
 //! Puts the limit that the caller has on all queries of the context, which belongs to a body
 void LimitPlThreads(ClientContext &caller, ClientContext &context);
 
+//! Whether the caller has one
+bool HasPlThreadLimit(ClientContext &context);
+
 //! Whether it is the optimizer that sets the limit. It has nothing to do with the nodes of a body
 bool IsPlThreads(const OptimizerExtension &extension);
 

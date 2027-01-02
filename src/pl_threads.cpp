@@ -119,11 +119,20 @@ void OptimizeBody(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &p
 
 } // namespace
 
-void LimitPlThreads(ClientContext &caller, ClientContext &context) {
+static idx_t GetLimit(ClientContext &context) {
 	Value count;
-	if (caller.TryGetCurrentSetting(Identifier(PL_THREADS_SETTING), count) && !count.IsNull() &&
-	    UBigIntValue::Get(count) > 0) {
-		context.registered_state->Insert(PL_THREADS_SETTING, make_shared_ptr<ThreadLimit>(UBigIntValue::Get(count)));
+	auto is_set = context.TryGetCurrentSetting(Identifier(PL_THREADS_SETTING), count) && !count.IsNull();
+	return is_set ? UBigIntValue::Get(count) : 0;
+}
+
+bool HasPlThreadLimit(ClientContext &context) {
+	return GetLimit(context) > 0;
+}
+
+void LimitPlThreads(ClientContext &caller, ClientContext &context) {
+	auto count = GetLimit(caller);
+	if (count > 0) {
+		context.registered_state->Insert(PL_THREADS_SETTING, make_shared_ptr<ThreadLimit>(count));
 	}
 }
 

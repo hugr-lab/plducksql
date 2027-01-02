@@ -191,7 +191,9 @@ static void TestRemote(Connection &con, RemoteServer &server) {
 	     {"ATTACH 'somewhere' AS far (TYPE plducksql_test_remote)", "CREATE TABLE far.sales (tenant INT, v INT)",
 	      "CREATE TABLE far.log (v INT)", "CREATE OR REPLACE TABLE res (v BIGINT)",
 	      "CREATE OR REPLACE FUNCTION total(who INT) RETURNS BIGINT AS $$ BEGIN "
-	      "RETURN (SELECT sum(v) FROM far.sales WHERE tenant = who); END $$"}) {
+	      "RETURN (SELECT sum(v) FROM far.sales WHERE tenant = who); END $$",
+	      "CREATE OR REPLACE FUNCTION sold(who INT) RETURNS TABLE (v INT) AS $$ BEGIN "
+	      "RETURN QUERY SELECT v FROM far.sales WHERE tenant = who; END $$"}) {
 		CheckEqual(ErrorOf(con, sql), "", sql);
 	}
 	Connection there(server.db);
@@ -223,6 +225,9 @@ static void TestRemote(Connection &con, RemoteServer &server) {
 	CheckEqual(ValueOf(con, "SELECT total(2)"), "155", "a function");
 	CheckEqual(server.TakeQueries(), "SELECT (SELECT sum(v) FROM sales WHERE (tenant = 2))",
 	           "the server got of a function");
+	CheckEqual(ValueOf(con, "SELECT sum(v) FROM sold(1) WHERE v > 20"), "75", "a function with rows");
+	CheckEqual(server.TakeQueries(), "SELECT v FROM sales WHERE (tenant = 1)",
+	           "the server got of a function with rows");
 }
 
 void TestNodes() {

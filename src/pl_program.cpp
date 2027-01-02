@@ -1012,9 +1012,12 @@ unique_ptr<Expression> BindPlExpression(ClientContext &context, unique_ptr<Parse
 	expression_binder.target_type = type;
 	auto result = expression_binder.Bind(expression);
 	ColumnsToSlots(result, visible);
-	for (auto &entry : binder->GetStatementProperties().modified_databases) {
+	auto &bound = binder->GetStatementProperties();
+	for (auto &entry : bound.modified_databases) {
 		properties.modified_databases.insert(entry);
 	}
+	// now() is a constant by here: that of this statement
+	properties.always_require_rebind = properties.always_require_rebind || bound.always_require_rebind;
 	return result;
 }
 

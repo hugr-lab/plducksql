@@ -22,9 +22,6 @@
 
 namespace plducksql {
 
-namespace {
-
-//! A function in FROM may do anything, postgres_execute and checkpoint are ones. These only read
 bool IsReadingTableFunction(const Identifier &name) {
 	static const identifier_set_t NAMES {
 	    Identifier("range"),     Identifier("generate_series"), Identifier("unnest"),       Identifier("repeat"),
@@ -33,6 +30,8 @@ bool IsReadingTableFunction(const Identifier &name) {
 	    Identifier("glob")};
 	return NAMES.count(name) > 0;
 }
+
+namespace {
 
 bool IsCallOfPl(const Identifier &name) {
 	static const identifier_set_t NAMES {Identifier(PL_CALL_IMMUTABLE), Identifier(PL_CALL_STABLE),

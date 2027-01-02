@@ -1,5 +1,6 @@
 #include "pl_variables.hpp"
 
+#include "pl_inline.hpp"
 #include "pl_marks.hpp"
 #include "pl_query_walk.hpp"
 
@@ -281,7 +282,8 @@ GetSQLValueFunctionReturnType BindVariable(PlannerExtensionInput &input, const s
 	} else {
 		return GetSQLValueFunctionReturnType::CONTINUE_BINDING;
 	}
-	if (!input.binder.GetParameters() || !input.binder.StatementHasParameter(Identifier(column_name))) {
+	auto value = FindInlinedVariable(input.context, Identifier(column_name));
+	if (!value && (!input.binder.GetParameters() || !input.binder.StatementHasParameter(Identifier(column_name)))) {
 		throw BinderException("the variable \"%s\" cannot be used here", name);
 	}
 	auto conflict = IsVisible(input.binder, Identifier(first_name));
@@ -298,6 +300,10 @@ GetSQLValueFunctionReturnType BindVariable(PlannerExtensionInput &input, const s
 		throw BinderException("\"%s\" is both a variable and a column or a table of the query: rename the variable, or "
 		                      "write the column with its table and the variable with the label of its block",
 		                      name);
+	}
+	if (value) {
+		result = ConstantExpression::FromValue(*value);
+		return GetSQLValueFunctionReturnType::FINISH_BINDING;
 	}
 	auto parameter = make_uniq<ParameterExpression>();
 	parameter->IdentifierMutable() = Identifier(column_name);

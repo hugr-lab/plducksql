@@ -1,0 +1,415 @@
+# name: test/sql/inline_body.test
+# description: spec 006, step 4 - a body that is a part of the caller's plan gives what the call gives
+# group: [sql]
+
+require plducksql
+
+require core_functions
+
+statement ok
+SET memory_limit = '4GB';
+
+statement ok
+CREATE TABLE t AS SELECT i, i % 10 AS g, 's' || i AS s FROM range(5000) r(i);
+
+statement ok
+CREATE FUNCTION f(n BIGINT) RETURNS TABLE (a BIGINT, b VARCHAR) AS $$ BEGIN
+  RETURN QUERY SELECT i, s FROM t WHERE i >= n;
+END $$;
+
+query II
+SELECT * FROM f(4998) ORDER BY a DESC;
+----
+4999	s4999
+4998	s4998
+
+query III
+SELECT x.a, y.b, z.c FROM f(4998) x JOIN f(4999) AS y USING (a), (SELECT count(*) AS c FROM f(NULL)) z;
+----
+4999	s4999	0
+
+query I
+SELECT count(*) FROM (FROM f(10) UNION ALL FROM f(4990));
+----
+5000
+
+statement ok
+PREPARE q AS SELECT count(*), min(b) FROM f($1);
+
+query II
+EXECUTE q(4999);
+----
+1	s4999
+
+query II
+EXECUTE q(4990);
+----
+10	s4990
+
+# assignments before the query, a label, a struct and a RETURN behind it
+statement ok
+CREATE FUNCTION gg(n BIGINT, r STRUCT(k BIGINT)) RETURNS TABLE (a HUGEINT, b BIGINT) AS $$
+<<l>> DECLARE x BIGINT := n * 2; y INT; z STRUCT(k BIGINT) := r;
+BEGIN
+  x := x + 1;
+  RETURN QUERY SELECT i, l.x + z.k + gg.n + coalesce(y, 0) FROM t WHERE i < l.x ORDER BY i DESC LIMIT n;
+  RETURN;
+END $$;
+
+query II
+FROM gg(3, {'k': 10});
+----
+6	20
+5	20
+4	20
+
+# one in another, in a view, and in the body of a function that runs
+statement ok
+CREATE FUNCTION outer_f(n BIGINT) RETURNS TABLE (a BIGINT) AS $$ BEGIN
+  RETURN QUERY SELECT q.a + n FROM f(n) AS q WHERE q.a < n + 2;
+END $$;
+
+query I
+FROM outer_f(7);
+----
+14
+15
+
+statement ok
+CREATE VIEW v AS SELECT a FROM f(4998);
+
+query I
+FROM v;
+----
+4998
+4999
+
+# a function that calls itself ends
+statement ok
+CREATE FUNCTION down(n INT) RETURNS TABLE (a INT) AS $$ BEGIN
+  RETURN QUERY SELECT n UNION ALL SELECT d.a FROM down(n - 1) AS d WHERE n > 0;
+END $$;
+
+query I
+FROM down(3);
+----
+3
+2
+1
+0
+
+# a replaced function or table is seen by what is prepared
+statement ok
+CREATE OR REPLACE FUNCTION f(n BIGINT) RETURNS TABLE (a BIGINT, b VARCHAR) AS $$ BEGIN
+  RETURN QUERY SELECT i, 'new' FROM t WHERE i >= n;
+END $$;
+
+query II
+EXECUTE q(4999);
+----
+1	new
+
+# --- the names are those of the author -------------------------------------------------------------------
+
+statement ok
+CREATE TEMPORARY TABLE t AS SELECT -1 AS i, 'mine' AS s;
+
+query II
+FROM f(4999);
+----
+4999	new
+
+query I
+SELECT i FROM t;
+----
+-1
+
+statement ok
+DROP TABLE temp.t;
+
+statement ok
+CREATE SCHEMA s2;
+
+statement ok
+CREATE TABLE s2.t AS SELECT -2::BIGINT AS i, 'other' AS s;
+
+statement ok
+CREATE TABLE s2.only_here AS SELECT 1 AS i;
+
+statement ok
+CREATE FUNCTION missing() RETURNS TABLE (i INT) AS $$ BEGIN RETURN QUERY SELECT i FROM only_here; END $$;
+
+statement ok
+CREATE FUNCTION schemas() RETURNS TABLE (a VARCHAR, b BIGINT) AS $$ BEGIN
+  RETURN QUERY SELECT current_schema(), count(*) FROM duckdb_tables() WHERE temporary;
+END $$;
+
+# the same below other queries and in a lambda
+statement ok
+CREATE FUNCTION deep() RETURNS TABLE (a VARCHAR[], b BIGINT) AS $$ BEGIN
+  RETURN QUERY SELECT list_transform([1], lambda x: current_schema() || x),
+    (SELECT (SELECT count(*) FROM duckdb_tables() d WHERE d.temporary AND q.x > 0) FROM (SELECT r.i + 1 AS x) q)
+  FROM range(1) r(i);
+END $$;
+
+statement ok
+CREATE VIEW s2.v2 AS SELECT * FROM memory.main.f(4999);
+
+query II
+FROM s2.v2;
+----
+4999	new
+
+statement ok
+CREATE TEMPORARY TABLE hidden(i INT);
+
+statement ok
+SET search_path = 's2,main';
+
+query II
+FROM f(4999);
+----
+4999	new
+
+# the table of the caller does not take the place of one that is not there
+statement error
+FROM missing();
+----
+only_here
+
+query I
+SELECT count(*) FROM only_here;
+----
+1
+
+query II
+FROM schemas();
+----
+main	0
+
+query II
+FROM deep();
+----
+[main1]	0
+
+# after an error the names of the caller are its own again
+query II
+SELECT current_schema(), i FROM t;
+----
+s2	-2
+
+statement ok
+SET search_path = 'main';
+
+# a name of the caller's query is no conflict, one of the body is
+query II
+SELECT n, a FROM (SELECT 1 AS n) q, f(4999);
+----
+1	4999
+
+statement ok
+CREATE TABLE has_n AS SELECT 1 AS n;
+
+statement ok
+CREATE FUNCTION conflict(n INT) RETURNS TABLE (a INT) AS $$ BEGIN RETURN QUERY SELECT n FROM has_n; END $$;
+
+statement error
+FROM conflict(1);
+----
+"n" is both a variable and a column or a table of the query
+
+# --- what is not put there gives the same -----------------------------------------------------------------
+
+# the error of a cast, also when nobody reads the column
+statement ok
+CREATE FUNCTION narrow() RETURNS TABLE (a INT, b TINYINT) AS $$ BEGIN RETURN QUERY SELECT 1, 300; END $$;
+
+statement error
+SELECT a FROM narrow();
+----
+Conversion Error
+
+statement ok
+CREATE FUNCTION columns() RETURNS TABLE (a INT, b INT) AS $$ BEGIN RETURN QUERY SELECT 1; END $$;
+
+statement error
+FROM columns();
+----
+the query gives 1 columns, RETURNS TABLE has 2
+
+statement ok
+CREATE FUNCTION bad_value(x VARCHAR) RETURNS TABLE (a INT) AS $$ DECLARE i INT; BEGIN
+  i := x;
+  RETURN QUERY SELECT i;
+END $$;
+
+statement error
+FROM bad_value('x');
+----
+<REGEX>:.*Could not convert string 'x' to INT32.*LINE 2:   i := x;.*
+
+# a function writes nothing, whatever its author says
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE FUNCTION numbers() RETURNS TABLE (a BIGINT) STABLE AS $$ BEGIN RETURN QUERY SELECT nextval('seq'); END $$;
+
+statement error
+FROM numbers();
+----
+a function only reads
+
+statement ok
+CREATE FUNCTION all_rows() RETURNS TABLE (i BIGINT) AS $$ BEGIN RETURN QUERY SELECT i FROM t; END $$;
+
+# a query around it that depends on each row, a block and a procedure
+query II
+SELECT i, (SELECT count(*) FROM all_rows() r WHERE r.i < o.i) FROM range(3) o(i) ORDER BY i;
+----
+0	0
+1	1
+2	2
+
+query II
+SELECT o.i, q.i FROM range(2, 4) o(i), LATERAL (SELECT r.i FROM all_rows() r WHERE r.i = o.i * 2) q ORDER BY ALL;
+----
+2	4
+3	6
+
+statement ok
+CREATE PROCEDURE copy_rows(n BIGINT) AS $$ DECLARE total BIGINT := 0; r RECORD; BEGIN
+  CREATE TABLE copied AS SELECT count(*) AS c FROM f(n);
+  FOR r IN SELECT a FROM f(n) LOOP total := total + r.a; END LOOP;
+  INSERT INTO copied VALUES (total);
+END $$;
+
+statement ok
+CALL copy_rows(4998);
+
+query I
+FROM copied ORDER BY c;
+----
+2
+9997
+
+# a table that got another type after the statement was prepared
+statement ok
+CREATE TABLE changing AS SELECT 1 AS i;
+
+statement ok
+CREATE FUNCTION changed() RETURNS TABLE (i VARCHAR) AS $$ BEGIN RETURN QUERY FROM changing; END $$;
+
+statement ok
+PREPARE c AS FROM changed();
+
+statement ok
+CREATE OR REPLACE TABLE changing AS SELECT 'text' AS i;
+
+query I
+EXECUTE c;
+----
+text
+
+# the statement around writes to the table that the function reads
+statement ok
+CREATE TABLE numbers_table AS SELECT i FROM range(3000) r(i);
+
+statement ok
+CREATE FUNCTION all_numbers() RETURNS TABLE (i BIGINT) AS $$ BEGIN RETURN QUERY FROM numbers_table; END $$;
+
+statement ok
+INSERT INTO numbers_table SELECT i + 3000 FROM all_numbers();
+
+query II
+SELECT count(*), max(i) FROM all_numbers();
+----
+6000	5999
+
+# and rows that are not committed are there
+statement ok
+BEGIN;
+
+statement ok
+DELETE FROM numbers_table WHERE i > 0;
+
+query I
+FROM all_numbers();
+----
+0
+
+statement ok
+ROLLBACK;
+
+# --- a function with one value: assignments go into its expression ----------------------------------------
+
+statement ok
+CREATE FUNCTION price(net DECIMAL(9, 2), rate INT) RETURNS DECIMAL(9, 2) AS $$
+<<l>> DECLARE tax DECIMAL(9, 1) := net * rate / 100; extra INT;
+BEGIN
+  tax := tax + 1;
+  RETURN net + l.tax + coalesce(extra, 0);
+END $$;
+
+query I
+SELECT price(i, 19) FROM range(1, 4) r(i);
+----
+2.20
+3.40
+4.60
+
+query III
+SELECT name, kind, volatility FROM plducksql_functions() WHERE name = 'price';
+----
+price	function	IMMUTABLE
+
+# random() in a body whose author says that equal calls are equal
+statement ok
+CREATE FUNCTION one_number() RETURNS DOUBLE IMMUTABLE AS $$ BEGIN RETURN random(); END $$;
+
+query I
+SELECT count(DISTINCT one_number()) FROM range(100);
+----
+1
+
+# a value that is read twice, never, or maybe stays a step
+statement ok
+CREATE FUNCTION twice(a INT) RETURNS INT AS $$ DECLARE x INT := a + 1; BEGIN RETURN x * x; END $$;
+
+statement ok
+CREATE FUNCTION unread(a INT) RETURNS INT AS $$ DECLARE x INT := 'x' || a; BEGIN RETURN a; END $$;
+
+statement ok
+CREATE FUNCTION overwritten(a INT) RETURNS INT AS $$ DECLARE x INT := 'x' || a; BEGIN x := 1; RETURN x; END $$;
+
+statement ok
+CREATE FUNCTION maybe(a INT) RETURNS INT AS $$ DECLARE x INT := 'x' || a; BEGIN
+  RETURN CASE WHEN a > 5 THEN x ELSE 0 END;
+END $$;
+
+# a field of a variable with the name of a label
+statement ok
+CREATE FUNCTION field(a INT) RETURNS INT AS $$ <<l>> DECLARE l STRUCT(x INT) := {'x': 5}; x INT := a; BEGIN
+  RETURN l.x;
+END $$;
+
+query I
+SELECT field(1);
+----
+5
+
+query I
+SELECT twice(i::INT) FROM range(3) r(i);
+----
+1
+4
+9
+
+foreach name unread overwritten maybe
+
+statement error
+SELECT {name}(i::INT) FROM range(3) r(i);
+----
+Could not convert string
+
+endloop

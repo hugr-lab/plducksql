@@ -44,6 +44,10 @@ plan, so an optimizer of another extension may rewrite them ([how](docs/EMBEDDIN
 `SET plducksql_optimizer = false` hides them from it. The same holds for the bodies of procedures and functions, which
 `EXPLAIN` does not show. Variables count towards `memory_limit`, as the rows of table variables do.
 
+A function whose body is assignments and one `RETURN` or `RETURN QUERY` becomes a part of the query that calls it, as a
+macro does, so filters get into it. It still sees the names of its author and not the temporary tables of the caller.
+`EXPLAIN` shows its tables then; `SET plducksql_inline = false` keeps functions with rows apart.
+
 Two settings of a connection, or with `SET GLOBAL` of all, keep a body from taking every core:
 
 - `plducksql_threads`: how many threads one query of a body, a function or a procedure may take. 0, the default, is no
