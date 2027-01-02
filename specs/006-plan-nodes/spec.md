@@ -94,11 +94,13 @@ steer, and the work is DuckDB's:
 ### Cores
 
 - All queries of a body share the threads of DuckDB, `threads` in number. Steps at the same time never add threads.
-- `SET plducksql_parallel_steps = n` is how many steps of one call may run at the same time. The default is 1: a
-  rewriter may then mark steps, and they run one by one.
-- DuckDB has no limit of threads for one query. Step 2 tries to add one for the queries of a body, `plducksql_threads`,
-  by an operator in their plans that allows no more than so many threads, which DuckDB's pipelines respect. If that
-  costs more than it gives, the setting is left out and this spec says so.
+- Both settings belong to a connection (`SET SESSION`), or to all of them (`SET GLOBAL`):
+  - `plducksql_parallel_steps` is how many steps of one call may run at the same time. The default is 1: a rewriter may
+    then mark steps, and they run one by one.
+  - `plducksql_threads` is how many threads one query of a body may take, 0 for no limit, the default. DuckDB has only
+    `threads`, for the whole database. But its pipelines ask each operator how many threads it allows, so an operator
+    of ours above each scan and aggregate sets the limit.
+- Together they bound a call: two steps with two threads each take four.
 
 ### The first rewriter
 
@@ -145,6 +147,10 @@ A prototype with nodes for blocks, assignments, queries and `FOR`:
 - The nodes cost nothing that can be seen in a block of one statement, 90 µs, and about 0.4 ms in one of 50 `IF`, which
   takes 1.4 ms. Step 1 has to find out where that goes.
 - ThreadSanitizer and AddressSanitizer find nothing in reads at the same time, with functions, macros and a file.
+
+- A limit of 2 threads on one connection, over 30,000,000 rows: a sum, a `GROUP BY` of 1,000,000 groups and a join keep
+  1.9 to 2.0 cores busy, where a connection without it keeps 6.3 to 7.8 of 8. Sorting and window functions are not
+  tried.
 
 Not tried: a remote database behind the nodes, functions and procedures, a rewriter in a file of its own.
 
